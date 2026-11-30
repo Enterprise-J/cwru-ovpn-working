@@ -242,43 +242,176 @@ struct CommandRunnerAndProcessTests {
     }
 
     @Test
-    func detachedStartupStatus() throws {
-        let tempURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("cwru-ovpn-startup-status-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-        try Data("stale".utf8).write(to: tempURL)
-        let channel = try FileHandle(forUpdating: tempURL)
-        defer { try? channel.close() }
-
-        DetachedStartupStatus.report("Profile missing.", to: channel)
+    func userInterfaceJoinsTheLoginSessionThroughLaunchd() {
         #expect(
-            DetachedStartupStatus.load(from: channel)?.message == "Profile missing.",
-            "A reported startup failure should replace whatever the channel held and read back intact.")
+            ChildProcess.userInterfaceArguments(userID: 501, executablePath: "/opt/cwru-ovpn", arguments: ["ui-agent"])
+                == ["asuser", "501", "/opt/cwru-ovpn", "ui-agent"],
+            "User-interface processes must adopt the user's login bootstrap instead of the controller's launchd job.")
+    }
 
-        DetachedStartupStatus.report("Cleanup failed.", to: channel)
-        #expect(DetachedStartupStatus.load(from: channel)?.message == "Cleanup failed.")
+    @Test
+    func launchdJobDefinition() throws {
+        let data = try LaunchdJob.watchdog.definition(arguments: ["/opt/cwru-ovpn", "cleanup-watchdog"],
+                                                       environment: ["SUDO_UID": "501"])
+        let definition = try #require(try PropertyListSerialization.propertyList(from: data, format: nil) as? NSDictionary)
+        #expect(definition == [
+            "Label": "io.github.enterprise-j.cwru-ovpn.watchdog",
+            "ProgramArguments": ["/opt/cwru-ovpn", "cleanup-watchdog"],
+            "EnvironmentVariables": ["SUDO_UID": "501"],
+            "ProcessType": "Interactive",
+            "RunAtLoad": true,
+        ] as NSDictionary)
+    }
 
-        let pipe = Pipe()
-        DetachedStartupStatus.report("Unread.", to: pipe.fileHandleForWriting)
-        try pipe.fileHandleForWriting.close()
-        #expect(
-            pipe.fileHandleForReading.readDataToEndOfFile().isEmpty,
-            "Reporting to a channel that is not a regular file should write nothing.")
-        #expect(DetachedStartupStatus.load(from: channel)?.message == "Cleanup failed.")
-        for message in [String(repeating: "\u{0001}", count: 10_000), String(repeating: "€✓👩‍💻", count: 2_000)] {
-            DetachedStartupStatus.report(message, to: channel)
-            let detail = try #require(DetachedStartupStatus.load(from: channel)?.message)
-            #expect(message.first == "\u{0001}" ? detail == "The VPN controller could not start." : detail.hasSuffix("…"))
-            #expect(try Data(contentsOf: tempURL).count <= 4096)
+    @Test(arguments: [0, 5] as [Int32])
+    func launchdJobSubmissionNeverLeavesItsDefinitionBehind(bootstrapStatus: Int32) throws {
+        let directory = temporaryDirectory(named: "cwru-ovpn-launchd-submit")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = StateDirectory(directory: directory.appendingPathComponent("state"))
+        var bootstrapped: [String]?
+        let runner = CommandRunner(handler: { invocation in
+            #expect(invocation.launchPath == "/bin/launchctl" && invocation.arguments.prefix(2) == ["bootstrap", "system"])
+            let data = try Data(contentsOf: URL(fileURLWithPath: invocation.arguments[2]))
+            bootstrapped = (try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])?["ProgramArguments"] as? [String]
+            return CommandResult(exitCode: bootstrapStatus, stdout: "", stderr: "")
+        })
+        if bootstrapStatus == 0 {
+            try LaunchdJob.controller.submit(arguments: ["/opt/cwru-ovpn", "controller"], environment: [:], in: store, runner: runner)
+        } else {
+            #expect(throws: CommandError.self) {
+                try LaunchdJob.controller.submit(arguments: ["/opt/cwru-ovpn", "controller"], environment: [:], in: store, runner: runner)
+            }
+        }
+        #expect(bootstrapped == ["/opt/cwru-ovpn", "controller"])
+        #expect(!FileManager.default.fileExists(atPath: store.url.appendingPathComponent(LaunchdJob.controller.definitionFileName).path))
+    }
+
+    @Test
+    func launchdJobRemovalWaitsUntilTheJobIsGone() throws {
+        let target = "system/io.github.enterprise-j.cwru-ovpn.controller"
+        var invocations: [[String]] = []
+        func runner(lookups: [Int32], bootoutStatus: Int32 = 0) -> CommandRunner {
+            var remaining = lookups
+            return CommandRunner(handler: { invocation in
+                invocations.append(invocation.arguments)
+                let status = invocation.arguments.first == "print" ? (remaining.count > 1 ? remaining.removeFirst() : remaining[0]) : bootoutStatus
+                return CommandResult(exitCode: status, stdout: "", stderr: "launchctl failed")
+            })
         }
 
-        var object = try #require(
-            try JSONSerialization.jsonObject(with: Data(contentsOf: tempURL)) as? [String: Any],
-            "Encoded detached startup status should be a JSON object.")
-        object["unexpected"] = "unsupported"
-        let unknownFieldData = try JSONSerialization.data(withJSONObject: object)
-        #expect(throws: (any Error).self, "Detached startup status should reject unknown fields.") {
-            _ = try JSONDecoder().decode(DetachedStartupStatus.self, from: unknownFieldData)
+        #expect(try LaunchdJob.controller.remove(runner: runner(lookups: [0, 113])))
+        #expect(invocations == [["print", target], ["bootout", target], ["print", target]])
+        invocations = []
+        #expect(try LaunchdJob.controller.remove(runner: runner(lookups: [0, 0, 0, 113])))
+        #expect(invocations.count == 5, "A pending removal must be awaited before the label can be reused.")
+        invocations = []
+        #expect(try !LaunchdJob.controller.remove(runner: runner(lookups: [113])))
+        #expect(invocations == [["print", target]])
+        #expect(try LaunchdJob.controller.remove(runner: runner(lookups: [0, 113], bootoutStatus: 3)),
+                "A job that exits between lookup and bootout is removed.")
+        for (lookups, bootoutStatus) in [([Int32(1)], Int32(0)), ([0], 5)] {
+            #expect(throws: CommandError.self) {
+                try LaunchdJob.controller.remove(runner: runner(lookups: lookups, bootoutStatus: bootoutStatus))
+            }
+        }
+    }
+
+    @Test
+    func launchChannelHandsOverTheHeldLifecycleLock() throws {
+        let directory = temporaryDirectory(named: "cwru-ovpn-lock-handoff")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = StateDirectory(directory: directory.appendingPathComponent("state"))
+        let (launcher, controller) = try launchChannelPair()
+        var adoptedLock: ControllerLock?
+        do {
+            let launcherLock = try ControllerLock(in: store)
+            try launcher.send(descriptor: launcherLock.fileDescriptor)
+            adoptedLock = try ControllerLock(adopting: try controller.receiveDescriptor(until: .now + .seconds(5)))
+        }
+        #expect(throws: ControllerLockError.self, "The adopted descriptor must keep the lock after the launcher closes its copy.") {
+            _ = try ControllerLock(in: store)
+        }
+        adoptedLock = nil
+        #expect(adoptedLock == nil)
+        _ = try whenLockReleased { try ControllerLock(in: store) }
+    }
+
+    @Test
+    func launchListenerAdmitsOnlyTheExpectedPeerProcess() throws {
+        var template = Array("/private/tmp/cwru-ovpn.XXXXXX".utf8CString)
+        let directory = try #require(template.withUnsafeMutableBufferPointer { mkdtemp($0.baseAddress) }.map { String(cString: $0) })
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        #expect(chown(directory, geteuid(), getegid()) == 0)
+        let store = StateDirectory(directory: URL(fileURLWithPath: directory).appendingPathComponent("state"))
+        let socketPath = LaunchChannel.socketPath(named: LaunchChannel.watchdogSocketName, in: store)
+        func connectPeer() throws -> Process {
+            let peer = Process()
+            peer.executableURL = URL(fileURLWithPath: "/usr/bin/nc")
+            peer.arguments = ["-U", socketPath]
+            peer.standardInput = Pipe()
+            peer.standardOutput = FileHandle.nullDevice
+            try peer.run()
+            return peer
+        }
+        for (expectedExecutablePath, admitted) in [("/usr/bin/nc", true), ("/bin/cat", false)] {
+            let listener = try LaunchListener(socketName: LaunchChannel.watchdogSocketName, in: store)
+            let peer = try connectPeer()
+            defer {
+                peer.terminate()
+                peer.waitUntilExit()
+            }
+            if admitted {
+                let channel = try listener.accept(until: .now + .seconds(5), expectedExecutablePath: expectedExecutablePath)
+                #expect(try channel.peerProcessIdentifier == peer.processIdentifier)
+                #expect(fcntl(channel.fileDescriptor, F_GETFD) & FD_CLOEXEC != 0)
+            } else {
+                #expect(throws: LaunchChannelError.unexpectedPeer) {
+                    try listener.accept(until: .now + .seconds(5), expectedExecutablePath: expectedExecutablePath)
+                }
+            }
+            #expect(!FileManager.default.fileExists(atPath: socketPath), "Accepting a peer must retire the socket path.")
+        }
+    }
+
+    @Test
+    func launchChannelFramesMessagesAndReportsClosure() throws {
+        let (launcher, controller) = try launchChannelPair()
+        let intent = try PrivilegedConnectIntent(configFileURL: nil, configuration: .defaults, verbosity: .debug, tunnelMode: .full,
+                                                 homeProfileFile: URL(fileURLWithPath: CommandLine.arguments[0]))
+        for message in [LaunchMessage.intent(intent), .ready, .authenticationPending, .connected, .failed("Profile missing."), .cancel] {
+            try launcher.send(message)
+            #expect(try controller.receive(until: .now + .seconds(5)) == message)
+        }
+        var oversized = UInt32(1 << 20).bigEndian
+        try FileIO.writeAll(Data(bytes: &oversized, count: 4), to: launcher.fileDescriptor)
+        #expect(throws: LaunchChannelError.self) { try controller.receive(until: .now + .seconds(5)) }
+        let (writer, reader) = try launchChannelPair()
+        try FileIO.writeAll(Data([0, 0, 0, 2]) + Data("{x".utf8), to: writer.fileDescriptor)
+        #expect(throws: LaunchChannelError.self) { try reader.receive(until: .now + .seconds(5)) }
+        var (closing, remaining): (LaunchChannel?, LaunchChannel) = try launchChannelPair()
+        closing = nil
+        #expect(closing == nil)
+        #expect(try remaining.receive(until: .now + .seconds(5)) == nil)
+    }
+
+    @Test @MainActor
+    func startupReporterDeliversOutcomesOnceAndHonoursCancellation() async throws {
+        let (controllerEnd, launcherEnd) = try launchChannelPair()
+        let reporter = StartupReporter(channel: controllerEnd)
+        var cancelled = false
+        reporter.onCancel { cancelled = true }
+        try launcherEnd.send(.cancel)
+        for _ in 0..<100 where !cancelled {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(cancelled)
+        #expect(reporter.report(.authenticationPending))
+        #expect(reporter.report(.connected))
+        #expect(!reporter.report(.failed("late")))
+        #expect(try launcherEnd.receive(until: .now + .seconds(5)) == .authenticationPending)
+        #expect(try launcherEnd.receive(until: .now + .seconds(5)) == .connected)
+        #expect(throws: LaunchChannelError.self, "Nothing may follow the startup outcome.") {
+            try launcherEnd.receive(until: .now + .milliseconds(200))
         }
     }
 
@@ -407,20 +540,20 @@ struct CommandRunnerAndProcessTests {
             SessionControl.processIdentityRefusalMessage(
                 pid: 4321,
                 assessment: .mismatched,
-                operation: "signal")
-                == "Refusing to signal PID 4321 because it does not match the expected cwru-ovpn controller identity.",
+                operation: "reconnect to")
+                == "Refusing to reconnect to PID 4321 because it does not match the expected cwru-ovpn controller identity.",
             "Mismatched process identities should report the actual validation failure.")
         #expect(
             SessionControl.processIdentityRefusalMessage(
                 pid: 4321,
                 assessment: .matched,
-                operation: "signal") == nil,
+                operation: "disconnect") == nil,
             "Matched process identities should not produce refusal messages.")
         #expect(
             SessionControl.processIdentityRefusalMessage(
                 pid: 4321,
                 assessment: .notRunning,
-                operation: "signal") == nil,
+                operation: "disconnect") == nil,
             "Absent processes should not be mislabeled as identity validation failures.")
     }
 }

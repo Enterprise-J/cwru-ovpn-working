@@ -1,0 +1,3 @@
+let testCertificateAuthority = "-----BEGIN CERTIFICATE-----\nMIIBbjCCARSgAwIBAgIUUhx6uh5bWuSw3uP6dsAWjIoBI8wwCgYIKoZIzj0EAwIw\nHDEaMBgGA1UEAwwRY3dydS1vdnBuIHRlc3QgQ0EwIBcNMjYxMTMwMDgwNzAwWhgP\nMjEyNjExMDYwODA3MDBaMBwxGjAYBgNVBAMMEWN3cnUtb3ZwbiB0ZXN0IENBMFkw\nEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaaRXxdeuw+oezFEb4by1tC+J1e9MfJd4\nTE05PFUM6Nkln7WIjXwAaLX9SclFgZW/h83AymMfXZ6SWJDKu1KqgKMyMDAwHQYD\nVR0OBBYEFHLLoaP3V4J9ROE2gleAkvUEXeU3MA8GA1UdEwEB/wQFMAMBAf8wCgYI\nKoZIzj0EAwIDSAAwRQIhAIBBW8rovsRdzumioLD7Y85o9/nJfrmf77e0qOOZPhNZ\nAiAphU4BXtDfiZ7JmykjQ8bkOw9E/yFH2Lx2K7H9nk5j5g==\n-----END CERTIFICATE-----"
+
+let approvableProfile = "client\nsetenv CLIENT_CERT 0\nremote vpn.case.edu 1194 udp\n<ca>\n\(testCertificateAuthority)\n</ca>\n"

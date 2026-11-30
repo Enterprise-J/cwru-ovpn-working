@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 enum SessionControl {
@@ -12,7 +11,7 @@ enum SessionControl {
         case pending
         case deferred(String)
         case succeeded
-                case failed(String)
+        case failed(String)
     }
 
     static func disconnectExistingSession(force: Bool,
@@ -43,13 +42,6 @@ enum SessionControl {
                 var updated = current
                 updated.stopRequestedByUser = true
                 return updated
-            }
-            guard try signalValidatedProcess(pid: session.pid,
-                                             expectedExecutablePath: expectedExecutablePath,
-                                             expectedStartTime: session.processStartTime,
-                                             signal: SIGTERM) else {
-                return try recoverStaleSession(session, force: force,
-                                               sessionStore: sessionStore, routeManager: routeManager)
             }
             print("Disconnecting.")
             try reportControllerShutdown(pid: session.pid,
@@ -96,25 +88,12 @@ enum SessionControl {
             session = current
         }
 
-        if session.cleanupNeeded {
-            try session.validateForPrivilegedCleanup()
-            do {
-                if force { routeManager.refreshDHCPLeaseIfAvailable(using: session) }
-                let restored = try routeManager.cleanup(using: session) { next in
-                    try next.save(in: sessionStore)
-                    session = next
-                }
-                guard restored else {
-                    throw VPNControllerError.cleanupFailed(unhealthyCleanupMessage(networkOffline: try routeManager.routeLookup(for: "default") == nil))
-                }
-            } catch {
-                session.markRecoveryRequired(message: "Cleanup failed: \(error.localizedDescription)")
-                try session.save(in: sessionStore)
-                throw error
-            }
+        switch try NetworkRecovery.recover(session, in: sessionStore, routeManager: routeManager, renewDHCP: force) {
+        case .restored:
+            print("Removed stale recovery state.")
+        case .recoveryRequired(let message):
+            throw VPNControllerError.cleanupFailed(SessionPresentation.recoveryMessage(message))
         }
-        try SessionState.remove(from: sessionStore)
-        print("Removed stale recovery state.")
     }
 
     private static let controllerShutdownWaitSeconds = 20.0
@@ -124,13 +103,16 @@ enum SessionControl {
                                                  expectedExecutablePath: String,
                                                  expectedStartTime: ProcessStartTime,
                                                  sessionStore: StateDirectory) throws {
-        let monitor = BlockingEventMonitor(directoryURLs: [sessionStore.url], processIDs: [pid])
+        let monitor = try BlockingEventMonitor(directoryURLs: [sessionStore.url], processIDs: [pid])
         let deadline = DispatchTime.now() + controllerShutdownWaitSeconds
         while true {
             switch SessionState.loadResult(from: sessionStore) {
             case .missing:
-                print("Disconnected.")
-                return
+                if processIdentityAssessment(pid, expectedExecutablePath: expectedExecutablePath,
+                                             expectedStartTime: expectedStartTime).indicatesStaleOwner {
+                    print("Disconnected.")
+                    return
+                }
             case .invalid(let message):
                 throw VPNControllerError.cleanupFailed("Disconnect requested, but the saved session is unreadable: \(message)")
             case .loaded(let remaining):
@@ -152,7 +134,7 @@ enum SessionControl {
                 case .matched:
                     throw VPNControllerError.cleanupFailed("The VPN controller is still shutting down. Check ovpnstatus in a moment.")
                 case .notRunning, .mismatched:
-                    throw VPNControllerError.cleanupFailed("The VPN controller stopped, but recovery state remains. Run ovpnd again.")
+                    throw VPNControllerError.cleanupFailed(SessionPresentation.recoveryMessage("The VPN controller stopped, but recovery state remains."))
                 case .unavailable:
                     throw VPNControllerError.cleanupFailed("The VPN controller identity is unavailable and recovery state remains. Run \"$CWRU_OVPN_BIN\" doctor.")
                 }
@@ -217,22 +199,45 @@ enum SessionControl {
             }
         }
 
-        switch session.phase {
-        case .connected:
-            let activeMode = session.tunnelMode
-            if activeMode == targetMode, session.requestedTunnelMode == nil {
-                print("Already connected in \(activeMode.modeDescription) mode.")
-                return true
+        enum ModeRequestOutcome {
+            case report(String)
+            case awaiting(ModeRequest)
+        }
+        var outcome = ModeRequestOutcome.report(SessionPresentation.queuedUntilConnectedDetail(for: targetMode))
+        session = try updateActiveSessionRequest(expectedSession: session, sessionStore: sessionStore) { current in
+            if current.phase == .disconnecting || current.stopRequestedByUser {
+                throw VPNControllerError.operationFailed("A VPN session is disconnecting. Wait a moment and retry.")
             }
-
-            session = try updateActiveSessionRequest(expectedSession: session, sessionStore: sessionStore) {
-                $0.requestingModeSwitch(to: targetMode)
+            guard [.connected, .connecting, .authPending].contains(current.phase) else {
+                throw VPNControllerError.operationFailed(
+                    "An active VPN controller is in \(current.phase.rawValue) state. Run ovpnd, then retry."
+                )
             }
-            _ = try signalValidatedProcess(pid: session.pid,
-                                           expectedExecutablePath: expectedExecutablePath,
-                                           expectedStartTime: session.processStartTime,
-                                           signal: SIGUSR1)
-            guard let request = session.modeRequest else { throw VPNControllerError.operationFailed("The mode request was superseded.") }
+            let connected = current.phase == .connected
+            if connected, current.tunnelMode == targetMode, current.requestedTunnelMode == nil {
+                outcome = .report("Already connected in \(targetMode.modeDescription) mode.")
+                return current
+            }
+            if !connected, current.modeRequest == nil, current.tunnelMode == targetMode {
+                outcome = .report("A VPN session is already connecting in \(targetMode.modeDescription) mode.")
+                return current
+            }
+            let next = current.requestingModeSwitch(to: targetMode)
+            if let request = next.modeRequest ?? next.applyingModeRequest, request.mode == targetMode {
+                if connected {
+                    outcome = .awaiting(request)
+                }
+            } else {
+                outcome = .report(connected
+                    ? "Cancelled the pending mode switch. Staying in \(current.tunnelMode.modeDescription) mode."
+                    : "Cancelled the pending mode switch. The VPN is connecting in \(current.tunnelMode.modeDescription) mode.")
+            }
+            return next
+        }
+        switch outcome {
+        case .report(let message):
+            print(message)
+        case .awaiting(let request):
             if try waitForModeSwitch(pid: session.pid,
                                      expectedExecutablePath: session.executablePath,
                                      expectedStartTime: session.processStartTime,
@@ -240,36 +245,13 @@ enum SessionControl {
                                      sessionStore: sessionStore) {
                 print("Switched to \(targetMode.modeDescription) mode.")
             }
-            return true
-
-        case .connecting, .authPending:
-            if session.requestedTunnelMode ?? session.tunnelMode == targetMode {
-                print("A VPN session is already connecting in \(targetMode.modeDescription) mode.")
-                return true
-            }
-            session = try updateActiveSessionRequest(expectedSession: session, sessionStore: sessionStore) {
-                $0.requestingModeSwitch(to: targetMode)
-            }
-            _ = try signalValidatedProcess(pid: session.pid,
-                                           expectedExecutablePath: expectedExecutablePath,
-                                           expectedStartTime: session.processStartTime,
-                                           signal: SIGUSR1)
-            print("A VPN session is already connecting. Requested \(targetMode.modeDescription) mode, which will apply once connected.")
-            return true
-
-        case .disconnecting:
-            throw VPNControllerError.operationFailed("A VPN session is disconnecting. Wait a moment and retry.")
-
-        case .disconnected, .failed:
-            throw VPNControllerError.operationFailed(
-                "An active VPN controller is in \(session.phase.rawValue) state. Run ovpnd, then retry."
-            )
         }
+        return true
     }
 
     static func updateActiveSessionRequest(expectedSession: SessionState,
                                            sessionStore: StateDirectory = StateDirectory(),
-                                           _ transform: (SessionState) -> SessionState) throws -> SessionState {
+                                           _ transform: (SessionState) throws -> SessionState) throws -> SessionState {
         try SessionState.saveAtomically(in: sessionStore) { persistedState in
             guard let current = persistedState,
                   current.pid == expectedSession.pid,
@@ -279,7 +261,7 @@ enum SessionControl {
                     "The active VPN session changed while recording the request. Retry the command."
                 )
             }
-            return transform(current)
+            return try transform(current)
         }
     }
 
@@ -288,7 +270,7 @@ enum SessionControl {
                                   expectedStartTime: ProcessStartTime,
                                   request: ModeRequest,
                                   sessionStore: StateDirectory = StateDirectory()) throws -> Bool {
-        let monitor = BlockingEventMonitor(directoryURLs: [sessionStore.url],
+        let monitor = try BlockingEventMonitor(directoryURLs: [sessionStore.url],
                                            processIDs: [pid])
         let deadline = DispatchTime.now() + modeSwitchReportWaitSeconds
 
@@ -337,38 +319,6 @@ enum SessionControl {
         if session.phase == .failed || session.phase == .disconnecting { return .failed("The session is stopping.") }
         if let detail = session.modeRequest?.deferral { return .deferred(detail) }
         return .pending
-    }
-
-    static func signalValidatedProcess(pid: Int32,
-                                       expectedExecutablePath: String,
-                                       expectedStartTime: ProcessStartTime,
-                                       signal: Int32) throws -> Bool {
-        let identityAssessment = processIdentityAssessment(
-            pid,
-            expectedExecutablePath: expectedExecutablePath,
-            expectedStartTime: expectedStartTime
-        )
-        guard identityAssessment != .notRunning else {
-            return false
-        }
-
-        guard identityAssessment.isVerifiedMatch else {
-            let message = processIdentityRefusalMessage(pid: pid,
-                                                        assessment: identityAssessment,
-                                                        operation: "signal")
-                ?? "Refusing to signal PID \(pid) because its process identity could not be verified."
-            throw VPNControllerError.unsafeSessionState(message)
-        }
-
-        if kill(pid, signal) == 0 {
-            return true
-        }
-
-        if errno == ESRCH {
-            return false
-        }
-
-        throw VPNControllerError.operationFailed("Failed to signal the active VPN controller process.")
     }
 
     static func processIdentityRefusalMessage(pid: Int32,
@@ -420,9 +370,8 @@ enum SessionControl {
         if sessionMayBeActive, let requestedTunnelMode = session.requestedTunnelMode {
             print("Pending mode switch: \(requestedTunnelMode.displayName)")
         }
-        if let detail = SessionPresentation.recoveryDetail(for: session, stale: !sessionMayBeActive),
-           !detail.isEmpty {
-            print(detail)
+        if let detail = SessionPresentation.recoveryDetail(for: session, stale: !sessionMayBeActive) {
+            print("Recovery: \(detail)")
         }
         if sessionMayBeActive,
            let countdownText = SessionPresentation.estimatedSessionCountdownText(for: session) {
@@ -439,26 +388,17 @@ enum SessionControl {
     }
 
     static func printTunnelHealthIfNeeded(for session: SessionState) {
-        guard session.connectedAt != nil || session.phase == .connected else { return }
+        guard session.connectedAt != nil || session.phase == .connected,
+              ![.disconnecting, .disconnected, .failed].contains(session.phase) else { return }
         let manager = RouteManager()
         let checks: [TunnelHealthCheck]
         switch session.tunnelMode {
         case .split: checks = manager.splitTunnelHealthChecks(using: session)
-        case .full:
-            do {
-                try manager.validateNetworkSafetyWhileSettling(using: session)
-                checks = [TunnelHealthCheck(status: .pass, name: "policy", detail: "IPv4, IPv6 and published DNS match the full-tunnel policy")]
-            } catch { checks = [TunnelHealthCheck(status: .fail, name: "policy", detail: error.localizedDescription)] }
+        case .full: checks = [manager.fullTunnelHealthCheck(using: session)]
         }
         print("\(session.tunnelMode.displayName) health at \(Date.now.formatted(.iso8601)):")
         for check in checks {
             print("  \(check.status.rawValue) \(check.name): \(check.detail)")
         }
-    }
-
-    static func unhealthyCleanupMessage(networkOffline: Bool) -> String {
-        networkOffline
-            ? "Cleanup ran, but this Mac appears offline or behind a captive portal, so network restoration could not be confirmed. Join a network, complete any sign-in, and retry."
-            : "Cleanup ran, but network restoration could not be confirmed. Run ovpnd to retry. To renew DHCP during recovery, use sudo \"$CWRU_OVPN_BIN\" disconnect --force."
     }
 }

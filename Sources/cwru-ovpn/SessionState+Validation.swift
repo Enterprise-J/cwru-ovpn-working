@@ -40,7 +40,6 @@ extension SessionState {
             )
         }
 
-        try Self.validateIPAddresses(pushedDNS?.addresses, label: "pushed DNS servers")
         try Self.validateIPAddresses(pendingDNSWithdrawal.servers, label: "full-tunnel DNS servers")
         if let vpnIPv4 = vpnIPv4,
            !vpnIPv4.isEmpty,
@@ -56,7 +55,6 @@ extension SessionState {
                 "Refusing cleanup due to an invalid VPN IPv6 address in the saved session."
             )
         }
-        try Self.validateSearchDomains(pushedDNS?.searchDomains, label: "pushed search domains")
         try Self.validateSearchDomains(pendingDNSWithdrawal.searchDomains, label: "full-tunnel search domains")
 
         if let originalIPv6Mode = originalIPv6Mode,
@@ -106,9 +104,8 @@ extension SessionState {
         }
     }
 
-    private static func validateIPAddresses(_ values: [String]?, label: String) throws {
-        guard let values,
-              !values.allSatisfy(NetworkValidation.isValidIPAddress) else {
+    private static func validateIPAddresses(_ values: [String], label: String) throws {
+        guard !values.allSatisfy(NetworkValidation.isValidIPAddress) else {
             return
         }
         throw SessionStateError.unsafeRecoveryState(
@@ -116,9 +113,8 @@ extension SessionState {
         )
     }
 
-    private static func validateSearchDomains(_ values: [String]?, label: String) throws {
-        guard let values,
-              !values.allSatisfy(NetworkValidation.isValidDomainName) else {
+    private static func validateSearchDomains(_ values: [String], label: String) throws {
+        guard !values.allSatisfy(NetworkValidation.isValidDomainName) else {
             return
         }
         throw SessionStateError.unsafeRecoveryState(

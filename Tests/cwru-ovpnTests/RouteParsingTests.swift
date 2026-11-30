@@ -7,6 +7,41 @@ import Testing
 
 @Suite
 struct RouteParsingTests {
+    @Test
+    func blackholedSplitRoutesDoNotCountAsInstalled() throws {
+        let manager = RouteManager()
+        let usable = ["129.22/16 link#20 UCS utun7"].compactMap(parseRouteTableLine)
+        let blackholed = ["129.22/16 link#20 UCSB utun7"].compactMap(parseRouteTableLine)
+        #expect(manager.ipv4RouteExists("129.22.0.0/16", on: "utun7", in: usable))
+        #expect(!manager.ipv4RouteExists("129.22.0.0/16", on: "utun7", in: blackholed))
+        let rejected = ["2606:ea00::/32 link#20 UCSR utun7"].compactMap(parseRouteTableLine)
+        #expect(!manager.ipv6RouteExists("2606:ea00::/32", on: "utun7", in: rejected))
+    }
+
+    @Test
+    func physicalUplinkIgnoresTunnelDefaults() throws {
+        let entries = ["default link#20 UCS utun7", "default 192.168.1.1 UGScI en0"].compactMap(parseRouteTableLine)
+        #expect(entries.count == 2)
+        #expect(RouteManager.physicalDefaultCandidates(in: entries) == [PhysicalNetwork(gateway: "192.168.1.1", interfaceName: "en0")],
+                "A tunnel's ordinary default must not hide the physical scoped default.")
+        let ordinary = entries + ["default 10.0.0.1 UGSc en1"].compactMap(parseRouteTableLine)
+        #expect(RouteManager.physicalDefaultCandidates(in: ordinary) == [PhysicalNetwork(gateway: "10.0.0.1", interfaceName: "en1")])
+    }
+
+    @Test @MainActor
+    func routingSocketReportsOnlyRouteChanges() throws {
+        #expect(RoutingTableObserver.isRouteChange(type: RTM_ADD, flags: RTF_UP | RTF_GATEWAY | RTF_STATIC))
+        #expect(RoutingTableObserver.isRouteChange(type: RTM_DELETE, flags: RTF_UP))
+        #expect(RoutingTableObserver.isRouteChange(type: RTM_CHANGE, flags: RTF_UP | RTF_HOST))
+        #expect(!RoutingTableObserver.isRouteChange(type: RTM_ADD, flags: RTF_UP | RTF_HOST | RTF_LLINFO),
+                "Neighbor cache churn must not trigger route audits.")
+        #expect(!RoutingTableObserver.isRouteChange(type: RTM_DELETE, flags: RTF_UP | RTF_HOST | RTF_WASCLONED))
+        #expect(!RoutingTableObserver.isRouteChange(type: RTM_GET, flags: RTF_UP))
+        #expect(!RoutingTableObserver.isRouteChange(type: RTM_MISS, flags: 0))
+        let observer = try RoutingTableObserver {}
+        observer.cancel()
+    }
+
     @Test(arguments: [Int32(0), 1, 2], ["default", "192.0.2.1"])
     func routeLookupRecognizesMacOSMissingRoute(exitCode: Int32, destination: String) throws {
         try CommandRunner.withCommandHandler({ invocation in
@@ -312,7 +347,7 @@ struct RouteParsingTests {
             #expect(
                 manager.ipv4RouteExists(gatewayRoute, in: initialEntries),
                 "A gateway-owned ledger entry should match its exact next hop and interface.")
-            try manager.deleteManagedIPv4RouteIfPresent(interfaceRoute, verifyRemoval: true)
+            try manager.deleteManagedIPv4RouteIfPresent(interfaceRoute)
             let retainedEntries = try manager.ipv4RoutingTableEntries()
             #expect(
                 manager.ipv4RouteExists(gatewayRoute, in: retainedEntries),
@@ -365,7 +400,7 @@ struct RouteParsingTests {
             scopedRoute != unscopedRoute,
             "Interface scope must participate in managed IPv4 route identity.")
         try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
-            try manager.deleteManagedIPv4RouteIfPresent(scopedRoute, verifyRemoval: true)
+            try manager.deleteManagedIPv4RouteIfPresent(scopedRoute)
             var entries = try manager.ipv4RoutingTableEntries()
             #expect(
                 !manager.ipv4RouteExists(scopedRoute, in: entries),
@@ -373,7 +408,7 @@ struct RouteParsingTests {
             #expect(
                 manager.ipv4RouteExists(unscopedRoute, in: entries),
                 "Scoped cleanup must preserve an otherwise identical unscoped route.")
-            try manager.deleteManagedIPv4RouteIfPresent(unscopedRoute, verifyRemoval: true)
+            try manager.deleteManagedIPv4RouteIfPresent(unscopedRoute)
             entries = try manager.ipv4RoutingTableEntries()
             #expect(
                 !manager.ipv4RouteExists(unscopedRoute, in: entries),

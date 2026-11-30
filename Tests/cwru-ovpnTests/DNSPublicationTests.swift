@@ -15,7 +15,7 @@ struct DNSPublicationTests {
                          vpnDNSServer: String = "129.22.4.32") -> (SessionState, MockSystem) {
         var state = makeSessionState(
             pid: 1088, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: baseline, originalSearchDomains: [], originalIPv6Mode: "Automatic",
             tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
         state.recordDNSOverride(servers: [vpnDNSServer])
@@ -42,18 +42,17 @@ struct DNSPublicationTests {
         try CommandRunner.withCommandHandler(system: system, system.handle) { () throws -> Void in
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
             try manager.installResolverFiles(forDomains: ["case.edu"], nameServers: ["129.22.4.32"])
-            #expect(try !manager.cleanup(using: state))
+            #expect(try !manager.cleanup(using: state, persist: persistPreparedState))
             #expect(try manager.activeDefaultResolverLeakState(using: state).usesVPNNameServers)
             #expect(try !manager.validateCleanupState(using: state))
-            #expect(try manager.cleanupPhysicalDNSLooksHealthy(using: state))
-            #expect(try manager.cleanupPhysicalIPv6LooksHealthy(using: state))
             #expect(try manager.publicIPv4RouteState(for: "129.22.4.32", tunnelName: "utun7") == .physical)
         }
     }
 
     @Test(arguments: ["/usr/bin/dscacheutil", "/usr/bin/killall"])
     func failedDNSCacheFlushDoesNotFailWithdrawal(failingCommand: String) throws {
-        let (state, system) = fixture()
+        let (initialState, system) = fixture()
+        var state = initialState
         let flushCommands = ["/usr/bin/dscacheutil", "/usr/bin/killall"]
         var attemptedFlushCommands: [String] = []
         try CommandRunner.withCommandHandler(system: system, { invocation in
@@ -70,7 +69,7 @@ struct DNSPublicationTests {
                 throws: Never.self,
                 "A cache flush that exits non-zero must not turn DNS withdrawal into a thrown failure."
             ) {
-                _ = try manager.withdrawVPNDNS(using: state)
+                _ = try manager.withdrawVPNDNS(using: &state, persistPreparedState: persistPreparedState)
             }
             #expect(
                 attemptedFlushCommands == flushCommands,
@@ -106,7 +105,7 @@ struct DNSPublicationTests {
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
             #expect(throws: RouteManagerError.self) {
                 if monitoring {
-                    _ = try manager.monitorSplitTunnel(using: state)
+                    _ = try manager.monitorTunnel(using: &state, persistPreparedState: persistPreparedState)
                 } else {
                     try manager.applySplitTunnel(using: &state, persistPreparedState: persistPreparedState)
                 }
@@ -183,21 +182,22 @@ struct DNSPublicationTests {
         }) { () throws -> Void in
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
             try manager.installResolverFiles(forDomains: domains, nameServers: policy.dnsServers)
-            #expect(throws: RouteManagerError.self) { try manager.validateNetworkSafetyWhileSettling(using: state) }
+            #expect(throws: RouteManagerError.self) { try manager.validateSettlingNetworkSafety(using: state) }
             repaired = true
-            try manager.validateNetworkSafetyWhileSettling(using: state)
+            try manager.validateSettlingNetworkSafety(using: state)
         }
     }
 
     @Test
     func splitPublicationAcceptsSystemNameserverLimit() throws {
-        let (state, system) = fixture(publicationDelayReads: 0, supplementalPublicationDelayReads: 2)
+        let (initialState, system) = fixture(publicationDelayReads: 0, supplementalPublicationDelayReads: 2)
+        var state = initialState
         let policy = CampusNetworkPolicy.fixed
         let domains = policy.resolverDomains(forIPv4Routes: policy.ipv4Routes, ipv6Routes: policy.ipv6Routes)
         try CommandRunner.withCommandHandler(system: system, system.handle) { () throws -> Void in
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .seconds(1))
             try manager.installResolverFiles(forDomains: domains, nameServers: policy.dnsServers)
-            #expect(try manager.restoreService(.dns, using: state))
+            #expect(try manager.restoreService(.dns, using: &state, persistPreparedState: persistPreparedState))
             #expect(try manager.waitForDNSPublicationToMatchPolicy(using: state, retainingResolverDomains: domains))
             let published = try manager.parseActiveDNSResolvers(
                 manager.commandRunner.run("/usr/sbin/scutil", arguments: ["--dns"]).stdout)
@@ -215,7 +215,7 @@ struct DNSPublicationTests {
         state.appliedSplitIPv4Routes = policy.ipv4Routes
         try CommandRunner.withCommandHandler(system: system, system.handle) { () throws -> Void in
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
-            #expect(throws: RouteManagerError.self) { try manager.monitorSplitTunnel(using: state) }
+            #expect(throws: RouteManagerError.self) { try manager.monitorTunnel(using: &state, persistPreparedState: persistPreparedState) }
             #expect(try manager.publicIPv4RouteState(for: "8.8.8.8", tunnelName: "utun7") == .tunnel)
             #expect(!system.recordedCommands.contains { $0.hasPrefix("/sbin/route -n delete") })
         }
@@ -261,7 +261,7 @@ struct DNSPublicationTests {
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
             #expect(throws: RouteManagerError.self) {
                 if monitoring {
-                    _ = try manager.monitorSplitTunnel(using: state)
+                    _ = try manager.monitorTunnel(using: &state, persistPreparedState: persistPreparedState)
                 } else {
                     try manager.applySplitTunnel(using: &state, persistPreparedState: persistPreparedState)
                 }
@@ -273,7 +273,8 @@ struct DNSPublicationTests {
 
     @Test(arguments: ["scoped", "supplemental"])
     func withdrawalRequiresEveryManagedResolverToLeavePublication(kind: String) throws {
-        let (state, system) = fixture()
+        let (initialState, system) = fixture()
+        var state = initialState
         var published = true
         try CommandRunner.withCommandHandler(system: system, { invocation in
             if invocation.launchPath == "/usr/sbin/scutil" {
@@ -288,11 +289,11 @@ struct DNSPublicationTests {
             return try system.handle(invocation)
         }) { () throws -> Void in
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
-            #expect(try !manager.withdrawVPNDNS(using: state))
+            #expect(try !manager.withdrawVPNDNS(using: &state, persistPreparedState: persistPreparedState))
             #expect(try manager.cleanupResolversRemoved(using: state))
             #expect(try !manager.validateCleanupState(using: state))
             published = false
-            #expect(try manager.cleanup(using: state))
+            #expect(try manager.cleanup(using: state, persist: persistPreparedState))
         }
     }
 
@@ -309,7 +310,7 @@ struct DNSPublicationTests {
             return try system.handle(invocation)
         }) { () throws -> Void in
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
-            #expect(try !manager.withdrawVPNDNS(using: state))
+            #expect(try !manager.withdrawVPNDNS(using: &state, persistPreparedState: persistPreparedState))
             if domain.isEmpty {
                 #expect(try manager.activeDefaultResolverLeakState(using: state).usesVPNNameServers)
             }
@@ -318,7 +319,8 @@ struct DNSPublicationTests {
 
     @Test(arguments: [false, true])
     func withdrawalAccountsForResolverOwnership(unmanaged: Bool) throws {
-        let (state, system) = fixture()
+        let (initialState, system) = fixture()
+        var state = initialState
         let domain = unmanaged ? "case.edu" : "openvpn.com"
         let server = unmanaged ? "129.22.4.32" : "9.9.9.9"
         try CommandRunner.withCommandHandler(system: system, { invocation in
@@ -337,8 +339,8 @@ struct DNSPublicationTests {
             } else {
                 try manager.installResolverFiles(forDomains: [domain], nameServers: [server])
             }
-            #expect(try manager.withdrawVPNDNS(using: state) == unmanaged)
-            #expect(try manager.cleanup(using: state) == unmanaged)
+            #expect(try manager.withdrawVPNDNS(using: &state, persistPreparedState: persistPreparedState) == unmanaged)
+            #expect(try manager.cleanup(using: state, persist: persistPreparedState) == unmanaged)
             #expect(try manager.validateCleanupState(using: state) == unmanaged)
             #expect(FileManager.default.fileExists(atPath: ResolverPaths.fileURL(for: domain, in: manager.resolverDirectory).path) == unmanaged)
         }
@@ -358,8 +360,8 @@ struct DNSPublicationTests {
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
             try manager.installResolverFiles(forDomains: manager.fullTunnelScopedDNSDomains(), nameServers: ["2001:db8::53"])
             #expect(try manager.applyFullTunnelDNSConfiguration(using: &state, persistPreparedState: persistPreparedState) == ["2001:db8::53"])
-            #expect(try !manager.restoreService(.dns, using: state))
-            #expect(try manager.cleanupPhysicalDNSLooksHealthy(using: state))
+            #expect(try !manager.restoreService(.dns, using: &state, persistPreparedState: persistPreparedState))
+            #expect(state.serviceMutations.isEmpty)
             #expect(!system.recordedCommands.contains {
                 $0.contains("networksetup -set") || $0.contains("-flushcache") || $0.contains("-HUP")
             })
@@ -391,9 +393,9 @@ struct DNSPublicationTests {
             system.beforeServiceCommit = nil
             system.afterServiceCommit = nil
             let store = try #require(TestDependencies.sessionStore)
-            let saved = try #require(SessionState.load(from: store))
+            var saved = try #require(SessionState.load(from: store))
             #expect(try manager.currentDNSSettings(using: saved).dnsServers == ["10.8.0.53"])
-            #expect(try !manager.withdrawVPNDNS(using: saved))
+            #expect(try !manager.withdrawVPNDNS(using: &saved, persistPreparedState: persistPreparedState))
             state.pushedDNS = nil
             #expect(try manager.effectiveFullTunnelDNSServers(using: state) == policy.dnsServers)
         }
@@ -419,7 +421,8 @@ struct DNSPublicationTests {
 
     @Test
     func unmanagedResolverReplacementMustBePublished() throws {
-        let (state, system) = fixture()
+        let (initialState, system) = fixture()
+        var state = initialState
         var publishedServer = "129.22.4.32"
         try CommandRunner.withCommandHandler(system: system, { invocation in
             if invocation.launchPath == "/usr/sbin/scutil" {
@@ -434,45 +437,48 @@ struct DNSPublicationTests {
             let file = ResolverPaths.fileURL(for: "case.edu", in: manager.resolverDirectory)
             let content = "nameserver 9.9.9.9\ndomain case.edu\n"
             try content.write(to: file, atomically: true, encoding: .utf8)
-            #expect(try !manager.withdrawVPNDNS(using: state))
+            #expect(try !manager.withdrawVPNDNS(using: &state, persistPreparedState: persistPreparedState))
             publishedServer = "9.9.9.9"
-            #expect(try manager.withdrawVPNDNS(using: state))
+            #expect(try manager.withdrawVPNDNS(using: &state, persistPreparedState: persistPreparedState))
             #expect(try String(contentsOf: file, encoding: .utf8) == content)
         }
     }
 
     @Test(arguments: [false, true])
     func withdrawalPreservesPhysicalCampusDNS(dhcp: Bool) throws {
-        let (state, system) = fixture(baseline: dhcp ? [] : ["129.22.4.32"])
+        let (initialState, system) = fixture(baseline: dhcp ? [] : ["129.22.4.32"])
+        var state = initialState
         try CommandRunner.withCommandHandler(system: system, system.handle) { () throws -> Void in
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
             system.dynamicServers = dhcp ? ["129.22.4.32"] : []
-            #expect(try manager.withdrawVPNDNS(using: state))
-            #expect(try manager.cleanup(using: state))
+            #expect(try manager.withdrawVPNDNS(using: &state, persistPreparedState: persistPreparedState))
+            #expect(try manager.cleanup(using: state, persist: persistPreparedState))
             #expect(try !manager.activeDefaultResolverLeakState(using: state).usesVPNNameServers)
         }
     }
 
     @Test(arguments: [false, true])
     func dynamicDNSBaselineDistinguishesPhysicalIPv6FromVPNOverride(sharedServer: Bool) throws {
-        let (state, system) = fixture(baseline: [], vpnDNSServer: "2001:0DB8:0000:0000:0000:0000:0000:0053")
+        let (initialState, system) = fixture(baseline: [], vpnDNSServer: "2001:0DB8:0000:0000:0000:0000:0000:0053")
+        var state = initialState
         try CommandRunner.withCommandHandler(system: system, system.handle) { () throws -> Void in
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
             system.dynamicServers = ["192.168.1.1", sharedServer ? "2001:db8::53" : "2001:db8::54", "fe80::1%en0"]
-            #expect(try manager.withdrawVPNDNS(using: state) == sharedServer)
-            #expect(try manager.cleanup(using: state) == sharedServer)
+            #expect(try manager.withdrawVPNDNS(using: &state, persistPreparedState: persistPreparedState) == sharedServer)
+            #expect(try manager.cleanup(using: state, persist: persistPreparedState) == sharedServer)
             #expect(try manager.activeDefaultResolverLeakState(using: state).usesVPNNameServers == !sharedServer)
         }
     }
 
     @Test
     func dynamicDNSInspectionFailureCannotCompleteCleanup() throws {
-        let (state, system) = fixture(baseline: [])
+        let (initialState, system) = fixture(baseline: [])
+        var state = initialState
         try CommandRunner.withCommandHandler(system: system, system.handle) { () throws -> Void in
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
             system.failDynamicLookup = true
-            #expect(throws: POSIXError.self) { try manager.withdrawVPNDNS(using: state) }
-            #expect(throws: POSIXError.self) { try manager.cleanup(using: state) }
+            #expect(throws: POSIXError.self) { try manager.withdrawVPNDNS(using: &state, persistPreparedState: persistPreparedState) }
+            #expect(throws: POSIXError.self) { try manager.cleanup(using: state, persist: persistPreparedState) }
         }
     }
 
@@ -504,8 +510,8 @@ struct DNSPublicationTests {
             return try system.handle(invocation)
         }) { () throws -> Void in
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
-            #expect(try manager.withdrawVPNDNS(using: state) == (source != "vpn"))
-            #expect(try manager.cleanup(using: state) == (source != "vpn"))
+            #expect(try manager.withdrawVPNDNS(using: &state, persistPreparedState: persistPreparedState) == (source != "vpn"))
+            #expect(try manager.cleanup(using: state, persist: persistPreparedState) == (source != "vpn"))
             #expect(try manager.validateCleanupState(using: state) == (source != "vpn"))
             if !scoped {
                 #expect(try manager.activeDefaultResolverLeakState(using: state).overlapsVPNSearchDomains == (source == "vpn"))
@@ -514,29 +520,56 @@ struct DNSPublicationTests {
     }
 
     @Test
+    func unappliedIPv6RestorationKeepsCleanupIncomplete() throws {
+        var state = makeSessionState(
+            pid: 1034, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
+            originalDNSServers: ["1.1.1.1"], originalSearchDomains: [], originalIPv6Mode: "Automatic",
+            tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
+        state.recordIPv6Override()
+        let system = MockSystem(
+            serviceName: "Wi-Fi", physicalGateway: "192.168.1.1", physicalInterface: "en0",
+            physicalDNSServers: ["1.1.1.1"], physicalSearchDomains: [], ipv6Mode: "Off", tunnelInterfaces: [])
+        system.afterServiceCommit = { kind in
+            if kind == .ipv6 { throw RouteManagerError.failedToInspectPhysicalDNS("Injected IPv6 apply failure") }
+        }
+        try CommandRunner.withCommandHandler(system: system, system.handle) { () throws -> Void in
+            let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
+            #expect(throws: (any Error).self, "A committed but unapplied IPv6 restore must keep its recovery record.") {
+                try manager.cleanup(using: state, persist: persistPreparedState)
+            }
+        }
+    }
+
+    @Test
     func partialDNSWriteFailureFlushesAndCannotCompleteCleanup() throws {
-        let (state, system) = fixture()
+        let (initialState, system) = fixture()
+        var state = initialState
         system.afterServiceCommit = { kind in
             if kind == .dns { throw RouteManagerError.dnsMutationMayHaveOccurred("Injected apply failure") }
         }
         try CommandRunner.withCommandHandler(system: system, system.handle) { () throws -> Void in
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
-            #expect(throws: RouteManagerError.self) { try manager.withdrawVPNDNS(using: state) }
+            #expect(throws: RouteManagerError.self) { try manager.withdrawVPNDNS(using: &state, persistPreparedState: persistPreparedState) }
             #expect(system.recordedCommands.contains("/usr/bin/dscacheutil -flushcache"))
             #expect(try manager.currentDNSSettings(using: state).dnsServers == ["1.1.1.1"])
-            #expect(try !manager.cleanup(using: state))
+            #expect(state.serviceMutations.contains { $0.kind == .dns }, "An unapplied restoration must keep its recovery record.")
+            #expect(throws: RouteManagerError.self, "Cleanup must keep retrying the apply instead of retiring the record.") {
+                try manager.cleanup(using: state, persist: persistPreparedState)
+            }
         }
     }
 
     @Test
     func partialResolverRemovalFailureFlushesAndPreservesUnremovedFiles() throws {
-        let (state, system) = fixture()
+        let (initialState, system) = fixture()
+        var state = initialState
         try CommandRunner.withCommandHandler(system: system, system.handle) { () throws -> Void in
             let manager = RouteManager(campusPolicy: policy, dnsPublicationTimeout: .zero)
             try manager.installResolverFiles(forDomains: ["case.edu", "cwru.edu"], nameServers: ["129.22.4.32"])
             let invalid = ResolverPaths.fileURL(for: "cwru.edu", in: manager.resolverDirectory)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: invalid.path)
-            #expect(throws: RouteManagerError.self) { try manager.withdrawVPNDNS(using: state) }
+            #expect(throws: RouteManagerError.self) { try manager.withdrawVPNDNS(using: &state, persistPreparedState: persistPreparedState) }
             #expect(!FileManager.default.fileExists(atPath: ResolverPaths.fileURL(for: "case.edu", in: manager.resolverDirectory).path))
             #expect(FileManager.default.fileExists(atPath: invalid.path))
             #expect(system.recordedCommands.contains("/usr/bin/dscacheutil -flushcache"))

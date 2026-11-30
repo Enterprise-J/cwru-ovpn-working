@@ -35,7 +35,6 @@ bool cwru_ovpn_client_start(cwru_ovpn_client_t *client,
                            char **error_message);
 
 void cwru_ovpn_client_stop(cwru_ovpn_client_t *client);
-void cwru_ovpn_client_shutdown(cwru_ovpn_client_t *client);
 void cwru_ovpn_client_reconnect(cwru_ovpn_client_t *client, int seconds);
 bool cwru_ovpn_client_is_running(const cwru_ovpn_client_t *client);
 
@@ -60,15 +59,17 @@ bool cwru_ovpn_profile_enumerate_connection_block_options(const char *connection
                                                           void *context,
                                                           char **error_message);
 
+bool cwru_ovpn_profile_check_eligibility(const char *profile_content, char **error_message);
+
 typedef void (*cwru_address_callback_t)(void *context, const char *address);
 bool cwru_resolve_addresses(const char *host, bool dual_stack, int timeout_seconds,
                             cwru_address_callback_t callback, void *context);
-bool cwru_resolve_gateway(const char *host, const char *server, int timeout_seconds,
+void cwru_resolve_gateway(const char *host, const char *server, int timeout_seconds,
                           cwru_address_callback_t callback, void *context);
 
 typedef struct cwru_power_observer cwru_power_observer_t;
 typedef void (*cwru_power_callback_t)(void *context, bool awake);
-cwru_power_observer_t *cwru_power_observe(cwru_power_callback_t callback, void *context);
+cwru_power_observer_t *cwru_power_observe_on_main_run_loop(cwru_power_callback_t callback, void *context);
 void cwru_power_stop(cwru_power_observer_t *observer);
 
 void cwru_ovpn_string_free(char *value);

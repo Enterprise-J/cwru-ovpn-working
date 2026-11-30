@@ -30,6 +30,10 @@ struct RemoteHostRouteLedgerEntry: Codable, Equatable {
                                   context: "saved remote-host route")
         let container = try decoder.container(keyedBy: CodingKeys.self)
         route = try container.decode(ManagedIPv4Route.self, forKey: .route)
+        guard route.isSafePhysicalHostRoute, !route.isInterfaceScoped else {
+            throw DecodingError.dataCorruptedError(forKey: .route, in: container,
+                                                   debugDescription: "The saved remote-host route is not an owned physical host route.")
+        }
         pid = try container.decode(Int32.self, forKey: .pid)
         processStartTime = try container.decode(ProcessStartTime.self, forKey: .processStartTime)
         executablePath = try container.decode(String.self, forKey: .executablePath)

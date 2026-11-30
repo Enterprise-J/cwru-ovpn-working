@@ -22,6 +22,9 @@ extension VPNController {
             throw VPNControllerError.operationFailed("Could not monitor physical IPv4 configuration.")
         }
         routeMonitor.physicalObserver = observer
+        routeMonitor.routingObserver = try RoutingTableObserver { [weak self] in
+            self?.scheduleRouteHealthCheck(reason: "routing table changed", delay: 1)
+        }
 
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
@@ -50,11 +53,18 @@ extension VPNController {
         routeMonitor.pathMonitor = monitor
         routeMonitor.hasSeenInitialPathUpdate = false
         EventLog.append(note: "Started network path monitor.", phase: sessionState.phase)
+        armRouteAudit()
+    }
+
+    func armRouteAudit() {
+        armRouteHealthCheck(delay: Self.routeAuditIntervalSeconds)
     }
 
     func stopRouteMonitor() {
         routeMonitor.physicalObserver?.cancel()
         routeMonitor.physicalObserver = nil
+        routeMonitor.routingObserver?.cancel()
+        routeMonitor.routingObserver = nil
         routeMonitor.needsPhysicalRouteRefresh = false
         routeMonitor.pathMonitor?.cancel()
         routeMonitor.pathMonitor = nil
@@ -71,12 +81,11 @@ extension VPNController {
         guard sessionState.connectedAt != nil, !isStopRequested, !isCleanupComplete else {
             return
         }
+        armRouteAudit()
 
         guard let client, cwru_ovpn_client_is_running(client) else {
-            let message = "The OpenVPN worker exited while the tunnel still appeared connected. Disconnecting to restore network configuration."
-            pendingDisconnectAlertMessage = pendingDisconnectAlertMessage ?? message
-            EventLog.append(note: message, phase: sessionState.phase)
-            requestStop(reason: "OpenVPN worker is no longer running", failed: true)
+            requestStop(reason: "OpenVPN worker is no longer running",
+                        failure: "The OpenVPN worker exited while the tunnel still appeared connected. Disconnecting to restore normal network settings.")
             return
         }
 
@@ -89,50 +98,46 @@ extension VPNController {
                 return
             }
 
+            var monitored = sessionState
+            guard try routeManager.monitorTunnel(using: &monitored, persistPreparedState: persistPreparedNetworkState) else {
+                requestStop(reason: "missing tunnel interface", failure: Self.missingTunnelFailure)
+                return
+            }
+            sessionState = monitored
+            saveStatusState()
             switch tunnelMode {
             case .split:
-                let snapshot = sessionState
-                let stillConnected = try routeManager.monitorSplitTunnel(using: snapshot)
-                if stillConnected {
-                    scheduleReachabilityProbeIfNeeded(reason: "route health check")
-                } else {
-                    emit("The VPN tunnel is no longer available. Disconnecting.", level: .error)
-                    EventLog.append(note: "Route health check detected a missing tunnel interface.", phase: sessionState.phase)
-                    requestStop(reason: "missing split-tunnel interface", failed: true)
-                }
+                scheduleReachabilityProbeIfNeeded(reason: "route health check")
             case .full:
-                var fullState = sessionState
-                let stillConnected = try routeManager.monitorFullTunnel(
-                    using: &fullState,
-                    persistPreparedState: persistPreparedNetworkState
-                )
-                if stillConnected {
-                    sessionState = fullState
-                    routeMonitor.controlChannelSettleCount = 0
-                    saveStatusState()
-                } else {
-                    emit("The VPN tunnel is no longer available. Disconnecting.", level: .error)
-                    EventLog.append(note: "Full-tunnel route health check detected a missing tunnel interface.",
-                                    phase: sessionState.phase)
-                    requestStop(reason: "missing full-tunnel interface", failed: true)
-                }
+                routeMonitor.resetControlChannelSettling()
+                markVerifiedPathRecoveredIfNeeded()
             }
-            if !isStopRequested {
-                handlePendingModeSwitch(trigger: "route health check")
+            handlePendingModeSwitch(trigger: "route health check")
+        } catch where tunnelMode == .full && routeManager.canDeferFullTunnelFailure(error, using: sessionState) {
+            let now = DispatchTime.now()
+            if let retryAt = routeMonitor.controlChannelSettleRetryAt, now < retryAt {
+                scheduleRouteHealthCheck(reason: "full-tunnel control channel is still settling",
+                                         delay: Double(retryAt.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000)
+                return
             }
-        } catch where tunnelMode == .full
-                    && routeMonitor.controlChannelSettleCount < Self.fullTunnelControlChannelSettleMaxRetries
-                    && routeManager.canDeferFullTunnelFailure(error, using: sessionState) {
+            guard routeMonitor.controlChannelSettleCount < Self.fullTunnelControlChannelSettleMaxRetries else {
+                failRouteHealthCheck(error)
+                return
+            }
             routeMonitor.controlChannelSettleCount += 1
+            routeMonitor.controlChannelSettleRetryAt = now + Self.transportReconnectSettleSeconds
             EventLog.append(note: "Full-tunnel control channel is still settling after a network change (attempt \(routeMonitor.controlChannelSettleCount) of \(Self.fullTunnelControlChannelSettleMaxRetries)). Waiting briefly before retrying.",
                             phase: sessionState.phase)
             requestOpenVPNTransportReconnect(reason: "full-tunnel control channel settling")
-            scheduleRouteHealthCheck(reason: "full-tunnel control channel is still settling", delay: 3)
+            scheduleRouteHealthCheck(reason: "full-tunnel control channel is still settling", delay: Self.transportReconnectSettleSeconds)
         } catch {
-            emit("The route health check failed: \(error.localizedDescription). Disconnecting.", level: .error)
-            EventLog.append(note: "Route check failed. Disconnecting: \(error.localizedDescription)", phase: sessionState.phase)
-            requestStop(reason: "route health check failed closed", failed: true)
+            failRouteHealthCheck(error)
         }
+    }
+
+    private func failRouteHealthCheck(_ error: Error) {
+        requestStop(reason: "route health check failed closed",
+                    failure: "The route health check failed: \(error.localizedDescription). Disconnecting to restore normal network settings.")
     }
 
     private func handlePathMonitorChange(reason: String) {
@@ -145,19 +150,22 @@ extension VPNController {
     }
 
     func scheduleRouteHealthCheck(reason: String, delay: Double = 0) {
-        guard sessionState.connectedAt != nil, !isStopRequested, !isCleanupComplete else {
-            return
+        if armRouteHealthCheck(delay: delay) {
+            appendRouteHealthCheckLog(reason: reason)
         }
+    }
 
-        guard let deadline = Self.routeHealthCheckSchedule(existingDeadline: routeMonitor.deadline,
+    @discardableResult
+    private func armRouteHealthCheck(delay: Double) -> Bool {
+        guard sessionState.connectedAt != nil, !isStopRequested, !isCleanupComplete,
+              let deadline = Self.routeHealthCheckSchedule(existingDeadline: routeMonitor.deadline,
                                                            proposed: .now() + delay) else {
-            return
+            return false
         }
 
         routeMonitor.generation += 1
         let generation = routeMonitor.generation
         routeMonitor.deadline = deadline
-        appendRouteHealthCheckLog(reason: reason)
         DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
             guard let self else {
                 return
@@ -168,6 +176,7 @@ extension VPNController {
             self.routeMonitor.deadline = nil
             self.performRouteHealthCheck()
         }
+        return true
     }
 
     private func appendRouteHealthCheckLog(reason: String) {
@@ -213,7 +222,7 @@ extension VPNController {
         } catch {
             if rescheduleIfSettling {
                 routeMonitor.needsPhysicalRouteRefresh = true
-                try routeManager.validateNetworkSafetyWhileSettling(using: sessionState)
+                try routeManager.validateSettlingNetworkSafety(using: sessionState)
                 EventLog.append(note: "Physical network is still settling after \(reason): \(error.localizedDescription)",
                                 phase: sessionState.phase)
                 scheduleRouteHealthCheck(reason: "the physical network is still settling", delay: 3)
@@ -226,7 +235,7 @@ extension VPNController {
 
         guard let physicalDNSConfiguration = try routeManager.serviceStore.activeService(for: physicalNetwork.interfaceName) else {
             if rescheduleIfSettling {
-                try routeManager.validateNetworkSafetyWhileSettling(using: sessionState)
+                try routeManager.validateSettlingNetworkSafety(using: sessionState)
                 EventLog.append(note: "Could not read the active DNS service after \(reason). Waiting for the network to settle.",
                                 phase: sessionState.phase)
                 scheduleRouteHealthCheck(reason: "the active DNS service is still settling", delay: 3)
@@ -254,14 +263,10 @@ extension VPNController {
         EventLog.append(note: "Captured physical network or DNS change after \(reason): \(sessionState.physicalGateway)/\(sessionState.physicalInterface) to \(physicalNetwork.gateway)/\(physicalNetwork.interfaceName).",
                         phase: sessionState.phase)
         if migration.shouldRestorePreviousService {
-            func retireService(_ change: ServiceMutation) throws {
-                var previous = sessionState
-                previous.retire(change)
-                try persistPreparedNetworkState(previous)
-                migration.state.retire(change)
-            }
-            try routeManager.restoreService(.dns, using: sessionState, restored: retireService)
-            try routeManager.restoreService(.ipv6, using: sessionState, restored: retireService)
+            var previous = sessionState
+            try routeManager.restoreService(.dns, using: &previous, persistPreparedState: persistPreparedNetworkState)
+            try routeManager.restoreService(.ipv6, using: &previous, persistPreparedState: persistPreparedNetworkState)
+            migration.state.serviceMutations = previous.serviceMutations
         }
 
         sessionState = migration.state
@@ -284,8 +289,8 @@ extension VPNController {
         case .unchanged:
             return .unchanged
         case .deferred:
-            markTransportDegraded(.reconnecting,
-                                  detail: "The physical network is unavailable. Waiting for the connection to recover.")
+            markTransportDegraded(.networkSettling,
+                                  detail: "The physical network is unavailable. Waiting for it to settle.")
             return .deferred
         case .migrated(let affecting):
             transportAffecting = affecting
@@ -299,11 +304,14 @@ extension VPNController {
         case .full:
             try routeManager.applyFullTunnelSafety(using: &updatedState,
                                                    persistPreparedState: persistPreparedNetworkState)
-            routeMonitor.controlChannelSettleCount = 0
+            routeMonitor.resetControlChannelSettling()
         }
         sessionState = updatedState
         try saveState()
         updateMenuBar()
+        if tunnelMode == .full, !transportAffecting {
+            markVerifiedPathRecoveredIfNeeded()
+        }
         scheduleReachabilityProbeIfNeeded(reason: "physical network change")
         if transportAffecting && reconnectTransport {
             requestOpenVPNTransportReconnect(reason: "\(tunnelMode.modeDescription) physical network repair")

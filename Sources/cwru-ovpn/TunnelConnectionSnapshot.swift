@@ -31,6 +31,19 @@ struct TunnelDNSConfiguration: Codable, Equatable {
         servers.sorted { $0.priority < $1.priority }.flatMap { $0.addresses.map(\.address) }.uniqued()
     }
 
+    var withRelativeDomainNames: TunnelDNSConfiguration {
+        TunnelDNSConfiguration(
+            servers: servers.map {
+                Server(priority: $0.priority, addresses: $0.addresses, domains: $0.domains.map(Self.relativeName),
+                       security: $0.security, transport: $0.transport, sni: $0.sni)
+            },
+            searchDomains: searchDomains.map(Self.relativeName))
+    }
+
+    private static func relativeName(_ name: String) -> String {
+        name.count > 1 && name.hasSuffix(".") ? String(name.dropLast()) : name
+    }
+
     func validateForSystemDNS() throws {
         guard searchDomains.allSatisfy(NetworkValidation.isValidDomainName) else {
             throw RouteManagerError.failedToInspectPhysicalDNS("The pushed search domain is invalid.")

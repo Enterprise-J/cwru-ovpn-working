@@ -1,5 +1,4 @@
 import Foundation
-import Darwin
 
 enum ResolverPaths {
     static let directory = URL(fileURLWithPath: "/private/etc/resolver", isDirectory: true)

@@ -5,52 +5,90 @@ extension VPNController {
         guard !isCleanupComplete, !isStopRequested else {
             return
         }
-
         do {
             try applyPendingModeSwitchIfNeeded(trigger: trigger)
         } catch {
-            emit("Mode switch failed: \(error.localizedDescription)", level: .error)
-            EventLog.append(note: "Mode switch failed: \(error.localizedDescription)", phase: sessionState.phase)
+            reportModeSwitchFailure(error, alert: false)
+        }
+    }
+
+    func handleSessionLedgerChange(remainingRetries: Int = VPNController.ledgerReadRetries) {
+        guard !isCleanupComplete else {
+            return
+        }
+        switch SessionState.loadResult() {
+        case .missing:
+            return
+        case .invalid(let message):
+            EventLog.append(note: "Could not read the session record after it changed: \(message)", phase: sessionState.phase)
+            guard remainingRetries > 0 else {
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.handleSessionLedgerChange(remainingRetries: remainingRetries - 1)
+            }
+            return
+        case .loaded(let persisted):
+            sessionState = Self.sessionStateForSave(currentState: sessionState, persistedState: persisted)
+        }
+        updateMenuBar()
+        if sessionState.stopRequestedByUser {
+            requestStop(reason: "disconnect requested")
+        } else if let request = sessionState.modeRequest, request.deferral == nil {
+            handlePendingModeSwitch(trigger: "mode request")
+        }
+    }
+
+    func requestMenuBarModeSwitch(to targetMode: AppTunnelMode) {
+        guard [.connected, .connecting, .authPending].contains(sessionState.phase) else {
+            return
+        }
+        do {
+            try saveState { $0 = $0.requestingModeSwitch(to: targetMode) }
+            updateMenuBar()
+            try applyPendingModeSwitchIfNeeded(trigger: "menu bar")
+        } catch {
+            reportModeSwitchFailure(error, alert: !isStopRequested)
+        }
+    }
+
+    private func reportModeSwitchFailure(_ error: Error, alert: Bool) {
+        let message = "Mode switch failed: \(error.localizedDescription)"
+        emit(message, level: .error)
+        EventLog.append(note: message, phase: sessionState.phase)
+        if alert {
+            UserAlert.present(message, style: .warning)
         }
     }
 
     func applyPendingModeSwitchIfNeeded(trigger: String) throws {
-        guard sessionState.transportHealth != .reconnecting, sessionState.transportHealth != .hostPathDegraded,
-              sessionState.phase == .connected,
-              let persistedState = SessionState.load(),
-              persistedState.pid == sessionState.pid,
-              persistedState.executablePath == sessionState.executablePath,
-              persistedState.processStartTime == sessionState.processStartTime else {
+        let transportRecovering = (sessionState.transportHealth?.precedence ?? 0) > TransportRecoveryState.stabilizing.precedence
+        guard sessionState.phase == .connected,
+              let pending = Self.sessionStateForSave(currentState: sessionState, persistedState: SessionState.load()).modeRequest,
+              !(transportRecovering && pending.deferral != nil) else {
             return
         }
-
-        sessionState = Self.sessionStateForSave(
-            currentState: sessionState,
-            persistedState: persistedState
-        )
-        guard let request = sessionState.modeRequest else { return }
-        sessionState = try SessionControl.updateActiveSessionRequest(expectedSession: sessionState) { current in
-            var updated = current
-            _ = updated.claim(request)
-            return updated
+        var claimed: ModeRequest?
+        try saveState { state in
+            if let request = state.modeRequest, state.claim(request) { claimed = request }
         }
-        if sessionState.applyingModeRequest?.id == request.id { try applyModeSwitch(request, trigger: trigger) }
+        guard let claimed else { return }
+        if transportRecovering {
+            deferModeSwitch(to: claimed.mode, reason: "the VPN connection is recovering", trigger: trigger)
+        } else {
+            try applyModeSwitch(claimed, trigger: trigger)
+        }
     }
 
     private func applyModeSwitch(_ request: ModeRequest,
                                  trigger: String) throws {
-        guard sessionState.transportHealth != .reconnecting, sessionState.transportHealth != .hostPathDegraded,
-              sessionState.phase == .connected else {
-            return
-        }
-
         let requestedMode = request.mode
         if requestedMode == tunnelMode {
             if sessionState.lastEventName == "MODE_SWITCH_DEFERRED" {
                 sessionState.lastEventName = nil
                 sessionState.diagnosticDetail = nil
             }
-            try saveState(finishing: request)
+            guard recordAppliedModeSwitch(request) else { return }
             continuePendingModeSwitchIfNeeded()
             updateMenuBar()
             return
@@ -58,9 +96,9 @@ extension VPNController {
 
         if let tunnelName = sessionState.tunnelName,
            !routeManager.tunnelInterfaceIsPresent(named: tunnelName) {
-            try deferModeSwitch(to: requestedMode,
-                                reason: "tunnel interface \(tunnelName) is unavailable",
-                                trigger: trigger)
+            deferModeSwitch(to: requestedMode,
+                            reason: "tunnel interface \(tunnelName) is unavailable",
+                            trigger: trigger)
             return
         }
         emit("Switching to \(requestedMode.modeDescription) mode.")
@@ -79,9 +117,9 @@ extension VPNController {
                 rescheduleIfSettling: true
             )
             if case .deferred = migration {
-                try deferModeSwitch(to: requestedMode,
-                                    reason: "the physical network is still settling",
-                                    trigger: trigger)
+                deferModeSwitch(to: requestedMode,
+                                reason: "the physical network is still settling",
+                                trigger: trigger)
                 return
             }
             updatedState = sessionState
@@ -102,7 +140,7 @@ extension VPNController {
             let modeSwitchError = error
             var rollbackState = sessionState
             rollbackState.lastEventName = "MODE_SWITCH_FAILED"
-            rollbackState.diagnosticDetail = "Mode switch to \(requestedMode.modeDescription) failed: \(modeSwitchError.localizedDescription)"
+            rollbackState.diagnosticDetail = "The switch to \(requestedMode.modeDescription) mode failed: \(modeSwitchError.localizedDescription)"
 
             var rollbackError: Error?
             do {
@@ -123,22 +161,19 @@ extension VPNController {
                 rollbackState.tunnelMode = previousMode
                 sessionState = rollbackState
                 tunnelMode = previousMode
-                try saveState(finishing: request, outcome: .rolledBack, detail: rollbackState.diagnosticDetail)
+                try saveState { $0.finish(request, outcome: .rolledBack, detail: rollbackState.diagnosticDetail) }
             } catch {
                 rollbackError = error
             }
 
             if let rollbackError {
-                rollbackState = sessionState
                 let detail = "Mode switch failed, and restoring \(previousMode.modeDescription) mode also failed. Disconnecting to avoid inconsistent routing or DNS. Switch error: \(modeSwitchError.localizedDescription). Restore error: \(rollbackError.localizedDescription)"
-                rollbackState.lastEventName = "MODE_SWITCH_ROLLBACK_FAILED"
-                rollbackState.diagnosticDetail = detail
-                sessionState = rollbackState
                 tunnelMode = previousMode
-                try saveState(finishing: request, outcome: .recoveryRequired, detail: detail)
-                updateMenuBar()
-                EventLog.append(note: detail, phase: sessionState.phase)
-                requestStop(reason: "mode switch rollback failed", failed: true)
+                sessionState.lastEventName = "MODE_SWITCH_ROLLBACK_FAILED"
+                sessionState.diagnosticDetail = detail
+                let recorded = Result { try saveState { $0.finish(request, outcome: .recoveryRequired, detail: detail) } }
+                requestStop(reason: "mode switch rollback failed", failure: detail)
+                try recorded.get()
                 throw VPNControllerError.modeSwitchRollbackFailed(detail)
             }
 
@@ -154,14 +189,15 @@ extension VPNController {
         updatedState.diagnosticDetail = nil
         sessionState = updatedState
 
-        try startRouteMonitorIfNeeded()
         if requestedMode == .split {
             scheduleReachabilityProbeIfNeeded(reason: "mode switch")
         } else {
             invalidateReachabilityProbe()
         }
 
-        try saveState(finishing: request)
+        routeMonitor.resetControlChannelSettling()
+        armRouteAudit()
+        guard recordAppliedModeSwitch(request) else { return }
         continuePendingModeSwitchIfNeeded()
         updateMenuBar()
 
@@ -170,72 +206,58 @@ extension VPNController {
         emit("Switched to \(requestedMode.modeDescription) mode.")
     }
 
-    private func deferModeSwitch(to requestedMode: AppTunnelMode, reason: String, trigger: String) throws {
-        let message = "Mode switch to \(requestedMode.modeDescription) is queued while the VPN reconnects and will apply automatically once the connection recovers."
-        sessionState = try SessionControl.updateActiveSessionRequest(expectedSession: sessionState) { current in
-            var updated = current
-            guard var request = current.applyingModeRequest else { return current }
-            if current.modeRequest == nil {
-                request.deferral = message
-                updated.modeRequest = request
-                updated.applyingModeRequest = nil
-            } else { updated.finish(request, outcome: .superseded) }
-            return updated
+    private func recordAppliedModeSwitch(_ request: ModeRequest) -> Bool {
+        do {
+            try saveState { $0.finish(request, outcome: .applied) }
+            return true
+        } catch {
+            failUnrecordedModeSwitch(error)
+            return false
         }
-        sessionState.lastEventName = "MODE_SWITCH_DEFERRED"
-        sessionState.diagnosticDetail = message
-        try saveState()
+    }
+
+    private func failUnrecordedModeSwitch(_ error: Error) {
+        failSession(event: "MODE_SWITCH_UNRECORDED",
+                    message: "Could not record the mode switch state: \(error.localizedDescription). Disconnecting to keep the recovery record consistent.")
+    }
+
+    private func deferModeSwitch(to requestedMode: AppTunnelMode, reason: String, trigger: String) {
+        let message = "The switch to \(requestedMode.modeDescription) mode is queued because \(reason). It will apply automatically."
+        var superseded = false
+        do {
+            try saveState { state in
+                guard var request = state.applyingModeRequest else { return }
+                guard state.modeRequest == nil else {
+                    state.finish(request, outcome: .superseded)
+                    superseded = true
+                    return
+                }
+                request.deferral = message
+                state.modeRequest = request
+                state.applyingModeRequest = nil
+                state.lastEventName = "MODE_SWITCH_DEFERRED"
+                state.diagnosticDetail = message
+            }
+        } catch {
+            failUnrecordedModeSwitch(error)
+            return
+        }
         updateMenuBar()
+        guard !superseded else {
+            continuePendingModeSwitchIfNeeded()
+            return
+        }
         EventLog.append(note: "Deferred mode switch to \(requestedMode.modeDescription) because \(reason) (trigger: \(trigger)).",
                         phase: sessionState.phase)
         emit(message)
     }
 
-    private func continuePendingModeSwitchIfNeeded() {
+    func continuePendingModeSwitchIfNeeded() {
         guard sessionState.requestedTunnelMode != nil else {
             return
         }
         DispatchQueue.main.async { [weak self] in
             self?.handlePendingModeSwitch(trigger: "pending request")
-        }
-    }
-
-    func requestMenuBarModeSwitch() {
-        guard !isCleanupComplete, !isStopRequested else {
-            return
-        }
-
-        let targetMode = (sessionState.requestedTunnelMode ?? tunnelMode) == .split ? AppTunnelMode.full : .split
-
-        switch sessionState.phase {
-        case .connected:
-            do {
-                sessionState = try SessionControl.updateActiveSessionRequest(expectedSession: sessionState) {
-                    $0.requestingModeSwitch(to: targetMode)
-                }
-                try applyPendingModeSwitchIfNeeded(trigger: "menu bar")
-            } catch {
-                emit("Mode switch failed: \(error.localizedDescription)", level: .error)
-                EventLog.append(note: "Mode switch failed: \(error.localizedDescription)", phase: sessionState.phase)
-            }
-
-        case .connecting, .authPending:
-            do {
-                sessionState = try SessionControl.updateActiveSessionRequest(expectedSession: sessionState) {
-                    $0.requestingModeSwitch(to: targetMode)
-                }
-                updateMenuBar()
-                emit("Queued \(targetMode.modeDescription) mode switch until the VPN connects.")
-                EventLog.append(note: "Queued mode switch to \(targetMode.modeDescription) from the menu bar.",
-                                phase: sessionState.phase)
-            } catch {
-                emit("Could not queue mode switch: \(error.localizedDescription)", level: .error)
-                EventLog.append(note: "Could not queue mode switch: \(error.localizedDescription)",
-                                phase: sessionState.phase)
-            }
-
-        case .disconnecting, .disconnected, .failed:
-            break
         }
     }
 }

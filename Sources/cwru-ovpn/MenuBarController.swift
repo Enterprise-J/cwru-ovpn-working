@@ -10,137 +10,91 @@ struct MenuBarSnapshot: Equatable, Codable {
     let statusText: String
     let gatewayText: String
     let estimatedSessionText: String
+    let detail: String?
 }
 
 @MainActor
 final class MenuBarController: NSObject {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let menu = NSMenu()
-    private let titleItem = NSMenuItem(title: AppIdentity.displayName, action: nil, keyEquivalent: "")
-    private let statusSeparatorItem = NSMenuItem.separator()
-    private let statusItemRow = NSMenuItem(title: "Connecting", action: nil, keyEquivalent: "")
-    private let modeItem = NSMenuItem(title: "Mode: Split Tunnel", action: nil, keyEquivalent: "")
-    private let gatewayItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let estimatedSessionItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let actionSeparatorItem = NSMenuItem.separator()
-    private let switchModeItem = NSMenuItem(title: "Switch to Full Tunnel", action: nil, keyEquivalent: "")
-    private let retrySignInItem = NSMenuItem(title: "Retry sign-in", action: nil, keyEquivalent: "")
-    private let disconnectItem = NSMenuItem(title: "Disconnect", action: nil, keyEquivalent: "")
+    private let statusRow = NSMenuItem()
+    private let modeRow = NSMenuItem()
+    private let detailRow = NSMenuItem()
+    private let gatewayRow = NSMenuItem()
+    private let estimatedSessionRow = NSMenuItem()
+    private let actionSeparator = NSMenuItem.separator()
+    private let selectModeItem = NSMenuItem()
+    private let retrySignInItem = NSMenuItem(title: "Retry Sign-In", action: nil, keyEquivalent: "")
+    private let disconnectItem = NSMenuItem()
+    private var selectableMode = AppTunnelMode.full
 
-    private var snapshot: MenuBarSnapshot?
-
-    var onSwitchMode: (() -> Void)?
+    var onSelectMode: ((AppTunnelMode) -> Void)?
     var onRetrySignIn: (() -> Void)?
     var onDisconnect: (() -> Void)?
 
     override init() {
         super.init()
-
-        if let button = statusItem.button {
-            let indicator = SessionPresentation.statusIndicator(for: .connecting, tunnelMode: .split)
-            Self.applyStatusIndicator(indicator, to: button)
-            button.toolTip = "\(AppIdentity.bundleName): \(indicator.rawValue) Connecting"
-        }
-
-        titleItem.isEnabled = false
-        statusItemRow.isEnabled = false
-        modeItem.isEnabled = false
-        modeItem.isHidden = true
-        gatewayItem.isEnabled = false
-        gatewayItem.isHidden = true
-        estimatedSessionItem.isEnabled = false
-        estimatedSessionItem.isHidden = true
-        actionSeparatorItem.isHidden = true
-        switchModeItem.isHidden = true
-        retrySignInItem.isHidden = true
-        disconnectItem.isHidden = true
-
-        switchModeItem.target = self
-        switchModeItem.action = #selector(handleSwitchMode)
-
+        selectModeItem.target = self
+        selectModeItem.action = #selector(handleSelectMode)
         retrySignInItem.target = self
         retrySignInItem.action = #selector(handleRetrySignIn)
-
         disconnectItem.target = self
         disconnectItem.action = #selector(handleDisconnect)
-
-        menu.addItem(titleItem)
-        menu.addItem(statusSeparatorItem)
-        menu.addItem(statusItemRow)
-        menu.addItem(modeItem)
-        menu.addItem(gatewayItem)
-        menu.addItem(estimatedSessionItem)
-        menu.addItem(actionSeparatorItem)
-        menu.addItem(switchModeItem)
-        menu.addItem(retrySignInItem)
-        menu.addItem(disconnectItem)
-
+        for item in [modeRow, detailRow, gatewayRow, estimatedSessionRow, actionSeparator,
+                     selectModeItem, retrySignInItem, disconnectItem] {
+            item.isHidden = true
+        }
+        for item in [NSMenuItem(title: AppIdentity.displayName, action: nil, keyEquivalent: ""), .separator(),
+                     statusRow, modeRow, detailRow, gatewayRow, estimatedSessionRow, actionSeparator,
+                     selectModeItem, retrySignInItem, disconnectItem] {
+            menu.addItem(item)
+        }
         statusItem.menu = menu
+        show(SessionPresentation.statusIndicator(for: .connecting, tunnelMode: .split), statusText: "Connecting", details: [])
     }
 
     func update(with snapshot: MenuBarSnapshot) {
-        guard snapshot != self.snapshot else {
-            return
-        }
-        self.snapshot = snapshot
-        let indicator = SessionPresentation.statusIndicator(
-            for: snapshot.transportDegraded ? .connecting : snapshot.phase,
-            tunnelMode: snapshot.tunnelMode
-        )
-        let targetMode = (snapshot.requestedTunnelMode ?? snapshot.tunnelMode) == .split ? AppTunnelMode.full : .split
         let connected = snapshot.phase == .connected
-        statusItemRow.title = SessionPresentation.statusLine(title: snapshot.statusText)
-        modeItem.title = "Mode: \(snapshot.tunnelMode.displayName)"
-        modeItem.isHidden = !connected
-        gatewayItem.title = snapshot.gatewayText
-        gatewayItem.isHidden = !connected || snapshot.gatewayText.isEmpty
-        estimatedSessionItem.title = snapshot.estimatedSessionText
-        estimatedSessionItem.isHidden = !connected || snapshot.estimatedSessionText.isEmpty
-
         let actionable = connected || snapshot.phase == .connecting || snapshot.phase == .authPending
-        switchModeItem.isHidden = !actionable
-        switchModeItem.isEnabled = actionable
-        switchModeItem.title = snapshot.requestedTunnelMode.map { "Cancel switch to \($0.displayName)" }
-            ?? "Switch to \(targetMode.displayName)"
-        retrySignInItem.isHidden = !snapshot.canRetrySignIn
-        retrySignInItem.isEnabled = snapshot.canRetrySignIn
+        modeRow.title = "Mode: \(snapshot.tunnelMode.displayName)"
+        modeRow.isHidden = !connected
+        detailRow.title = snapshot.detail ?? ""
+        detailRow.isHidden = snapshot.detail == nil
+        gatewayRow.title = snapshot.gatewayText
+        gatewayRow.isHidden = !connected || snapshot.gatewayText.isEmpty
+        estimatedSessionRow.title = snapshot.estimatedSessionText
+        estimatedSessionRow.isHidden = !connected || snapshot.estimatedSessionText.isEmpty
 
+        selectableMode = snapshot.requestedTunnelMode == nil ? snapshot.tunnelMode.opposite : snapshot.tunnelMode
+        selectModeItem.title = snapshot.requestedTunnelMode.map { "Cancel Switch to \($0.displayName)" }
+            ?? "Switch to \(selectableMode.displayName)"
+        selectModeItem.isHidden = !actionable
+        retrySignInItem.isHidden = !snapshot.canRetrySignIn
         disconnectItem.title = connected ? "Disconnect" : "Cancel"
         disconnectItem.isHidden = !actionable
-        disconnectItem.isEnabled = actionable
-        actionSeparatorItem.isHidden = !actionable
+        actionSeparator.isHidden = !actionable
 
-        if let button = statusItem.button {
-            Self.applyStatusIndicator(indicator, to: button)
-            let tooltipDetails = [
-                snapshot.gatewayText,
-                snapshot.estimatedSessionText
-            ].filter { !$0.isEmpty }
-            button.toolTip = ([
-                "\(AppIdentity.bundleName): \(indicator.rawValue) \(snapshot.statusText)"
-            ] + tooltipDetails).joined(separator: " - ")
-        }
+        let indicator = SessionPresentation.statusIndicator(for: snapshot.transportDegraded ? .connecting : snapshot.phase,
+                                                            tunnelMode: snapshot.tunnelMode)
+        show(indicator, statusText: snapshot.statusText,
+             details: [snapshot.detail ?? "", snapshot.gatewayText, snapshot.estimatedSessionText].filter { !$0.isEmpty })
     }
 
-    func close() {
-        NSStatusBar.system.removeStatusItem(statusItem)
-    }
-
-    private static func applyStatusIndicator(_ indicator: SessionPresentation.StatusIndicator,
-                                             to button: NSStatusBarButton) {
-        guard let image = NSImage(systemSymbolName: indicator.symbolName,
-                                  accessibilityDescription: AppIdentity.bundleName) else {
+    private func show(_ indicator: SessionPresentation.StatusIndicator, statusText: String, details: [String]) {
+        statusRow.title = SessionPresentation.statusLine(title: statusText)
+        guard let button = statusItem.button else { return }
+        guard let image = NSImage(systemSymbolName: indicator.symbolName, accessibilityDescription: AppIdentity.bundleName) else {
             preconditionFailure("Required status bar symbol \(indicator.symbolName) is unavailable.")
         }
         image.isTemplate = true
-        button.title = ""
         button.image = image
         button.imagePosition = .imageOnly
+        button.toolTip = (["\(AppIdentity.bundleName): \(statusText)"] + details).joined(separator: " - ")
     }
 
     @objc
-    private func handleSwitchMode() {
-        onSwitchMode?()
+    private func handleSelectMode() {
+        onSelectMode?(selectableMode)
     }
 
     @objc

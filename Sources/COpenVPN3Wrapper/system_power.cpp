@@ -26,7 +26,7 @@ static void power_changed(void *context, io_service_t, natural_t message, void *
         observer.callback(observer.context, true);
 }
 
-cwru_power_observer_t *cwru_power_observe(cwru_power_callback_t callback, void *context)
+cwru_power_observer_t *cwru_power_observe_on_main_run_loop(cwru_power_callback_t callback, void *context)
 {
     if (!callback)
         return nullptr;

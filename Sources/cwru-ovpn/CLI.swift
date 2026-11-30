@@ -1,12 +1,11 @@
-import Darwin
 import Foundation
 
 enum CLICommand {
     case connect(configFilePath: String?,
                  verbosityOverride: AppVerbosity?,
                  tunnelModeOverride: AppTunnelMode?,
-                 foregroundRequested: Bool,
-                 backgroundChild: Bool)
+                 foregroundRequested: Bool)
+    case controller
     case disconnect(force: Bool)
     case status
     case logs(tailCount: Int)
@@ -17,8 +16,8 @@ enum CLICommand {
     case setup(profileSourcePath: String?)
     case uninstall(purge: Bool)
     case installShellIntegration(preferredShellPath: String?)
-    case cleanupWatchdog(parentPID: Int32, parentStartTime: ProcessStartTime)
-    case showAlert(message: String)
+    case cleanupWatchdog(parentPID: Int32, parentStartTime: ProcessStartTime, privacyMode: Bool)
+    case showAlert(message: String, style: UserAlertStyle)
     case help
 }
 
@@ -27,6 +26,7 @@ enum CLIError: LocalizedError {
     case missingProfile
     case missingValue(String)
     case unexpectedArgument(String)
+    case duplicateOption(String)
     case invalidVerbosity(String)
     case invalidTunnelMode(String)
     case invalidPID(String)
@@ -42,6 +42,8 @@ enum CLIError: LocalizedError {
             return "Missing value for \(argument)."
         case .unexpectedArgument(let argument):
             return "Unexpected argument: \(argument)"
+        case .duplicateOption(let option):
+            return "\(option) was given more than once."
         case .invalidVerbosity(let value):
             return "Invalid verbosity '\(value)'. Use silent, daily, or debug."
         case .invalidTunnelMode(let value):
@@ -57,35 +59,50 @@ enum CLIError: LocalizedError {
 private struct OptionScanner {
     private let arguments: [String]
     private var index = 1
+    private var seenOptions: Set<String> = []
 
     init(_ arguments: [String]) {
         self.arguments = arguments
     }
 
-    mutating func next() -> String? {
+    mutating func next() throws -> String? {
         guard index < arguments.count else {
             return nil
+        }
+        defer { index += 1 }
+        let argument = arguments[index]
+        if argument.hasPrefix("--") {
+            guard seenOptions.insert(argument).inserted else {
+                throw CLIError.duplicateOption(argument)
+            }
+        }
+        return argument
+    }
+
+    mutating func value(for option: String) throws -> String {
+        guard index >= arguments.count || !arguments[index].hasPrefix("--") else {
+            throw CLIError.missingValue(option)
+        }
+        return try text(for: option)
+    }
+
+    mutating func text(for option: String) throws -> String {
+        guard index < arguments.count else {
+            throw CLIError.missingValue(option)
         }
         defer { index += 1 }
         return arguments[index]
     }
 
-    mutating func value(for option: String) throws -> String {
-        guard let value = next(), !value.hasPrefix("--") else {
-            throw CLIError.missingValue(option)
-        }
-        return value
-    }
-
     mutating func requireEmpty() throws {
-        if let extra = next() {
+        if let extra = try next() {
             throw CLIError.unexpectedArgument(extra)
         }
     }
 
     mutating func flag(_ name: String) throws -> Bool {
         var present = false
-        while let option = next() {
+        while let option = try next() {
             guard option == name else {
                 throw CLIError.unexpectedArgument(option)
             }
@@ -96,7 +113,7 @@ private struct OptionScanner {
 
     mutating func singleValue(for name: String) throws -> String? {
         var value: String?
-        while let option = next() {
+        while let option = try next() {
             guard option == name else {
                 throw CLIError.unexpectedArgument(option)
             }
@@ -142,13 +159,32 @@ enum CLI {
         case "install-shell-integration":
             return .installShellIntegration(preferredShellPath: try options.singleValue(for: "--shell"))
         case "show-alert":
-            guard let message = try options.singleValue(for: "--message") else {
+            var message: String?
+            var style: UserAlertStyle?
+            while let option = try options.next() {
+                switch option {
+                case "--message":
+                    message = try options.text(for: option)
+                case "--style":
+                    let value = try options.value(for: option)
+                    guard let parsed = UserAlertStyle(rawValue: value) else {
+                        throw CLIError.unexpectedArgument(value)
+                    }
+                    style = parsed
+                default:
+                    throw CLIError.unexpectedArgument(option)
+                }
+            }
+            guard let message else {
                 throw CLIError.missingValue("--message")
             }
-            return .showAlert(message: message)
+            guard let style else {
+                throw CLIError.missingValue("--style")
+            }
+            return .showAlert(message: message, style: style)
         case "logs":
             var tailCount = 40
-            while let option = options.next() {
+            while let option = try options.next() {
                 guard option == "--tail" else {
                     throw CLIError.unexpectedArgument(option)
                 }
@@ -163,7 +199,8 @@ enum CLI {
             var parentPID: Int32?
             var seconds: UInt64?
             var microseconds: UInt64?
-            while let option = options.next() {
+            var privacyMode: Bool?
+            while let option = try options.next() {
                 switch option {
                 case "--parent-pid":
                     let value = try options.value(for: option)
@@ -175,6 +212,12 @@ enum CLI {
                     seconds = try Self.unsigned(try options.value(for: option))
                 case "--parent-start-microseconds":
                     microseconds = try Self.unsigned(try options.value(for: option))
+                case "--privacy-mode":
+                    let value = try options.value(for: option)
+                    guard let parsed = ["on": true, "off": false][value] else {
+                        throw CLIError.unexpectedArgument(value)
+                    }
+                    privacyMode = parsed
                 default:
                     throw CLIError.unexpectedArgument(option)
                 }
@@ -188,15 +231,18 @@ enum CLI {
             guard let microseconds else {
                 throw CLIError.missingValue("--parent-start-microseconds")
             }
+            guard let privacyMode else {
+                throw CLIError.missingValue("--privacy-mode")
+            }
             return .cleanupWatchdog(parentPID: parentPID,
-                                    parentStartTime: ProcessStartTime(seconds: seconds, microseconds: microseconds))
+                                    parentStartTime: ProcessStartTime(seconds: seconds, microseconds: microseconds),
+                                    privacyMode: privacyMode)
         case "connect":
             var configFilePath: String?
             var verbosityOverride: AppVerbosity?
             var tunnelModeOverride: AppTunnelMode?
             var foregroundRequested = false
-            var backgroundChild = false
-            while let option = options.next() {
+            while let option = try options.next() {
                 switch option {
                 case "--config":
                     configFilePath = try options.value(for: option)
@@ -214,8 +260,6 @@ enum CLI {
                     tunnelModeOverride = parsed
                 case "--foreground":
                     foregroundRequested = true
-                case "--background-child":
-                    backgroundChild = true
                 default:
                     throw CLIError.unexpectedArgument(option)
                 }
@@ -223,8 +267,10 @@ enum CLI {
             return .connect(configFilePath: configFilePath,
                             verbosityOverride: verbosityOverride,
                             tunnelModeOverride: tunnelModeOverride,
-                            foregroundRequested: foregroundRequested,
-                            backgroundChild: backgroundChild)
+                            foregroundRequested: foregroundRequested)
+        case "controller":
+            try options.requireEmpty()
+            return .controller
         default:
             throw CLIError.unexpectedArgument(command)
         }
@@ -241,6 +287,8 @@ enum CLI {
         print("""
         Usage: \(AppIdentity.executableName) COMMAND [OPTIONS]
 
+        connect, disconnect, setup and uninstall run with sudo.
+
         Commands:
           connect [OPTIONS]       Connect to the VPN.
             --mode MODE           Use full or split tunnel mode.
@@ -252,8 +300,8 @@ enum CLI {
           status                  Show current tunnel, route, and DNS status.
           logs [--tail COUNT]     Show the last COUNT log lines, defaulting to 40.
           doctor                  Inspect the installation, routes, and DNS.
-          setup [--profile PATH]  Run with sudo to install cwru-ovpn or approve an
-                                  autologin .ovpn profile at PATH.
+          setup [--profile PATH]  Install cwru-ovpn or approve an autologin .ovpn
+                                  profile at PATH.
           uninstall [--purge]     Remove the installed app and shell shortcuts. Pass
                                   --purge to also remove ~/.cwru-ovpn.
           version                 Print the program version.

@@ -11,7 +11,7 @@ extension RouteManager {
         state.pendingTransportEndpoint = endpoint
         try persistPreparedState(state)
         let mode = state.tunnelMode
-        _ = try ensureRemoteHostRoutes(using: &state, mode: mode,
+        try ensureRemoteHostRoutes(using: &state, mode: mode,
                                        context: "transport endpoint preparation",
                                        persistPreparedState: persistPreparedState)
         try assertControlChannelEgressesPhysically(using: state, tunnelName: state.tunnelName ?? "")
@@ -19,26 +19,10 @@ extension RouteManager {
 
     static func remoteIPv4RouteLedgerIsValid(managed: [ManagedIPv4Route],
                                              replaced: [ManagedIPv4Route]) -> Bool {
-        func safeHostRoute(_ route: ManagedIPv4Route) -> Bool {
-            guard let destination = IPRoute.canonicalIPv4(route.destination),
-                  destination.prefixLength == 32,
-                  destination.routeString == route.destination,
-                  NetworkValidation.isSafeInterfaceName(route.interfaceName),
-                  !NetworkValidation.isNonPhysicalUplinkInterface(route.interfaceName) else {
-                return false
-            }
-            switch route.nextHopKind {
-            case .gateway:
-                return NetworkValidation.isValidIPv4Address(route.nextHopValue)
-            case .interface:
-                return route.nextHopValue == route.interfaceName
-            }
-        }
-
-        return managed.filter({ $0.nextHopKind == .gateway }).count <= 1
+        managed.filter({ $0.nextHopKind == .gateway }).count <= 1
             && managed.filter({ $0.nextHopKind == .interface }).count <= 1
-            && managed.allSatisfy({ safeHostRoute($0) && !$0.isInterfaceScoped })
-            && replaced.allSatisfy(safeHostRoute)
+            && managed.allSatisfy({ $0.isSafePhysicalHostRoute && !$0.isInterfaceScoped })
+            && replaced.allSatisfy(\.isSafePhysicalHostRoute)
             && Set(managed).isDisjoint(with: replaced)
             && Set(replaced.map { "\($0.destination)|\($0.interfaceName)|\($0.isInterfaceScoped)" }).count == replaced.count
             && Set(replaced.map { "\($0.destination)|\($0.interfaceName)" }).count <= 2
@@ -52,7 +36,7 @@ extension RouteManager {
             return
         }
         for entry in staleEntries {
-            try deleteManagedIPv4RouteIfPresent(entry.route, verifyRemoval: true, requiresHostFlag: true)
+            try deleteManagedIPv4RouteIfPresent(entry.route, requiresHostFlag: true)
             try remoteHostRouteLedger.remove(entries: [entry])
         }
         appendEventLog(note: "Removed stale VPN remote host routes left by a previous session: \(staleEntries.map(\.route.destination).joined(separator: ", ")).")
@@ -94,7 +78,7 @@ extension RouteManager {
         }
 
         for route in staleRoutes {
-            try deleteManagedIPv4RouteIfPresent(route, verifyRemoval: true, requiresHostFlag: true)
+            try deleteManagedIPv4RouteIfPresent(route, requiresHostFlag: true)
         }
         try remoteHostRouteLedger.removeRoutes(staleRoutes)
 
@@ -258,20 +242,25 @@ extension RouteManager {
     }
 
     func assertControlChannelEgressesPhysically(using state: SessionState, tunnelName: String) throws {
-        guard let connectedServerAddress = allowedRemoteServerIPv4Route(using: state)?.addressString else {
-            appendEventLog(note: "Could not verify the route over the physical network without a valid VPN server IP.")
+        if let problem = try controlChannelEgressProblem(using: state, tunnelName: tunnelName) {
+            appendEventLog(note: problem)
             throw RouteManagerError.failedToSecureControlChannel
         }
+    }
 
+    func controlChannelEgressProblem(using state: SessionState, tunnelName: String) throws -> String? {
+        guard let connectedServerAddress = allowedRemoteServerIPv4Route(using: state)?.addressString else {
+            return "Could not verify the route over the physical network without a valid VPN server IP."
+        }
         for (label, address) in [("VPN server", connectedServerAddress), ("physical gateway", state.physicalGateway)]
         where NetworkValidation.isValidIPv4Address(address) {
             let route = try routeLookup(for: address)
             let routeState = publicRouteState(route: route, tunnelName: tunnelName, loopbackGateway: "127.0.0.1")
             guard routeState == .physical, route?.interfaceName == state.physicalInterface else {
-                appendEventLog(note: "Control-channel route check failed: \(label) \(address) routes via \(routeState.rawValue) instead of the physical network.")
-                throw RouteManagerError.failedToSecureControlChannel
+                return "Control-channel route check failed: \(label) \(address) routes via \(routeState.rawValue) on \(route?.interfaceName ?? "no interface") instead of \(state.physicalInterface)."
             }
         }
+        return nil
     }
 
     func allowedRemoteServerIPv4Route(using state: SessionState) -> CanonicalIPv4Route? {
@@ -284,6 +273,24 @@ extension RouteManager {
     func validateRemoteIPv4RouteLedger(managed: [ManagedIPv4Route], replaced: [ManagedIPv4Route]) throws {
         guard Self.remoteIPv4RouteLedgerIsValid(managed: managed, replaced: replaced) else {
             throw RouteManagerError.failedToSecureControlChannel
+        }
+    }
+}
+
+extension ManagedIPv4Route {
+    var isSafePhysicalHostRoute: Bool {
+        guard let canonical = IPRoute.canonicalIPv4(destination),
+              canonical.prefixLength == 32,
+              canonical.routeString == destination,
+              NetworkValidation.isSafeInterfaceName(interfaceName),
+              !NetworkValidation.isNonPhysicalUplinkInterface(interfaceName) else {
+            return false
+        }
+        switch nextHopKind {
+        case .gateway:
+            return NetworkValidation.isValidIPv4Address(nextHopValue)
+        case .interface:
+            return nextHopValue == interfaceName
         }
     }
 }

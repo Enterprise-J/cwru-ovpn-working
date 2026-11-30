@@ -42,59 +42,14 @@ verify_binary_target() {
 
   architectures="$(lipo -archs "${binary_path}")"
   if [[ "${architectures}" != "arm64" ]]; then
-    echo "build-release-binaries.sh: ${binary_path} has unexpected architectures: ${architectures}" >&2
+    echo "${SCRIPT_NAME}: ${binary_path} has unexpected architectures: ${architectures}" >&2
     exit 1
   fi
   minimum_version="$(vtool -show-build "${binary_path}" | awk '$1 == "minos" { print $2; exit }')"
   if [[ "${minimum_version}" != "${deployment_target}" ]]; then
-    echo "build-release-binaries.sh: ${binary_path} targets macOS ${minimum_version:-unknown}, expected ${deployment_target}." >&2
+    echo "${SCRIPT_NAME}: ${binary_path} targets macOS ${minimum_version:-unknown}, expected ${deployment_target}." >&2
     exit 1
   fi
-}
-
-binary_loader_paths() {
-  local binary_path="$1"
-
-  otool -l "${binary_path}" | awk '
-    $1 == "cmd" && ($2 == "LC_RPATH" || $2 == "LC_LOAD_DYLINKER") {
-      command = $2
-      getline
-      getline
-      value = $0
-      sub(/^[[:space:]]*(path|name)[[:space:]]+/, "", value)
-      sub(/[[:space:]]+\(offset [0-9]+\)[[:space:]]*$/, "", value)
-      print command "\t" value
-    }
-  '
-}
-
-verify_binary_load_paths() {
-  local binary_path="$1"
-  local load_command loader_path loader_paths dependencies
-
-  loader_paths="$(binary_loader_paths "${binary_path}")" || return 1
-  while IFS=$'\t' read -r load_command loader_path; do
-    case "${load_command}:${loader_path}" in
-      LC_LOAD_DYLINKER:/usr/lib/dyld)
-        ;;
-      *)
-        echo "build-release-binaries.sh: ${binary_path} has an unsafe loader path: ${loader_path}" >&2
-        exit 1
-        ;;
-    esac
-  done <<<"${loader_paths}"
-
-  dependencies="$(otool -L "${binary_path}" | tail -n +2 | sed -E 's/^[[:space:]]*//; s/[[:space:]]+\(compatibility version.*$//')" || return 1
-  while IFS= read -r loader_path; do
-    case "${loader_path}" in
-      /usr/lib/*|/System/Library/*)
-        ;;
-      *)
-        echo "build-release-binaries.sh: ${binary_path} has an unsafe dynamic dependency: ${loader_path}" >&2
-        exit 1
-        ;;
-    esac
-  done <<<"${dependencies}"
 }
 
 remove_temp_build_path() {
@@ -117,7 +72,7 @@ remove_temp_build_path() {
 
 require_no_control_bytes() {
   if LC_ALL=C printf '%s' "$1" | grep -q '[[:cntrl:]]'; then
-    echo "build-release-binaries.sh: refusing to write control bytes to build-info.json" >&2
+    echo "${SCRIPT_NAME}: refusing to write control bytes to build-info.json" >&2
     exit 1
   fi
 }
@@ -126,7 +81,7 @@ require_clean_git_tree() {
   local changes
 
   if ! git -C "${ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    echo "build-release-binaries.sh: release artifacts must be built from a git checkout." >&2
+    echo "${SCRIPT_NAME}: release artifacts must be built from a git checkout." >&2
     exit 1
   fi
 
@@ -145,7 +100,7 @@ verify_prefix_hash() {
 
   actual_hash="$(python3 "$SOURCE_PACKAGE_ROOT/scripts/tree-sha256.py" "$prefix")"
   if [[ "${actual_hash}" != "${expected_hash}" ]]; then
-    echo "build-release-binaries.sh: third-party prefix content changed or failed verification: ${prefix}" >&2
+    echo "${SCRIPT_NAME}: third-party prefix content changed or failed verification: ${prefix}" >&2
     exit 1
   fi
 }
@@ -171,20 +126,20 @@ verify_pinned_dependencies() {
   local openvpn3_dir asio_dir
 
   openvpn3_dir="$(resolve_git_dir "${OPENVPN3_DIR:-}" "${ROOT}/openvpn3" "${WORKSPACE_ROOT}/openvpn3")" || {
-    echo "build-release-binaries.sh: could not find the OpenVPN 3 source tree. Set OPENVPN3_DIR." >&2
+    echo "${SCRIPT_NAME}: could not find the OpenVPN 3 source tree. Set OPENVPN3_DIR." >&2
     exit 1
   }
   asio_dir="$(resolve_git_dir "${ASIO_DIR:-}" "${WORKSPACE_ROOT}/asio" "${ROOT}/asio")" || {
-    echo "build-release-binaries.sh: could not find the Asio source tree. Set ASIO_DIR." >&2
+    echo "${SCRIPT_NAME}: could not find the Asio source tree. Set ASIO_DIR." >&2
     exit 1
   }
 
   if ! git -C "${openvpn3_dir}" cat-file -e "${OPENVPN3_PINNED_COMMIT}^{commit}" 2>/dev/null; then
-    echo "build-release-binaries.sh: openvpn3 at ${openvpn3_dir} does not contain pinned commit ${OPENVPN3_PINNED_COMMIT}." >&2
+    echo "${SCRIPT_NAME}: openvpn3 at ${openvpn3_dir} does not contain pinned commit ${OPENVPN3_PINNED_COMMIT}." >&2
     exit 1
   fi
   if ! git -C "${asio_dir}" cat-file -e "${ASIO_PINNED_COMMIT}^{commit}" 2>/dev/null; then
-    echo "build-release-binaries.sh: asio at ${asio_dir} does not contain pinned commit ${ASIO_PINNED_COMMIT}." >&2
+    echo "${SCRIPT_NAME}: asio at ${asio_dir} does not contain pinned commit ${ASIO_PINNED_COMMIT}." >&2
     exit 1
   fi
 
@@ -210,8 +165,8 @@ prepare_release_sources() {
     | tar -xf - -C "${asio_snapshot}"
   git -C "${openvpn3_snapshot}" apply "${package_snapshot}/scripts/patches/$(basename "${OPENVPN3_PATCH}")"
 
-  [[ "$(python3 "$package_snapshot/scripts/tree-sha256.py" "$openvpn3_snapshot")" == "$OPENVPN3_TREE_SHA256" ]]
-  [[ "$(python3 "$package_snapshot/scripts/tree-sha256.py" "$asio_snapshot")" == "$ASIO_TREE_SHA256" ]]
+  require_value "patched OpenVPN 3 tree digest" "$(python3 "$package_snapshot/scripts/tree-sha256.py" "$openvpn3_snapshot")" "$OPENVPN3_TREE_SHA256"
+  require_value "asio tree digest" "$(python3 "$package_snapshot/scripts/tree-sha256.py" "$asio_snapshot")" "$ASIO_TREE_SHA256"
   SOURCE_TREE_SHA256="$(python3 "$package_snapshot/scripts/tree-sha256.py" "$package_snapshot" dist)"
   SOURCE_PACKAGE_ROOT="${package_snapshot}"
   RELEASE_OPENVPN3_DIR="${openvpn3_snapshot}"
@@ -292,7 +247,7 @@ write_build_info() {
 trap cleanup_temp_build_paths EXIT
 
 if [[ "${HOST_ARCH}" != "arm64" ]]; then
-  echo "build-release-binaries.sh: packaged dist artifacts are arm64-only and must be built on Apple Silicon." >&2
+  echo "${SCRIPT_NAME}: packaged dist artifacts are arm64-only and must be built on Apple Silicon." >&2
   exit 1
 fi
 
@@ -327,7 +282,6 @@ build_release_artifact() {
   done
   env -u OPENSSL_PREFIX \
     -u LZ4_PREFIX \
-    -u FMT_PREFIX \
     HOME="${TMP_ROOT}/home" \
     SWIFTPM_MODULECACHE_OVERRIDE="${TMP_ROOT}/swiftpm-module-cache" \
     CLANG_MODULE_CACHE_PATH="${TMP_ROOT}/clang-module-cache" \
@@ -348,7 +302,6 @@ build_release_artifact() {
   verify_prefix_hash "${third_party_prefix}" "${third_party_hash}"
   python3 "$SOURCE_PACKAGE_ROOT/scripts/finalize-macho.py" "$built_binary_path"
   verify_binary_target "${built_binary_path}" "${deployment_target}"
-  verify_binary_load_paths "${built_binary_path}"
   application_path="${build_path}/bundle/cwru-ovpn.app"
   /bin/bash "${SOURCE_PACKAGE_ROOT}/scripts/build-app-bundle.sh" "${built_binary_path}" "${application_path}"
   python3 "$SOURCE_PACKAGE_ROOT/scripts/archive-application.py" "$application_path" "$output_path" "$SOURCE_DATE_EPOCH"
@@ -357,9 +310,8 @@ build_release_artifact() {
   /usr/bin/tar -xzf "$output_path" -C "$build_path/verify"
   local extracted="$build_path/verify/cwru-ovpn.app"
   verify_binary_target "$extracted/Contents/MacOS/cwru-ovpn" "$deployment_target"
-  verify_binary_load_paths "$extracted/Contents/MacOS/cwru-ovpn"
   verify_ad_hoc_signature "$extracted"
-  "$application_path/Contents/MacOS/cwru-ovpn" verify-bundle "$extracted"
+  "$extracted/Contents/MacOS/cwru-ovpn" verify-bundle "$extracted"
   output_hash="$(shasum -a 256 "${output_path}" | awk '{print $1}')"
   BUILT_OUTPUTS+=("$(basename "${output_path}")")
   BUILT_DEPLOYMENT_TARGETS+=("${deployment_target}")
@@ -441,7 +393,7 @@ mkdir -p \
 prepare_release_sources
 APP_VERSION="$(app_identity_value version "${SOURCE_PACKAGE_ROOT}/Sources/cwru-ovpn/AppIdentity.swift")"
 if [[ -z "${APP_VERSION}" ]]; then
-  echo "build-release-binaries.sh: could not read the app version from prepared release sources." >&2
+  echo "${SCRIPT_NAME}: could not read the app version from prepared release sources." >&2
   exit 1
 fi
 OPENVPN3_PATCH_SHA256="$(shasum -a 256 "${SOURCE_PACKAGE_ROOT}/scripts/patches/$(basename "${OPENVPN3_PATCH}")" | awk '{ print $1 }')"

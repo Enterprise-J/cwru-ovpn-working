@@ -43,24 +43,35 @@ extension RouteManager {
     }
 
     @discardableResult
-    func restoreService(_ kind: ServiceProtocol, using state: SessionState,
-                        restored: (ServiceMutation) throws -> Void = { _ in }) throws -> Bool {
+    func restoreService(_ kind: ServiceProtocol, using state: inout SessionState,
+                        persistPreparedState: (SessionState) throws -> Void) throws -> Bool {
         var changed = false
         var firstError: Error?
         for change in state.serviceMutations where change.kind == kind {
             do {
-                let current = try serviceStore.configuration(serviceID: change.serviceID, kind: kind)
-                if try !current.matches(change.original, for: kind) {
-                    let previous = try current.matches(change.previous, for: kind)
-                    try serviceStore.replace(serviceID: change.serviceID, kind: kind,
-                                             expected: previous ? change.previous : change.desired, desired: change.original)
-                    changed = true
-                }
-                try restored(change)
+                changed = try restore(change) || changed
+                var next = state
+                next.retire(change)
+                try persistPreparedState(next)
+                state = next
             } catch { firstError = firstError ?? error }
         }
         if let firstError { throw firstError }
         return changed
+    }
+
+    private func restore(_ change: ServiceMutation) throws -> Bool {
+        let current: ProtocolConfiguration
+        do {
+            current = try serviceStore.configuration(serviceID: change.serviceID, kind: change.kind)
+        } catch RouteManagerError.networkServiceDeleted {
+            return false
+        }
+        let restored = try current.matches(change.original, for: change.kind)
+        let expected = try restored ? change.original
+            : current.matches(change.previous, for: change.kind) ? change.previous : change.desired
+        try serviceStore.replace(serviceID: change.serviceID, kind: change.kind, expected: expected, desired: change.original)
+        return !restored
     }
 
     func normalizedDNSServers(_ servers: [String]) -> [String] {
@@ -168,21 +179,14 @@ extension RouteManager {
 
     func parseActiveDNSResolvers(_ output: String, includeScoped: Bool = false) -> [ActiveDNSResolver] {
         var resolvers: [ActiveDNSResolver] = []
-        var scope = ActiveDNSResolver.Scope.ordinary
+        var isScoped = false
         var current = ActiveDNSResolver()
 
         for rawLine in output.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.hasPrefix("DNS configuration (for ") {
                 if !includeScoped { break }
-                scope = line.contains("service") ? .service : .interface
-                continue
-            }
-            if line.hasPrefix("if_index"), let value = valueAfterColon(in: line) {
-                if let open = value.lastIndex(of: "("), value.last == ")" {
-                    let name = String(value[value.index(after: open)..<value.index(before: value.endIndex)])
-                    current.interfaceName = NetworkValidation.isSafeInterfaceName(name) ? name : nil
-                }
+                isScoped = true
                 continue
             }
             if line.hasPrefix("port "), let value = valueAfterColon(in: line) {
@@ -195,7 +199,7 @@ extension RouteManager {
                     current.nameServers = normalizedDNSServers(current.nameServers)
                     resolvers.append(current)
                 }
-                current = ActiveDNSResolver(scope: scope)
+                current = ActiveDNSResolver(isScoped: isScoped)
                 continue
             }
 

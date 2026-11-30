@@ -1,14 +1,13 @@
 import Foundation
 import Darwin
 
-struct PhysicalNetwork {
+struct PhysicalNetwork: Equatable {
     let gateway: String
     let interfaceName: String
 }
 
 struct PhysicalServiceConfiguration {
     let serviceID: String
-    let serviceName: String
     let dnsServers: [String]
     let searchDomains: [String]
     let ipv6Mode: String?
@@ -129,10 +128,8 @@ struct ManagedIPv6Route: Codable, Equatable, Hashable {
 }
 
 struct ActiveDNSResolver {
-    enum Scope { case ordinary, interface, service }
-    var scope = Scope.ordinary
+    var isScoped = false
     var port = 53
-    var interfaceName: String?
     var domain: String?
     var nameServers: [String] = []
     var searchDomains: [String] = []
@@ -188,6 +185,12 @@ enum TunnelHealthCheckStatus: String {
     case fail = "FAIL"
 }
 
+enum FullDNSPublication: Equatable {
+    case matches
+    case missingDefaultResolver
+    case mismatched
+}
+
 struct TunnelHealthCheck {
     let status: TunnelHealthCheckStatus
     let name: String
@@ -212,6 +215,7 @@ enum RouteManagerError: LocalizedError {
     case failedToInspectPublicIPv6Routes
     case failedToInspectPhysicalInterface(String)
     case failedToInspectPhysicalDNS(String)
+    case networkServiceDeleted(String)
     case missingTunnelIPv4Address
     case missingTunnelIPv6Address
     case missingTunnelInterface
@@ -266,6 +270,8 @@ enum RouteManagerError: LocalizedError {
             return "Could not inspect the physical network interface \(interfaceName)."
         case .failedToInspectPhysicalDNS(let detail):
             return "Could not inspect the physical DNS configuration: \(detail)"
+        case .networkServiceDeleted(let serviceID):
+            return "Network service \(serviceID) was deleted."
         case .missingTunnelIPv4Address:
             return "The fixed split-tunnel IPv4 policy requires a tunnel IPv4 address."
         case .missingTunnelIPv6Address:
@@ -309,10 +315,6 @@ struct RouteManager {
     let remoteHostRouteLedger: RemoteHostRouteLedger
 
     let eventLogDirectory: URL?
-
-    static let rootUserID = uid_t(0)
-
-    static let wheelGroupID = gid_t(0)
 
     static let resolverFileMode = mode_t(S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
 
@@ -372,6 +374,8 @@ struct RouteManager {
         "240.0.0.0/4",
     ].compactMap(IPRoute.canonicalIPv4)
 
+    static let globallyReachableSpecialIPv4Routes = ["192.0.0.9/32", "192.0.0.10/32"].compactMap(IPRoute.canonicalIPv4)
+
     static let publicGlobalIPv6Route = IPRoute.canonicalIPv6("2000::/3")!
 
     static let documentationIPv6Route = IPRoute.canonicalIPv6("2001:db8::/32")!
@@ -383,7 +387,7 @@ struct RouteManager {
          serviceStore: any NetworkServiceStore = SystemNetworkServiceStore(),
          commandRunner: CommandRunner = CommandRunner(),
          resolverDirectory: URL = ResolverPaths.directory,
-         resolverFileOwnership: (userID: uid_t, groupID: gid_t) = (rootUserID, wheelGroupID),
+         resolverFileOwnership: (userID: uid_t, groupID: gid_t) = (ExecutionIdentity.rootUserID, ExecutionIdentity.wheelGroupID),
          remoteHostRouteLedger: RemoteHostRouteLedger = RemoteHostRouteLedger(),
          eventLogDirectory: URL? = nil) {
         self.campusPolicy = campusPolicy
@@ -409,15 +413,21 @@ struct RouteManager {
             return network
         }
 
-        let defaults = try ipv4RoutingTableEntries().filter { $0.destination == "default" && !$0.blocksTraffic }
-        let ordinary = defaults.filter { !$0.isInterfaceScoped }
-        let candidates = (ordinary.isEmpty ? defaults : ordinary).compactMap {
-            Self.physicalNetwork(gateway: $0.gateway, interfaceName: $0.interfaceName)
-        }
+        let candidates = Self.physicalDefaultCandidates(in: try ipv4RoutingTableEntries())
         if candidates.count == 1 { return candidates[0] }
-        let active = try candidates.filter { try serviceStore.activeService(for: $0.interfaceName) != nil }
-        if active.count == 1 { return active[0] }
-        throw RouteManagerError.couldNotDeterminePhysicalGateway
+        let primary = try serviceStore.primaryInterface()
+        guard let network = candidates.first(where: { $0.interfaceName == primary }) else {
+            throw RouteManagerError.couldNotDeterminePhysicalGateway
+        }
+        return network
+    }
+
+    static func physicalDefaultCandidates(in entries: [RouteEntry]) -> [PhysicalNetwork] {
+        let physical = entries.filter { $0.destination == "default" && !$0.blocksTraffic }.compactMap { entry in
+            physicalNetwork(gateway: entry.gateway, interfaceName: entry.interfaceName).map { (scoped: entry.isInterfaceScoped, network: $0) }
+        }
+        let ordinary = physical.filter { !$0.scoped }
+        return (ordinary.isEmpty ? physical : ordinary).map(\.network)
     }
 
     private static func physicalNetwork(gateway: String, interfaceName: String) -> PhysicalNetwork? {
@@ -470,44 +480,39 @@ struct RouteManager {
             desiredSplitIPv6Routes.map { ManagedIPv6Route(destination: $0, viaInterface: validatedTunnelName) }
         )
 
+        try requireProtectedSplitRoutes(on: validatedTunnelName, using: state,
+                                        ipv4Entries: try ipv4RoutingTableEntries(), ipv6Entries: try ipv6RoutingTableEntries())
+        try requireSplitDNSServersRoutedThroughTunnel(validatedTunnelName)
         let installedResolvers = try installResolverFiles(forDomains: desiredDNSDomains, nameServers: policyDNSServers())
 
-        func retireService(_ change: ServiceMutation) throws {
-            state.retire(change)
-            try persistPreparedState(state)
-        }
-        let restoredDNS = try restoreService(.dns, using: state, restored: retireService)
+        let restoredDNS = try restoreService(.dns, using: &state, persistPreparedState: persistPreparedState)
         let removedResolvers = try removeObsoleteResolverFiles(retaining: desiredDNSDomains)
         if restoredDNS || removedResolvers || installedResolvers {
             try flushDNS()
         }
         if !restoredDNS {
-            _ = try repairActiveDefaultResolverIsolation(using: state)
+            try repairActiveDefaultResolverIsolation(using: &state, persistPreparedState: persistPreparedState)
         }
         guard try waitForDNSPublicationToMatchPolicy(using: state, retainingResolverDomains: desiredDNSDomains) else {
             throw RouteManagerError.failedToIsolateSplitTunnelDNS
         }
 
         try removeTunnelDefaultRoutes(tunnelName: validatedTunnelName)
-        try restoreService(.ipv6, using: state, restored: retireService)
+        try restoreService(.ipv6, using: &state, persistPreparedState: persistPreparedState)
         state.pendingDNSWithdrawal.servers = []
         state.pendingDNSWithdrawal.searchDomains = []
         for route in state.managedIPv6Routes ?? [] {
-            try deleteManagedIPv6RouteIfPresent(route,
-                                                verifyRemoval: true)
+            try deleteManagedIPv6RouteIfPresent(route)
         }
         state.managedIPv6Routes = nil
         try persistPreparedState(state)
         let desiredSplitRouteSet = Set(desiredSplitRoutes)
         let desiredSplitIPv6RouteSet = Set(desiredSplitIPv6Routes)
         for route in staleSplitRoutes where !desiredSplitRouteSet.contains(route) {
-            try deleteManagedIPv4RouteIfPresent(ManagedIPv4Route(destination: route, viaInterface: validatedTunnelName),
-                                                verifyRemoval: true)
+            try deleteManagedIPv4RouteIfPresent(ManagedIPv4Route(destination: route, viaInterface: validatedTunnelName))
         }
         for route in staleSplitIPv6Routes where !desiredSplitIPv6RouteSet.contains(route) {
-            try deleteIPv6RouteIfPresent(route,
-                                         interfaceName: validatedTunnelName,
-                                         verifyRemoval: true)
+            try deleteManagedIPv6RouteIfPresent(ManagedIPv6Route(destination: route, viaInterface: validatedTunnelName))
         }
 
         state.appliedSplitIPv4Routes = desiredSplitRoutes
@@ -515,7 +520,7 @@ struct RouteManager {
         state.appliedScopedDNSDomains = desiredDNSDomains
         try persistPreparedState(state)
 
-        _ = try repairSplitTunnelState(using: state)
+        try repairSplitTunnelState(using: &state, persistPreparedState: persistPreparedState)
     }
 
     func applyFullTunnelSafety(using state: inout SessionState,
@@ -561,7 +566,6 @@ struct RouteManager {
         state.appliedScopedDNSDomains = fullTunnelScopedDNSDomains()
         try persistPreparedState(state)
         try waitForFullDNSPublication(using: state, expectedServers: expectedServers)
-
     }
 
     func switchToFullTunnel(using state: inout SessionState,
@@ -601,43 +605,82 @@ struct RouteManager {
         return parseActiveDNSResolvers(output).filter { $0.domain == nil }.flatMap(\.searchDomains).uniqued()
     }
 
-    func monitorFullTunnel(using state: inout SessionState,
-                           persistPreparedState: @escaping (SessionState) throws -> Void) throws -> Bool {
-        guard let tunnelName = state.tunnelName else {
+    func monitorTunnel(using state: inout SessionState,
+                       persistPreparedState: (SessionState) throws -> Void) throws -> Bool {
+        guard let tunnelName = state.tunnelName,
+              tunnelInterfaceIsPresent(named: try validatedTunnelInterfaceName(tunnelName)) else {
             return false
         }
-        let validatedTunnelName = try validatedTunnelInterfaceName(tunnelName)
-        guard tunnelInterfaceIsPresent(named: validatedTunnelName) else {
-            return false
+        switch state.tunnelMode {
+        case .split:
+            try ensureRemoteHostRoutes(using: &state, mode: .split, context: "route health check",
+                                       persistPreparedState: persistPreparedState)
+            try repairSplitTunnelState(using: &state, persistPreparedState: persistPreparedState)
+        case .full:
+            try applyFullTunnelSafety(using: &state, persistPreparedState: persistPreparedState)
         }
-
-        try applyFullTunnelSafety(using: &state, persistPreparedState: persistPreparedState)
         return true
     }
 
-    func validateNetworkSafetyWhileSettling(using state: SessionState) throws {
+    private func presentTunnelName(using state: SessionState) throws -> String {
         guard let tunnelName = state.tunnelName,
               tunnelInterfaceIsPresent(named: try validatedTunnelInterfaceName(tunnelName)) else {
             throw RouteManagerError.missingTunnelInterface
         }
+        return tunnelName
+    }
+
+    private func requireFullTunnelRoutes(using state: SessionState, tunnelName: String) throws {
+        guard try fullTunnelIPv4LooksSafe(tunnelName: tunnelName, using: state) else {
+            throw RouteManagerError.failedToSecureFullTunnelIPv4Routes
+        }
+        guard assessFullTunnelIPv6Safety(tunnelName: tunnelName).isSafe else {
+            throw RouteManagerError.failedToSecureFullTunnelIPv6Routes
+        }
+    }
+
+    func fullTunnelHealthCheck(using state: SessionState) -> TunnelHealthCheck {
+        do {
+            let tunnelName = try presentTunnelName(using: state)
+            if let problem = try controlChannelEgressProblem(using: state, tunnelName: tunnelName) {
+                return TunnelHealthCheck(status: .fail, name: "policy", detail: problem)
+            }
+            try requireFullTunnelRoutes(using: state, tunnelName: tunnelName)
+            switch try fullDNSPublication(using: state, expectedServers: try effectiveFullTunnelDNSServers(using: state)) {
+            case .matches:
+                return TunnelHealthCheck(status: .pass, name: "policy",
+                                         detail: "IPv4, IPv6, the control channel and published DNS match the full-tunnel policy")
+            case .missingDefaultResolver:
+                return state.transportHealth == nil
+                    ? TunnelHealthCheck(status: .fail, name: "policy", detail: "No default DNS resolver is published.")
+                    : TunnelHealthCheck(status: .warn, name: "policy",
+                                        detail: "No default DNS resolver is published while the connection recovers. Routes and campus DNS match the full-tunnel policy.")
+            case .mismatched:
+                return TunnelHealthCheck(status: .fail, name: "policy", detail: RouteManagerError.failedToSecureFullTunnelDNS.localizedDescription)
+            }
+        } catch {
+            return TunnelHealthCheck(status: .fail, name: "policy", detail: error.localizedDescription)
+        }
+    }
+
+    func validateSettlingNetworkSafety(using state: SessionState) throws {
+        let tunnelName = try presentTunnelName(using: state)
         switch state.tunnelMode {
         case .full:
-            guard try fullTunnelIPv4LooksSafe(tunnelName: tunnelName, using: state) else {
-                throw RouteManagerError.failedToSecureFullTunnelIPv4Routes
-            }
-            guard assessFullTunnelIPv6Safety(tunnelName: tunnelName).isSafe else {
-                throw RouteManagerError.failedToSecureFullTunnelIPv6Routes
-            }
-            let expected = try effectiveFullTunnelDNSServers(using: state)
-            guard try fullDNSPublicationMatches(using: state, expectedServers: expected) else {
+            try requireFullTunnelRoutes(using: state, tunnelName: tunnelName)
+            guard try fullDNSPublication(using: state, expectedServers: try effectiveFullTunnelDNSServers(using: state)) != .mismatched else {
                 throw RouteManagerError.failedToSecureFullTunnelDNS
             }
         case .split:
             let ipv4Table = try ipv4RoutingTableEntries()
             let ipv6Table = try ipv6RoutingTableEntries()
-            guard splitTunnelRoutingIsSafe(tunnelName: tunnelName, using: state,
-                                           ipv4Entries: ipv4Table, ipv6Entries: ipv6Table) else {
+            guard try splitTunnelRoutingIsVerified(tunnelName: tunnelName, using: state,
+                                                   ipv4Entries: ipv4Table, ipv6Entries: ipv6Table) else {
                 throw RouteManagerError.failedToSecureSplitTunnelRoutes
+            }
+            guard try splitTunnelPublicIPv6AvoidsTunnel(tunnelName: tunnelName,
+                                                        splitIPv6Routes: appliedSplitIPv6Routes(using: state).compactMap(IPRoute.canonicalIPv6)) else {
+                throw RouteManagerError.failedToSecureSplitTunnelIPv6Routes
             }
             guard try dnsPublicationMatchesPolicy(using: state, retainingResolverDomains: appliedScopedDNSDomains(using: state)),
                   try appliedScopedDNSDomains(using: state).allSatisfy({
@@ -655,7 +698,7 @@ struct RouteManager {
             return false
         }
         do {
-            try validateNetworkSafetyWhileSettling(using: state)
+            try validateSettlingNetworkSafety(using: state)
             return true
         } catch {
             return false

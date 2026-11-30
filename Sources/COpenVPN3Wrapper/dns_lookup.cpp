@@ -31,6 +31,11 @@ void address_reply(DNSServiceRef, DNSServiceFlags flags, uint32_t, DNSServiceErr
         answers.failed = true;
         return;
     }
+    if (!(flags & kDNSServiceFlagsAdd))
+    {
+        answers.failed = true;
+        return;
+    }
     const void *bytes;
     if (address->sa_family == AF_INET)
     {
@@ -45,8 +50,7 @@ void address_reply(DNSServiceRef, DNSServiceFlags flags, uint32_t, DNSServiceErr
     else
         return;
     char text[INET6_ADDRSTRLEN];
-    if (status == kDNSServiceErr_NoError && (flags & kDNSServiceFlagsAdd)
-        && inet_ntop(address->sa_family, bytes, text, sizeof(text)))
+    if (status == kDNSServiceErr_NoError && inet_ntop(address->sa_family, bytes, text, sizeof(text)))
         answers.receive(answers.context, text);
 }
 }
@@ -59,7 +63,8 @@ bool cwru_resolve_addresses(const char *host, bool dual_stack, int timeout_secon
     DNSServiceRef ref = nullptr;
     Answers answers{callback, context};
     const auto protocols = kDNSServiceProtocol_IPv4 | (dual_stack ? kDNSServiceProtocol_IPv6 : 0u);
-    if (DNSServiceGetAddrInfo(&ref, 0, 0, protocols, host, address_reply, &answers) != kDNSServiceErr_NoError)
+    if (DNSServiceGetAddrInfo(&ref, kDNSServiceFlagsReturnIntermediates, 0, protocols, host, address_reply, &answers)
+        != kDNSServiceErr_NoError)
         return false;
     pollfd fd{DNSServiceRefSockFD(ref), POLLIN, 0};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
@@ -78,11 +83,11 @@ bool cwru_resolve_addresses(const char *host, bool dual_stack, int timeout_secon
     return !answers.failed && !answers.more && answers.ipv4 && (!dual_stack || answers.ipv6);
 }
 
-bool cwru_resolve_gateway(const char *host, const char *server, int timeout_seconds,
+void cwru_resolve_gateway(const char *host, const char *server, int timeout_seconds,
                           cwru_address_callback_t callback, void *context)
 {
     if (!host || !server || !callback || timeout_seconds <= 0 || timeout_seconds > 30)
-        return false;
+        return;
     union res_sockaddr_union upstream{};
     if (inet_pton(AF_INET, server, &upstream.sin.sin_addr) == 1)
     {
@@ -97,10 +102,10 @@ bool cwru_resolve_gateway(const char *host, const char *server, int timeout_seco
         upstream.sin6.sin6_port = htons(53);
     }
     else
-        return false;
+        return;
     struct __res_9_state resolver{};
     if (res_ninit(&resolver) != 0)
-        return false;
+        return;
     res_setservers(&resolver, &upstream, 1);
     resolver.retrans = timeout_seconds;
     resolver.retry = 1;
@@ -109,10 +114,10 @@ bool cwru_resolve_gateway(const char *host, const char *server, int timeout_seco
     res_ndestroy(&resolver);
     ns_msg message;
     if (length < 0 || static_cast<std::size_t>(length) > packet.size() || ns_initparse(packet.data(), length, &message) < 0)
-        return false;
+        return;
     char canonical[NS_MAXDNAME];
     if (strlcpy(canonical, host, sizeof(canonical)) >= sizeof(canonical))
-        return false;
+        return;
     const int count = ns_msg_count(message, ns_s_an);
     for (int depth = 0; depth < 16; ++depth)
     {
@@ -121,14 +126,14 @@ bool cwru_resolve_gateway(const char *host, const char *server, int timeout_seco
         {
             ns_rr record;
             if (ns_parserr(&message, ns_s_an, i, &record) < 0)
-                return false;
+                return;
             if (ns_rr_class(record) != ns_c_in || strcasecmp(ns_rr_name(record), canonical) != 0)
                 continue;
             if (ns_rr_type(record) == ns_t_cname)
             {
                 const int consumed = ns_name_uncompress(packet.data(), packet.data() + length, ns_rr_rdata(record), canonical, sizeof(canonical));
                 if (consumed < 0 || consumed != ns_rr_rdlen(record))
-                    return false;
+                    return;
                 followed = true;
                 break;
             }
@@ -140,7 +145,6 @@ bool cwru_resolve_gateway(const char *host, const char *server, int timeout_seco
             }
         }
         if (!followed)
-            return true;
+            return;
     }
-    return false;
 }

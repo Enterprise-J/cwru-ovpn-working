@@ -1,6 +1,7 @@
 import COpenVPN3Wrapper
 import Darwin
 import Foundation
+import Synchronization
 import Testing
 
 @testable import cwru_ovpn
@@ -12,7 +13,6 @@ struct BridgeLifecycleTests {
         let listener = try BridgeTransportListener(tcp: tcp)
         let bridge = try BridgeLifecycleFixture(transportApproval: nil)
         try bridge.start(profile: try BridgeLifecycleFixture.transportProfile(port: listener.port, tcp: tcp))
-        defer { cwru_ovpn_client_shutdown(bridge.client) }
         let request = try bridge.nextTransportRequest()
         #expect(cwru_ovpn_client_transport_endpoint_pending(bridge.client, request))
         #expect(!listener.receive(timeout: 100))
@@ -22,6 +22,7 @@ struct BridgeLifecycleTests {
         try #require(listener.receive(timeout: 5_000))
         #expect(listener.clientSocket() != nil)
         #expect(!cwru_ovpn_client_complete_transport_endpoint(bridge.client, request, true))
+        #expect(bridge.destroy(within: .seconds(5)))
     }
 
     @Test(arguments: [false, true])
@@ -29,26 +30,27 @@ struct BridgeLifecycleTests {
         let listener = try BridgeTransportListener(tcp: tcp)
         let bridge = try BridgeLifecycleFixture(transportApproval: false)
         try bridge.start(profile: try BridgeLifecycleFixture.transportProfile(port: listener.port, tcp: tcp))
-        defer { cwru_ovpn_client_shutdown(bridge.client) }
         try #require(bridge.transportProtectionFailed.wait(timeout: .now() + 5) == .success)
         #expect(!listener.receive(timeout: 100))
+        #expect(bridge.destroy(within: .seconds(5)))
     }
 
     @Test
-    func expiredEndpointCannotReleaseALaterSocket() throws {
+    func staleEndpointCannotReleaseALaterSocket() throws {
         let listener = try BridgeTransportListener(tcp: false)
         let bridge = try BridgeLifecycleFixture(transportApproval: nil)
         try bridge.start(profile: try BridgeLifecycleFixture.transportProfile(port: listener.port, tcp: false))
-        defer { cwru_ovpn_client_shutdown(bridge.client) }
-        let expired = try bridge.nextTransportRequest()
-        try #require(bridge.transportProtectionFailed.wait(timeout: .now() + 12) == .success)
+        let denied = try bridge.nextTransportRequest()
+        #expect(cwru_ovpn_client_complete_transport_endpoint(bridge.client, denied, false))
+        try #require(bridge.transportProtectionFailed.wait(timeout: .now() + 5) == .success)
         #expect(!listener.receive(timeout: 100))
         let next = try bridge.nextTransportRequest()
-        #expect(next != expired)
-        #expect(!cwru_ovpn_client_complete_transport_endpoint(bridge.client, expired, true))
+        #expect(next != denied)
+        #expect(!cwru_ovpn_client_complete_transport_endpoint(bridge.client, denied, true))
         #expect(!listener.receive(timeout: 100))
         #expect(cwru_ovpn_client_complete_transport_endpoint(bridge.client, next, true))
         #expect(listener.receive(timeout: 5_000))
+        #expect(bridge.destroy(within: .seconds(5)))
     }
 
     @Test(arguments: [false, true])
@@ -59,7 +61,6 @@ struct BridgeLifecycleTests {
         let profile = try BridgeLifecycleFixture.transportProfile(port: first.port, tcp: tcp)
             + "\nremote 127.0.0.1 \(second.port)\n"
         try bridge.start(profile: profile)
-        defer { cwru_ovpn_client_shutdown(bridge.client) }
         let initial = try bridge.nextTransportRequest()
         #expect(cwru_ovpn_client_complete_transport_endpoint(bridge.client, initial, true))
         try #require(first.receive(timeout: 5_000))
@@ -72,29 +73,22 @@ struct BridgeLifecycleTests {
         try #require(second.receive(timeout: 5_000))
         cwru_ovpn_client_reconnect(bridge.client, 0)
         let pending = try bridge.nextTransportRequest()
-        let stopped = DispatchSemaphore(value: 0)
-        Thread.detachNewThread {
-            cwru_ovpn_client_shutdown(bridge.client)
-            stopped.signal()
-        }
-        #expect(stopped.wait(timeout: .now() + 2) == .success)
+        cwru_ovpn_client_stop(bridge.client)
         #expect(!cwru_ovpn_client_complete_transport_endpoint(bridge.client, pending, true))
+        #expect(bridge.destroy(within: .seconds(2)))
         #expect(first.clientSocket() == nil)
         #expect(second.clientSocket() == nil)
-        #expect(!cwru_ovpn_client_is_running(bridge.client))
     }
 
     @Test
-    func setupFailureRunsWorkerAndShutdownClearsCallbacks() throws {
+    func setupFailureRunsTheSingleUseWorkerOnce() throws {
         let bridge = try BridgeLifecycleFixture()
         try bridge.start()
         #expect(bridge.terminalEvent.wait(timeout: .now() + 5) == .success)
-        cwru_ovpn_client_shutdown(bridge.client)
+        try bridge.waitUntilWorkerExits()
         let events = bridge.events
         #expect(events.contains("CORE_STATUS"))
         #expect(!events.contains("CONNECTED"))
-        #expect(!cwru_ovpn_client_is_running(bridge.client))
-        cwru_ovpn_client_shutdown(bridge.client)
         cwru_ovpn_client_stop(bridge.client)
         #expect(bridge.events == events)
 
@@ -104,17 +98,16 @@ struct BridgeLifecycleTests {
         defer { cwru_ovpn_string_free(error) }
         #expect(!restarted)
         #expect(error.map { String(cString: $0).contains("single-use") } == true)
+        #expect(bridge.destroy(within: .seconds(5)))
     }
 
     @Test
-    func immediateStopAndRepeatedShutdownJoinWorker() throws {
+    func immediateStopAndDestroyJoinTheWorker() throws {
         for _ in 0..<5 {
             let bridge = try BridgeLifecycleFixture()
             try bridge.start()
             cwru_ovpn_client_stop(bridge.client)
-            cwru_ovpn_client_shutdown(bridge.client)
-            cwru_ovpn_client_shutdown(bridge.client)
-            #expect(!cwru_ovpn_client_is_running(bridge.client))
+            #expect(bridge.destroy(within: .seconds(5)))
             #expect(!bridge.events.contains("CONNECTED"))
         }
     }
@@ -124,7 +117,6 @@ struct BridgeLifecycleTests {
         let listener = try BridgeTransportListener(tcp: false)
         let bridge = try BridgeLifecycleFixture()
         try bridge.start(profile: try BridgeLifecycleFixture.transportProfile(port: listener.port, tcp: false))
-        defer { cwru_ovpn_client_shutdown(bridge.client) }
         let initial = try bridge.nextTransportRequest()
         try #require(listener.receive(timeout: 5_000))
         for _ in 0..<128 {
@@ -133,18 +125,12 @@ struct BridgeLifecycleTests {
         }
         #expect(try bridge.nextTransportRequest() != initial)
         #expect(cwru_ovpn_client_is_running(bridge.client))
-        let stopped = DispatchSemaphore(value: 0)
-        Thread.detachNewThread {
-            cwru_ovpn_client_shutdown(bridge.client)
-            stopped.signal()
-        }
-        #expect(stopped.wait(timeout: .now() + 2) == .success)
-        #expect(!cwru_ovpn_client_is_running(bridge.client))
+        #expect(bridge.destroy(within: .seconds(2)))
         #expect(listener.clientSocket() == nil)
     }
 
     @Test
-    func endpointCompletionCanRaceWithShutdown() throws {
+    func endpointCompletionCanRaceWithStop() throws {
         let profile = try BridgeLifecycleFixture.transportProfile(port: 9, tcp: false)
         for _ in 0..<5 {
             let bridge = try BridgeLifecycleFixture(transportApproval: nil)
@@ -158,10 +144,23 @@ struct BridgeLifecycleTests {
                 updates.signal()
             }
             cwru_ovpn_client_stop(bridge.client)
-            cwru_ovpn_client_shutdown(bridge.client)
             #expect(updates.wait(timeout: .now() + 5) == .success)
-            #expect(!cwru_ovpn_client_is_running(bridge.client))
+            #expect(bridge.destroy(within: .seconds(5)))
         }
+    }
+
+    @Test
+    func pendingEndpointWaitsUntilStop() throws {
+        let bridge = try BridgeLifecycleFixture(transportApproval: nil)
+        try bridge.start(profile: try BridgeLifecycleFixture.transportProfile(port: 9, tcp: false))
+        let request = try bridge.nextTransportRequest()
+        Thread.sleep(forTimeInterval: 0.5)
+        #expect(cwru_ovpn_client_transport_endpoint_pending(bridge.client, request))
+        #expect(bridge.transportProtectionFailed.wait(timeout: .now()) == .timedOut)
+        cwru_ovpn_client_stop(bridge.client)
+        #expect(!cwru_ovpn_client_transport_endpoint_pending(bridge.client, request))
+        #expect(bridge.destroy(within: .seconds(5)))
+        #expect(!bridge.events.contains("TRANSPORT_PROTECTION_FAILED"))
     }
 
     @Test
@@ -177,8 +176,7 @@ struct BridgeLifecycleTests {
                     #expect(cwru_ovpn_client_is_running(bridge.client))
                 }
                 cwru_ovpn_client_stop(bridge.client)
-                cwru_ovpn_client_shutdown(bridge.client)
-                #expect(!cwru_ovpn_client_is_running(bridge.client))
+                #expect(bridge.destroy(within: .seconds(5)))
                 #expect(!bridge.events.contains("CONNECTED"))
             }
         }
@@ -202,9 +200,8 @@ struct BridgeLifecycleTests {
         bridge.releaseEvent.signal()
         try #require(clearFinished.wait(timeout: .now() + 5) == .success)
         let events = bridge.events
-        cwru_ovpn_client_shutdown(bridge.client)
+        #expect(bridge.destroy(within: .seconds(5)))
         #expect(bridge.events == events)
-        #expect(!cwru_ovpn_client_is_running(bridge.client))
     }
 }
 
@@ -231,6 +228,7 @@ private final class BridgeLifecycleFixture: @unchecked Sendable {
 
     static let profile = """
         client
+        setenv CLIENT_CERT 0
         dev tun
         proto udp
         remote 127.0.0.1 9
@@ -250,6 +248,7 @@ private final class BridgeLifecycleFixture: @unchecked Sendable {
     private var transportRequests: [UInt64] = []
     private let lock = NSLock()
     private var recordedEvents: [String] = []
+    private let destroyed = Mutex(false)
 
     var events: [String] { lock.withLock { recordedEvents } }
 
@@ -265,7 +264,27 @@ private final class BridgeLifecycleFixture: @unchecked Sendable {
     }
 
     deinit {
-        cwru_ovpn_client_destroy(client)
+        if !destroyed.withLock({ $0 }) {
+            cwru_ovpn_client_destroy(client)
+        }
+    }
+
+    func destroy(within timeout: DispatchTimeInterval) -> Bool {
+        let finished = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            self.destroyed.withLock { $0 = true }
+            cwru_ovpn_client_destroy(self.client)
+            finished.signal()
+        }
+        return finished.wait(timeout: .now() + timeout) == .success
+    }
+
+    func waitUntilWorkerExits() throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while cwru_ovpn_client_is_running(client), ContinuousClock.now < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        #expect(!cwru_ovpn_client_is_running(client))
     }
 
     func start(profile: String = BridgeLifecycleFixture.profile) throws {

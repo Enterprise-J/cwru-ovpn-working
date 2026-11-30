@@ -26,6 +26,9 @@ enum ExecutionIdentityError: LocalizedError {
 }
 
 enum ExecutionIdentity {
+    static let rootUserID = uid_t(0)
+    static let wheelGroupID = gid_t(0)
+
     static var isPrivileged: Bool { getuid() == 0 && geteuid() == 0 }
 
     static func invokingUser() throws -> ResolvedUserIdentity {

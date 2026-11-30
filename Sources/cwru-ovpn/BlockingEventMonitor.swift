@@ -8,7 +8,7 @@ final class BlockingEventMonitor {
     private var fileSources: [DispatchSourceFileSystemObject] = []
     private var processSources: [DispatchSourceProcess] = []
 
-    init(directoryURLs: [URL], processIDs: [Int32]) {
+    init(directoryURLs: [URL], processIDs: [Int32]) throws {
         let directoryPaths = Set(
             directoryURLs.map {
                 $0.standardizedFileURL
@@ -18,7 +18,7 @@ final class BlockingEventMonitor {
         )
 
         for path in directoryPaths {
-            addDirectorySource(path: path)
+            try addDirectorySource(path: path)
         }
 
         for pid in processIDs where pid > 1 {
@@ -40,10 +40,10 @@ final class BlockingEventMonitor {
         semaphore.wait(timeout: deadline)
     }
 
-    private func addDirectorySource(path: String) {
-        let fd = open(path, O_EVTONLY)
+    private func addDirectorySource(path: String) throws {
+        let fd = open(path, O_EVTONLY | O_CLOEXEC)
         guard fd >= 0 else {
-            return
+            throw FileIO.failure("Could not watch \(path)", errno)
         }
 
         let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,

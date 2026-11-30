@@ -15,7 +15,7 @@ extension RouteManager {
         let retained = Set(retainingResolverDomains.map { $0.lowercased() })
         let retainedServers = Set(normalizedDNSServers(policyDNSServers()))
         if !retained.isEmpty {
-            let ordinary = resolvers.filter { $0.scope == .ordinary }
+            let ordinary = resolvers.filter { !$0.isScoped }
             guard Self.scopedPublicationMatches(ordinary, domains: retained, servers: retainedServers) else { return false }
         }
         let pending = Set(normalizedDNSServers(state.pendingDNSWithdrawal.servers))
@@ -47,33 +47,27 @@ extension RouteManager {
         }
     }
 
-    func fullDNSPublicationMatches(using state: SessionState, expectedServers: [String]) throws -> Bool {
-        guard let tunnel = state.tunnelName, !expectedServers.isEmpty else { return false }
+    func fullDNSPublication(using state: SessionState, expectedServers: [String]) throws -> FullDNSPublication {
+        guard let tunnel = state.tunnelName, !expectedServers.isEmpty else { return .mismatched }
         let output = try commandRunner.run("/usr/sbin/scutil", arguments: ["--dns"]).stdout
         let resolvers = parseActiveDNSResolvers(output, includeScoped: true)
-        let ordinary = resolvers.filter { $0.scope == .ordinary }
-        guard ordinary.contains(where: { $0.domain == nil && !$0.nameServers.isEmpty }) else { return false }
+        let ordinary = resolvers.filter { !$0.isScoped }
         let expected = Set(expectedServers)
         let defaults = ordinary.filter { $0.domain == nil }
         guard defaults.allSatisfy({ $0.port == 53 && !$0.nameServers.isEmpty && $0.nameServers.allSatisfy(expected.contains) }),
               Self.scopedPublicationMatches(ordinary, domains: Set(fullTunnelScopedDNSDomains()), servers: expected) else {
-            return false
+            return .mismatched
         }
         let published = resolvers.flatMap(\.nameServers).uniqued()
-        guard try dnsServersRoutedThroughTunnel(published, tunnelName: tunnel).count == published.count else { return false }
-        for resolver in resolvers where resolver.scope != .ordinary {
-            guard let interface = resolver.interfaceName else { continue }
-            for server in resolver.nameServers {
-                let route = try routeLookup(for: server, ipv6: NetworkValidation.isValidIPv6Address(server), interfaceScope: interface)
-                if let route, !route.isRejected, route.interfaceName != tunnel { return false }
-            }
+        guard try dnsServersRoutedThroughTunnel(published, tunnelName: tunnel).count == published.count else {
+            return .mismatched
         }
-        return true
+        return defaults.isEmpty ? .missingDefaultResolver : .matches
     }
 
     func waitForFullDNSPublication(using state: SessionState, expectedServers: [String]) throws {
         let deadline = ContinuousClock.now + dnsPublicationTimeout
-        while try !fullDNSPublicationMatches(using: state, expectedServers: expectedServers) {
+        while try fullDNSPublication(using: state, expectedServers: expectedServers) != .matches {
             guard ContinuousClock.now < deadline else { throw RouteManagerError.failedToSecureFullTunnelDNS }
             usleep(200_000)
         }
@@ -92,13 +86,13 @@ extension RouteManager {
     }
 
     @discardableResult
-    func cleanup(using initial: SessionState, persist: (SessionState) throws -> Void = { _ in }) throws -> Bool {
+    func cleanup(using initial: SessionState, persist: (SessionState) throws -> Void) throws -> Bool {
         var state = initial
         var cleanupErrors: [Error] = []
         for _ in 0..<2 {
             let dnsWithdrawn = performCleanupAttempt(using: &state, persist: persist, errors: &cleanupErrors)
             do {
-                if dnsWithdrawn, try validateCleanupState(using: state) {
+                if dnsWithdrawn, state.serviceMutations.isEmpty, try validateCleanupState(using: state) {
                     let remaining = state.managedRemoteIPv4Routes ?? []
                     if !remaining.isEmpty {
                         try remoteHostRouteLedger.remove(entries: remaining.map {
@@ -120,11 +114,11 @@ extension RouteManager {
         return false
     }
 
-    func withdrawVPNDNS(using state: SessionState, restored: (ServiceMutation) throws -> Void = { _ in }) throws -> Bool {
+    func withdrawVPNDNS(using state: inout SessionState, persistPreparedState: (SessionState) throws -> Void) throws -> Bool {
         var firstError: Error?
         var changed = false
         do {
-            changed = try restoreService(.dns, using: state, restored: restored)
+            changed = try restoreService(.dns, using: &state, persistPreparedState: persistPreparedState)
         } catch {
             firstError = error
             changed = (error as? RouteManagerError)?.mayHaveMutatedDNS ?? false
@@ -167,12 +161,9 @@ extension RouteManager {
             try persist(next)
             state = next
         }
-        func retireService(_ change: ServiceMutation) throws {
-            try checkpoint { $0.retire(change) }
-        }
         var dnsWithdrawn = false
         do {
-            dnsWithdrawn = try withdrawVPNDNS(using: state, restored: retireService)
+            dnsWithdrawn = try withdrawVPNDNS(using: &state, persistPreparedState: persist)
         } catch {
             errors.append(error)
         }
@@ -180,7 +171,6 @@ extension RouteManager {
         for route in state.managedIPv6Routes ?? [] {
             do {
                 try deleteManagedIPv6RouteIfPresent(route)
-                guard !ipv6RouteExists(route, in: try ipv6RoutingTableEntries()) else { continue }
                 try checkpoint { $0.managedIPv6Routes?.removeAll { $0 == route } }
             } catch {
                 errors.append(error)
@@ -189,7 +179,7 @@ extension RouteManager {
 
         for route in state.managedRemoteIPv4Routes ?? [] {
             do {
-                try deleteManagedIPv4RouteIfPresent(route, verifyRemoval: true, requiresHostFlag: true)
+                try deleteManagedIPv4RouteIfPresent(route, requiresHostFlag: true)
                 let entry = RemoteHostRouteLedgerEntry(route: route, pid: state.pid, processStartTime: state.processStartTime,
                                                        executablePath: state.executablePath)
                 try remoteHostRouteLedger.remove(entries: [entry])
@@ -219,7 +209,7 @@ extension RouteManager {
         }
 
         do {
-            try restoreService(.ipv6, using: state, restored: retireService)
+            try restoreService(.ipv6, using: &state, persistPreparedState: persist)
         } catch {
             errors.append(error)
         }
@@ -231,31 +221,21 @@ extension RouteManager {
         let ipv6RoutingTable = try ipv6RoutingTableEntries()
         return try cleanupDefaultRouteLooksHealthy(using: state)
             && cleanupManagedIPv6RoutesRemoved(using: state, in: ipv6RoutingTable)
-            && cleanupPhysicalDNSLooksHealthy(using: state)
             && dnsPublicationMatchesPolicy(using: state)
             && cleanupResolversRemoved(using: state)
-            && cleanupPhysicalIPv6LooksHealthy(using: state)
             && cleanupRemoteHostRoutesRemoved(using: state, in: routingTable)
             && cleanupReplacedRemoteHostRoutesRestored(using: state, in: routingTable)
     }
 
     func cleanupDefaultRouteLooksHealthy(using state: SessionState) throws -> Bool {
-        try routeLookup(for: "default") != nil
-            || !physicalGatewayIsOnLink(state.physicalGateway, on: state.physicalInterface)
+        if let defaultRoute = try routeLookup(for: "default") {
+            return !defaultRoute.isRejected
+        }
+        return try !physicalGatewayIsOnLink(state.physicalGateway, on: state.physicalInterface)
     }
 
     func cleanupManagedIPv6RoutesRemoved(using state: SessionState, in entries: [RouteEntry]) -> Bool {
         !(state.managedIPv6Routes ?? []).contains { ipv6RouteExists($0, in: entries) }
-    }
-
-    func cleanupPhysicalDNSLooksHealthy(using state: SessionState) throws -> Bool {
-        try serviceChangesRestored(.dns, using: state)
-    }
-
-    func serviceChangesRestored(_ kind: ServiceProtocol, using state: SessionState) throws -> Bool {
-        try state.serviceMutations.filter { $0.kind == kind }.allSatisfy { change in
-            try serviceStore.configuration(serviceID: change.serviceID, kind: kind).matches(change.original, for: kind)
-        }
     }
 
     func cleanupResolversRemoved(using state: SessionState) throws -> Bool {
@@ -271,10 +251,6 @@ extension RouteManager {
             }
         }
         return scan.managed.isEmpty
-    }
-
-    func cleanupPhysicalIPv6LooksHealthy(using state: SessionState) throws -> Bool {
-        try serviceChangesRestored(.ipv6, using: state)
     }
 
     func cleanupRemoteHostRoutesRemoved(using state: SessionState,
@@ -304,7 +280,7 @@ extension RouteManager {
             return
         }
 
-        _ = try commandRunner.run("/sbin/route", arguments: ["-n", "add", "default", gateway], allowNonZero: true)
+        try commandRunner.run("/sbin/route", arguments: ["-n", "add", "default", gateway], allowNonZero: true)
     }
 
     func refreshDHCPLeaseIfAvailable(using state: SessionState) {

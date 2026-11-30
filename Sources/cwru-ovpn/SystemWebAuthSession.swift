@@ -32,7 +32,6 @@ final class SystemWebAuthSession: NSObject {
     private let completionRelay = SystemWebAuthCompletionRelay()
     private var session: ASWebAuthenticationSession?
     private var anchorWindow: NSWindow?
-    private var expectedCancellation = false
 
     var onUserCancelled: (() -> Void)?
     var onFailure: ((Error) -> Void)?
@@ -45,88 +44,43 @@ final class SystemWebAuthSession: NSObject {
 
     func start() -> Bool {
         completionRelay.owner = self
-        let session = makeSystemWebAuthSession(
-            url: url,
-            prefersEphemeralSession: prefersEphemeralSession,
-            relay: completionRelay,
-            provider: self
-        )
+        let session = makeSystemWebAuthSession(url: url, prefersEphemeralSession: prefersEphemeralSession,
+                                               relay: completionRelay, provider: self)
         self.session = session
-        expectedCancellation = false
-
-        ensureAnchorWindow()
-
-        if session.start() {
-            return true
-        }
-
-        if self.session === session {
-            self.session = nil
-        }
-        teardownAnchorWindow()
-        completionRelay.owner = nil
-        return false
-    }
-
-    func close() {
-        expectedCancellation = true
-        teardownAnchorWindow()
-        let session = self.session
-        guard let session else {
-            completionRelay.owner = nil
-            return
-        }
-        session.cancel()
-    }
-
-    fileprivate func handleCompletion(error: Error?) {
-        let wasExpectedCancellation = expectedCancellation
-        expectedCancellation = false
-        session = nil
-
-        teardownAnchorWindow()
-        completionRelay.owner = nil
-
-        guard !wasExpectedCancellation else {
-            return
-        }
-
-        if let authError = error as? ASWebAuthenticationSessionError,
-           authError.code == .canceledLogin {
-            onUserCancelled?()
-            return
-        }
-
-        guard let error else {
-            return
-        }
-
-        onFailure?(error)
-    }
-
-    private func ensureAnchorWindow() {
-        guard anchorWindow == nil else {
-            return
-        }
-
-        let frame = NSRect(x: -10_000, y: -10_000, width: 1, height: 1)
-        let window = NSWindow(contentRect: frame,
-                              styleMask: [.borderless],
-                              backing: .buffered,
-                              defer: false)
+        let window = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 1, height: 1),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
         window.isOpaque = false
         window.backgroundColor = .clear
-        window.alphaValue = 0.0
+        window.alphaValue = 0
         window.ignoresMouseEvents = true
-        window.level = .normal
         window.collectionBehavior = [.transient, .ignoresCycle, .moveToActiveSpace]
         window.isReleasedWhenClosed = false
         window.orderFront(nil)
         anchorWindow = window
+        guard session.start() else {
+            release()
+            return false
+        }
+        return true
     }
 
-    private func teardownAnchorWindow() {
-        anchorWindow?.orderOut(nil)
+    func close() {
+        session?.cancel()
+        release()
+    }
+
+    fileprivate func handleCompletion(error: Error?) {
+        release()
+        if let authError = error as? ASWebAuthenticationSessionError, authError.code == .canceledLogin {
+            onUserCancelled?()
+        } else if let error {
+            onFailure?(error)
+        }
+    }
+
+    private func release() {
+        completionRelay.owner = nil
+        session = nil
         anchorWindow?.close()
         anchorWindow = nil
     }
@@ -134,6 +88,6 @@ final class SystemWebAuthSession: NSObject {
 
 extension SystemWebAuthSession: ASWebAuthenticationPresentationContextProviding {
     func presentationAnchor(for _: ASWebAuthenticationSession) -> ASPresentationAnchor {
-        anchorWindow ?? NSApp.windows.first ?? ASPresentationAnchor()
+        anchorWindow ?? ASPresentationAnchor()
     }
 }

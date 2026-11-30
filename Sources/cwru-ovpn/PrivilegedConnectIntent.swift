@@ -1,24 +1,21 @@
 import Foundation
 
-struct PrivilegedConnectIntent {
+struct PrivilegedConnectIntent: Codable, Equatable {
     let profilePath: String
     let configFilePath: String?
     let configuration: AppConfig
     let verbosity: AppVerbosity
-    let tunnelMode: AppTunnelMode
+    var tunnelMode: AppTunnelMode
 
-    static func resolve(configFilePath: String?,
-                        verbosityOverride: AppVerbosity?,
-                        tunnelModeOverride: AppTunnelMode?,
-                        homeConfigFile: URL = RuntimePaths.homeConfigFile,
-                        homeProfileFile: URL = RuntimePaths.homeProfileFile) throws -> PrivilegedConnectIntent {
-        let (configURL, configuration) = try AppConfig.resolve(explicitConfigPath: configFilePath, homeConfigFile: homeConfigFile)
-        return PrivilegedConnectIntent(
-            profilePath: try AppConfig.approvedProfilePath(homeProfileFile: homeProfileFile),
-            configFilePath: configURL?.path,
-            configuration: configuration,
-            verbosity: verbosityOverride ?? .daily,
-            tunnelMode: tunnelModeOverride ?? configuration.tunnelMode
-        )
+    init(configFileURL: URL?,
+         configuration: AppConfig,
+         verbosity: AppVerbosity,
+         tunnelMode: AppTunnelMode,
+         homeProfileFile: URL? = nil) throws {
+        profilePath = try AppConfig.approvedProfilePath(homeProfileFile: homeProfileFile)
+        configFilePath = configFileURL?.path
+        self.configuration = configuration
+        self.verbosity = verbosity
+        self.tunnelMode = tunnelMode
     }
 }

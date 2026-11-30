@@ -14,7 +14,7 @@ struct SessionStatePersistenceTests {
         let store = StateDirectory(directory: directory.appendingPathComponent("state"))
         var session = makeSessionState(
             pid: 1008, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Automatic",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         try session.save(in: store)
@@ -44,7 +44,6 @@ struct SessionStatePersistenceTests {
             diagnosticDetail: nil,
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0", physicalServiceID: "service-en0",
-            physicalServiceName: nil,
             originalDNSServers: nil,
             originalSearchDomains: nil,
             originalIPv6Mode: nil,
@@ -53,11 +52,12 @@ struct SessionStatePersistenceTests {
             serverHost: nil,
             connectedServerAddress: nil,
             tunnelMode: .split,
-
             appliedSplitIPv4Routes: nil,
             appliedScopedDNSDomains: nil,
-            cleanupNeeded: false
+            cleanupNeeded: true
         )
+        var disarmed = session
+        disarmed.cleanupNeeded = false
 
         session.markRecoveryRequired(message: "Cleanup failed.")
 
@@ -72,11 +72,20 @@ struct SessionStatePersistenceTests {
             "markRecoveryRequired should preserve the recovery message.")
         #expect(
             session.cleanupNeeded,
-            "markRecoveryRequired should keep cleanupNeeded enabled.")
+            "markRecoveryRequired must keep the record armed for recovery.")
+        disarmed.markRecoveryRequired(message: "Could not retire the session record.")
+        #expect(!disarmed.cleanupNeeded, "A record that never changed the network must not be armed by a recovery marker.")
         #expect(
             SessionPresentation.recoveryDetail(for: session, stale: true)
-                == "Cleanup failed. Run ovpnd again to retry restoring routes and DNS.",
+                == "Cleanup failed. \(SessionPresentation.recoveryAdvice)",
             "Recovery detail should guide the user to retry disconnect.")
+        var interrupted = session
+        interrupted.isRecoveryRequired = false
+        interrupted.diagnosticDetail = "Retrying sign-in with a new VPN authentication request."
+        #expect(
+            SessionPresentation.recoveryDetail(for: interrupted, stale: true)
+                == SessionPresentation.recoveryMessage("The previous session ended before restoring routes and DNS."),
+            "An interrupted session must not present its last progress note as the recovery failure.")
         #expect(
             SessionPresentation.statusTitle(for: .failed, stale: true, recoveryNeeded: true)
                 == "Recovery Needed",
@@ -104,7 +113,6 @@ struct SessionStatePersistenceTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -163,7 +171,6 @@ struct SessionStatePersistenceTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -203,7 +210,6 @@ struct SessionStatePersistenceTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -297,6 +303,27 @@ struct SessionStatePersistenceTests {
     }
 
     @Test
+    func requestQueuedDuringSignInIsClaimedWithTheConnectedPhase() throws {
+        var persistedSession = makeSessionState(
+            pid: 1006, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
+            originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Automatic",
+            tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
+        persistedSession.phase = .authPending
+        let request = ModeRequest(id: UUID(), mode: .full)
+        persistedSession.modeRequest = request
+        var connectedSession = persistedSession
+        connectedSession.modeRequest = nil
+        connectedSession.phase = .connected
+
+        var claimed = VPNController.sessionStateForSave(currentState: connectedSession, persistedState: persistedSession)
+        let claimSucceeded = claimed.claim(request)
+        #expect(claimSucceeded)
+        #expect(claimed.phase == .connected && claimed.applyingModeRequest?.id == request.id && claimed.modeRequest == nil,
+                "Claiming a request queued during sign-in must keep the controller's unsaved connected phase.")
+    }
+
+    @Test
     func sessionStateSavePreservesPendingModeSwitch() throws {
         let currentSession = makeSessionState(
             pid: 1005,
@@ -304,7 +331,6 @@ struct SessionStatePersistenceTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -325,6 +351,7 @@ struct SessionStatePersistenceTests {
 
         var staleDeferredSession = currentSession
         staleDeferredSession.modeRequest = ModeRequest(id: UUID(), mode: .full)
+        staleDeferredSession.modeRequest?.deferral = "Mode switch deferred."
         staleDeferredSession.lastEventName = "MODE_SWITCH_DEFERRED"
         staleDeferredSession.diagnosticDetail = "Mode switch deferred."
         var newerPersistedSession = currentSession
@@ -359,21 +386,30 @@ struct SessionStatePersistenceTests {
             reaffirmedFullSession.lastEventName == nil && reaffirmedFullSession.diagnosticDetail == nil,
             "A newer mode request should clear superseded deferred status text.")
 
+        let staleRequest = try #require(staleDeferredSession.modeRequest)
         let explicitlyCancelledSession = staleDeferredSession.requestingModeSwitch(to: staleDeferredSession.tunnelMode)
         #expect(
-            explicitlyCancelledSession.requestedTunnelMode == .split,
-            "Requesting the active mode should serialize cancellation as the desired final mode.")
+            explicitlyCancelledSession.modeRequest == nil,
+            "Requesting the active mode while nothing is applying should cancel the pending request.")
+        #expect(
+            explicitlyCancelledSession.modeReceipts.last == ModeReceipt(id: staleRequest.id, outcome: .superseded, detail: nil),
+            "A cancelled request should leave a superseded receipt for its waiting client.")
         #expect(
             explicitlyCancelledSession.lastEventName == nil
                 && explicitlyCancelledSession.diagnosticDetail == nil,
             "Cancelling a deferred mode switch should clear its status text.")
 
-        var superseded = explicitlyCancelledSession
-        let earlier = try #require(reaffirmedFullSession.modeRequest)
-        let pending = superseded.modeRequest
-        superseded.finish(earlier, outcome: .applied)
-        #expect(superseded.modeRequest == pending)
-        #expect(superseded.modeReceipts.last?.id == earlier.id)
+        var applying = staleDeferredSession
+        let claimedRequest = applying.claim(staleRequest)
+        #expect(claimedRequest)
+        let reversed = applying.requestingModeSwitch(to: applying.tunnelMode)
+        #expect(
+            reversed.requestedTunnelMode == .split,
+            "Requesting the active mode while another switch is applying should queue the switch back.")
+        var finished = reversed
+        finished.finish(staleRequest, outcome: .applied)
+        #expect(finished.modeRequest == reversed.modeRequest)
+        #expect(finished.modeReceipts.last?.id == staleRequest.id)
     }
 
     @Test
@@ -381,7 +417,7 @@ struct SessionStatePersistenceTests {
         for mode in [AppTunnelMode.split, .full] {
             var session = makeSessionState(
                 pid: 1007, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-                physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+                physicalGateway: "192.168.1.1", physicalInterface: "en0",
                 originalDNSServers: [], originalSearchDomains: [], originalDefaultSearchDomains: [],
                 originalIPv6Mode: "Automatic", tunnelName: "utun7", tunnelMode: mode, cleanupNeeded: true)
             if mode == .full { session.recordIPv6Override() }
@@ -390,7 +426,7 @@ struct SessionStatePersistenceTests {
                 physicalDNSServers: [], physicalSearchDomains: [], ipv6Mode: "Off", tunnelInterfaces: ["utun7"])
             let manager = RouteManager(serviceStore: system, commandRunner: CommandRunner(handler: system.handle))
             let configuration = try #require(try manager.serviceStore.activeService(for: "en0"))
-            let migration = VPNController.sessionStateForPhysicalNetworkChange(
+            var migration = VPNController.sessionStateForPhysicalNetworkChange(
                 currentState: session,
                 physicalNetwork: PhysicalNetwork(gateway: "192.168.1.1", interfaceName: "en0"),
                 physicalDNSConfiguration: configuration, activeDefaultSearchDomains: [])
@@ -398,7 +434,7 @@ struct SessionStatePersistenceTests {
             #expect(migration.changed == (mode == .split))
             #expect(!migration.transportAffecting)
             #expect(!migration.shouldRestorePreviousService)
-            try manager.restoreService(.ipv6, using: migration.state)
+            _ = try withSessionStore { try manager.restoreService(.ipv6, using: &migration.state, persistPreparedState: persistPreparedState) }
             #expect(try manager.ipv6Mode(forServiceID: "service-en0") == (mode == .split ? "Off" : "Automatic"))
             if mode == .split {
                 #expect(!system.recordedCommands.contains { $0.contains("IPv6 ") })
@@ -414,7 +450,6 @@ struct SessionStatePersistenceTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "172.20.10.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: [],
             originalSearchDomains: [],
             originalDefaultSearchDomains: [],
@@ -428,7 +463,7 @@ struct SessionStatePersistenceTests {
             currentState: currentSession,
             physicalNetwork: PhysicalNetwork(gateway: "172.20.192.1", interfaceName: "en0"),
             physicalDNSConfiguration: PhysicalServiceConfiguration(
-                serviceID: "service-en0", serviceName: "Wi-Fi",
+                serviceID: "service-en0",
                 dnsServers: [],
                 searchDomains: ["case.edu"],
                 ipv6Mode: "Off"),
@@ -455,7 +490,7 @@ struct SessionStatePersistenceTests {
             currentState: currentSession,
             physicalNetwork: PhysicalNetwork(gateway: "172.20.10.1", interfaceName: "en0"),
             physicalDNSConfiguration: PhysicalServiceConfiguration(
-                serviceID: "service-en0", serviceName: "Wi-Fi",
+                serviceID: "service-en0",
                 dnsServers: ["192.168.50.1"],
                 searchDomains: ["lan"],
                 ipv6Mode: "Off"),
@@ -484,7 +519,7 @@ struct SessionStatePersistenceTests {
             currentState: currentSession,
             physicalNetwork: PhysicalNetwork(gateway: "172.21.0.1", interfaceName: "en19"),
             physicalDNSConfiguration: PhysicalServiceConfiguration(
-                serviceID: "service-en19", serviceName: "iPhone USB",
+                serviceID: "service-en19",
                 dnsServers: ["172.21.0.1"],
                 searchDomains: [],
                 ipv6Mode: "Link-local only"),
@@ -501,8 +536,8 @@ struct SessionStatePersistenceTests {
             newServiceMigration.state.physicalInterface == "en19",
             "Physical network migration should update the captured interface.")
         #expect(
-            newServiceMigration.state.physicalServiceName == "iPhone USB",
-            "Physical network migration should update the active service name.")
+            newServiceMigration.state.physicalServiceID == "service-en19",
+            "Physical network migration should update the active service.")
         #expect(
             newServiceMigration.state.originalIPv6Mode == "Link-local only",
             "Service changes should capture the new service IPv6 mode for cleanup.")
@@ -520,7 +555,6 @@ struct SessionStatePersistenceTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "172.20.10.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["208.67.220.220", "208.67.222.222"],
             originalSearchDomains: ["personal.example"],
             originalDefaultSearchDomains: ["case.edu"],
@@ -536,7 +570,7 @@ struct SessionStatePersistenceTests {
             currentState: fullSession,
             physicalNetwork: PhysicalNetwork(gateway: "172.20.10.1", interfaceName: "en0"),
             physicalDNSConfiguration: PhysicalServiceConfiguration(
-                serviceID: "service-en0", serviceName: "Wi-Fi",
+                serviceID: "service-en0",
                 dnsServers: ["129.22.4.32", "129.22.104.132"],
                 searchDomains: ["case.edu"],
                 ipv6Mode: "Off"),
@@ -550,11 +584,11 @@ struct SessionStatePersistenceTests {
             "Full tunnel must keep the real physical DNS ledger instead of recording the CWRU override."
         )
 
-        let roamingCapture = VPNController.sessionStateForPhysicalNetworkChange(
+        var roamingCapture = VPNController.sessionStateForPhysicalNetworkChange(
             currentState: fullSession,
             physicalNetwork: PhysicalNetwork(gateway: "172.20.192.1", interfaceName: "en0"),
             physicalDNSConfiguration: PhysicalServiceConfiguration(
-                serviceID: "service-en0", serviceName: "Wi-Fi",
+                serviceID: "service-en0",
                 dnsServers: ["129.22.4.32", "129.22.104.132"],
                 searchDomains: ["case.edu"],
                 ipv6Mode: "Off"),
@@ -586,7 +620,7 @@ struct SessionStatePersistenceTests {
         )
         try CommandRunner.withCommandHandler(system: system, system.handle) {
             let manager = makeRouteManager()
-            try manager.restoreService(.dns, using: roamingCapture.state)
+            try manager.restoreService(.dns, using: &roamingCapture.state, persistPreparedState: persistPreparedState)
             let restored = try manager.currentDNSSettings(using: roamingCapture.state)
             #expect(restored.dnsServers == fullSession.originalDNSServers)
             #expect(restored.searchDomains == fullSession.originalSearchDomains)
@@ -596,7 +630,7 @@ struct SessionStatePersistenceTests {
             currentState: fullSession,
             physicalNetwork: PhysicalNetwork(gateway: "172.21.0.1", interfaceName: "en19"),
             physicalDNSConfiguration: PhysicalServiceConfiguration(
-                serviceID: "service-en19", serviceName: "iPhone USB",
+                serviceID: "service-en19",
                 dnsServers: ["172.21.0.1"],
                 searchDomains: [],
                 ipv6Mode: "Link-local only"),
@@ -616,7 +650,7 @@ struct SessionStatePersistenceTests {
         let session = makeSessionState(
             pid: Int32.max - 20, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
             physicalGateway: "192.168.1.1", physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi", originalDNSServers: [], originalSearchDomains: [],
+            originalDNSServers: [], originalSearchDomains: [],
             originalIPv6Mode: "Automatic", tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         try session.create(in: store)
         var replacement = session

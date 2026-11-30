@@ -9,7 +9,7 @@ import Testing
 struct AuditRegressionTests {
     private func session() -> SessionState {
         makeSessionState(pid: Int32.max - 1, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-                         physicalGateway: "192.0.2.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+                         physicalGateway: "192.0.2.1", physicalInterface: "en0",
                          originalDNSServers: ["fe80::1%en0"], originalSearchDomains: ["test_.example."],
                          originalIPv6Mode: "Automatic", tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: false)
     }
@@ -25,7 +25,19 @@ struct AuditRegressionTests {
                 #expect(fstat(directory.fd, &info) == 0)
                 #expect(info.st_uid == 0)
             }
-        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {}
+        } catch let error as POSIXError where error.code == .ENOENT {
+            var info = stat()
+            #expect(lstat("/private/etc", &info) == 0 && info.st_uid == 0 && (info.st_mode & S_IFMT) == S_IFDIR,
+                    "Without a resolver directory the anchor must still have validated the physical /private/etc.")
+        }
+    }
+
+    @Test
+    func systemLookupDeliversLocalAnswersWithoutWaitingForTheDeadline() {
+        let started = ContinuousClock.now
+        let addresses = RouteManager.resolveAddresses(host: "localhost", server: nil, dualStack: true, timeout: 5)
+        #expect(addresses.contains("127.0.0.1"))
+        #expect(ContinuousClock.now - started < .seconds(4), "Both families answer locally, so the lookup must not run to its deadline.")
     }
 
     @Test
@@ -77,6 +89,99 @@ struct AuditRegressionTests {
         #expect(!manager.protectedSplitIPv6RouteOverrides(on: "utun7", using: state, in: entries + [other]).isEmpty)
     }
 
+    @Test
+    func onlyUnscopedMoreSpecificPhysicalRoutesOverrideProtectedSplitRoutes() throws {
+        var state = session()
+        state.appliedSplitIPv4Routes = ["129.22.0.0/16"]
+        state.appliedSplitIPv6Routes = ["2606:ea00::/32"]
+        let manager = RouteManager()
+        let ipv4 = ["129.22/16 link#12 UCS utun7", "129.22/16 192.0.2.1 UGSI en0", "129.22.4.9 192.0.2.1 UGHWIi en0",
+                    "129.22.8/24 192.0.2.1 UGSc en0"].compactMap(parseRouteTableLine)
+        let ipv6 = ["2606:ea00::/32 link#12 UCS utun7", "2606:ea00::/32 fe80::1%en0 UGSI en0", "2606:ea00::9 fe80::1%en0 UGHWIi en0",
+                    "2606:ea00:8::/48 fe80::1%en0 UGSc en0"].compactMap(parseRouteTableLine)
+        #expect(ipv4.count == 4 && ipv6.count == 4)
+        #expect(manager.protectedSplitIPv4RouteOverrides(on: "utun7", using: state, in: ipv4) == ["129.22.8.0/24"])
+        #expect(manager.protectedSplitIPv6RouteOverrides(on: "utun7", using: state, in: ipv6) == ["2606:ea00:8::/48"])
+    }
+
+    @Test
+    func scopedPhysicalCampusRoutesDoNotBlockTunnelRouteInstallation() throws {
+        let manager = RouteManager()
+        let tunnelIPv4 = ManagedIPv4Route(destination: "129.22.0.0/16", viaInterface: "utun7")
+        let tunnelIPv6 = ManagedIPv6Route(destination: "2606:ea00::/32", viaInterface: "utun7")
+        let scopedIPv4 = ["129.22/16 192.0.2.1 UGSI en0"].compactMap(parseRouteTableLine)
+        let scopedIPv6 = ["2606:ea00::/32 fe80::1%en0 UGSI en0"].compactMap(parseRouteTableLine)
+        #expect(scopedIPv4.count == 1 && scopedIPv6.count == 1)
+        #expect(try manager.managedIPv4RouteNeedsInstallation(tunnelIPv4, in: scopedIPv4))
+        #expect(try manager.managedIPv6RouteNeedsInstallation(tunnelIPv6, in: scopedIPv6))
+        #expect(throws: RouteManagerError.self, "An unscoped physical route occupies the key the tunnel route needs.") {
+            try manager.managedIPv4RouteNeedsInstallation(tunnelIPv4, in: ["129.22/16 192.0.2.1 UGS en0"].compactMap(parseRouteTableLine))
+        }
+    }
+
+    @Test
+    func noncontiguousMasksFailRouteAuditsClosed() throws {
+        var state = session()
+        state.appliedSplitIPv4Routes = ["129.22.0.0/16"]
+        let manager = RouteManager()
+        let protected = try #require(parseRouteTableLine("129.22/16 link#12 UCS utun7"))
+        #expect(manager.splitTunnelRoutingIsSafe(tunnelName: "utun7", using: state, ipv4Entries: [protected], ipv6Entries: []))
+        for line in ["129.22&0xffff00ff 192.0.2.1 UGS en0", "8&0xff00ff00 link#12 UCS utun7"] {
+            let entries = [protected] + [line].compactMap(parseRouteTableLine)
+            #expect(entries.count == 2)
+            #expect(!manager.splitTunnelRoutingIsSafe(tunnelName: "utun7", using: state, ipv4Entries: entries, ipv6Entries: []),
+                    "A route whose mask cannot be represented must fail the split audit on either side: \(line)")
+        }
+    }
+
+    @Test
+    func storedDetailsAreBoundedByEncodedBytes() {
+        var state = session()
+        state.diagnosticDetail = "line\none\t" + String(repeating: "\u{0301}", count: 10_000)
+        let detail = state.diagnosticDetail ?? ""
+        #expect(detail.utf8.count == 1_023, "Nine sanitized bytes and 507 two-byte marks fit; the next mark does not.")
+        #expect(detail.unicodeScalars.starts(with: "line one ".unicodeScalars), "Control characters must not inflate the encoded ledger.")
+        #expect(!detail.unicodeScalars.contains("\u{FFFD}"), "Truncation must stop on a scalar boundary.")
+        state.diagnosticDetail = "line\none\t\t" + String(repeating: "\u{0301}", count: 10_000)
+        #expect(state.diagnosticDetail?.utf8.count == SessionState.maximumDetailBytes)
+    }
+
+    @Test
+    func oversizedLedgersShedDiagnosticsBeforeRecoveryData() throws {
+        let directory = temporaryDirectory(named: "cwru-ovpn-ledger-budget")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = StateDirectory(directory: directory.appendingPathComponent("state"))
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        var state = session()
+        state.modeReceipts = (0..<3).map { ModeReceipt(id: UUID(), outcome: .rolledBack, detail: "Rollback \($0) failed.") }
+        var routes: [String] = []
+        while try encoder.encode(state).count < 64 * 1024 - 1_500 {
+            routes += (routes.count..<routes.count + 50).map { "10.\($0 / 256).\($0 % 256).0/24" }
+            state.appliedSplitIPv4Routes = routes
+        }
+        state.diagnosticDetail = String(repeating: "\"", count: 1_000)
+        #expect(try encoder.encode(state).count > 64 * 1024)
+        try state.save(in: store)
+        let saved = try #require(SessionState.load(from: store))
+        #expect(saved.appliedSplitIPv4Routes == routes, "Recovery data must survive when diagnostics are shed.")
+        #expect(saved.diagnosticDetail == nil)
+        #expect(saved.modeReceipts.map(\.id) == state.modeReceipts.map(\.id))
+        #expect(saved.modeReceipts.map(\.outcome) == state.modeReceipts.map(\.outcome))
+        #expect(saved.modeReceipts.allSatisfy { $0.detail == nil })
+    }
+
+    @Test
+    func profilesWithEmbeddedNULOrInvalidUTF8AreRejected() {
+        #expect(throws: OpenVPNProfileError.self, "Bytes after a NUL would be hashed but never parsed.") {
+            try OpenVPNProfile(data: Data(approvableProfile.utf8) + Data([0]) + Data("up /tmp/run.sh\n".utf8))
+        }
+        #expect(throws: OpenVPNProfileError.self) {
+            try OpenVPNProfile(data: Data([0x63, 0x6C, 0x69, 0xFF, 0x0A]))
+        }
+    }
+
     @Test(arguments: ["UGHSR", "UGHSB"])
     func blockedHostRouteRetainsItsForwardingSemantics(flags: String) throws {
         let entry = try #require(parseRouteTableLine("192.0.2.9 192.0.2.1 \(flags) en0"))
@@ -117,7 +222,7 @@ struct AuditRegressionTests {
         #expect(buffer.drain().map(\.name) == ["DISCONNECTED"])
     }
 
-    @Test
+    @Test @MainActor
     func rawCredentialsAreRemovedAtStateAndStartupBoundaries() throws {
         let token = "test-credential-value"
         let text = "session_token='\(token) with spaces' cwru-ovpn://name:\(token)@callback?code=\(token)#\(token)"
@@ -126,8 +231,31 @@ struct AuditRegressionTests {
         state.markRecoveryRequired(message: text + "\n" + pem)
         let journal = try JSONEncoder().encode(state)
         #expect(!String(decoding: journal, as: UTF8.self).contains(token))
-        #expect(!DetachedStartupStatus(message: text).message.contains(token))
+        let (controllerEnd, launcherEnd) = try launchChannelPair()
+        #expect(StartupReporter(channel: controllerEnd).report(.failed(text)))
+        guard case .failed(let reported)? = try launcherEnd.receive(until: .now + .seconds(5)) else {
+            Issue.record("The launcher must receive the startup failure.")
+            return
+        }
+        #expect(!reported.contains(token))
         #expect(!redactSensitiveText(text).contains("with spaces"))
+    }
+
+    @Test
+    func pushedDNSMetadataCannotBlockPrivilegedCleanup() throws {
+        let pushed = TunnelDNSConfiguration(
+            servers: [.init(priority: 0, addresses: [.init(address: "129.22.4.32", port: 53)], domains: ["case.edu."],
+                            security: "Unset", transport: "Plain", sni: "")],
+            searchDomains: ["case.edu.", "."])
+        let relative = pushed.withRelativeDomainNames
+        #expect(relative.searchDomains == ["case.edu", "."])
+        #expect(relative.servers.first?.domains == ["case.edu"])
+        var state = session()
+        state.cleanupNeeded = true
+        state.pushedDNS = pushed
+        #expect(throws: Never.self, "Pushed DNS metadata alone must not invalidate the privileged recovery record.") {
+            try state.validateForPrivilegedCleanup()
+        }
     }
 
     @Test
@@ -173,6 +301,22 @@ struct AuditRegressionTests {
         while !disconnected, received.count != messages.count, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         #expect(!disconnected)
         #expect(received == messages)
+    }
+
+    @Test @MainActor
+    func interfaceChannelReportsPeerLossAfterTheCurrentTurn() async throws {
+        var pair = [Int32](repeating: -1, count: 2)
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        var closed = false
+        let channel = try InterfaceChannel<String, String>(owning: pair[0], onMessage: { _ in }, onClose: { closed = true })
+        defer { channel.close() }
+        Darwin.close(pair[1])
+        channel.send("status")
+        #expect(!closed, "A failed write must not tear its owner down in the middle of the current work.")
+        for _ in 0..<100 where !closed {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(closed)
     }
 
     @Test(arguments: [true, false]) @MainActor

@@ -8,22 +8,20 @@ extension RouteManager {
     }
 
     func ipv4RouteExists(_ configuredRoute: String, on interfaceName: String, in entries: [RouteEntry]) -> Bool {
-        guard let configuredRoute = IPRoute.canonicalIPv4(configuredRoute) else {
-            return false
-        }
-        return entries.contains {
-            !$0.isInterfaceScoped && $0.interfaceName == interfaceName
-                && IPRoute.canonicalIPv4($0.destination) == configuredRoute
-        }
+        usableRouteExists(configuredRoute, on: interfaceName, in: entries) { IPRoute.canonicalIPv4($0)?.routeString }
     }
 
     func ipv6RouteExists(_ configuredRoute: String, on interfaceName: String, in entries: [RouteEntry]) -> Bool {
-        guard let configuredRoute = IPRoute.canonicalIPv6(configuredRoute) else {
+        usableRouteExists(configuredRoute, on: interfaceName, in: entries) { IPRoute.canonicalIPv6($0)?.routeString }
+    }
+
+    private func usableRouteExists(_ configuredRoute: String, on interfaceName: String, in entries: [RouteEntry],
+                                   canonical: (String) -> String?) -> Bool {
+        guard let target = canonical(configuredRoute) else {
             return false
         }
         return entries.contains {
-            !$0.isInterfaceScoped && $0.interfaceName == interfaceName
-                && IPRoute.canonicalIPv6($0.destination) == configuredRoute
+            !$0.isInterfaceScoped && !$0.blocksTraffic && $0.interfaceName == interfaceName && canonical($0.destination) == target
         }
     }
 
@@ -164,7 +162,7 @@ extension RouteManager {
         guard let arguments = ipv4RouteArguments(.add, route) else {
             throw RouteManagerError.failedToInstallManagedRoute(route.destination)
         }
-        _ = try commandRunner.run("/sbin/route", arguments: arguments, allowNonZero: allowNonZero)
+        try commandRunner.run("/sbin/route", arguments: arguments, allowNonZero: allowNonZero)
     }
 
     func refreshPhysicalRoutes(using state: inout SessionState,
@@ -174,7 +172,7 @@ extension RouteManager {
             return
         }
         for route in routes {
-            try deleteManagedIPv4RouteIfPresent(route, verifyRemoval: true, requiresHostFlag: true)
+            try deleteManagedIPv4RouteIfPresent(route, requiresHostFlag: true)
         }
         try ensureRemoteHostRoutes(using: &state,
                                    mode: state.tunnelMode,
@@ -182,16 +180,13 @@ extension RouteManager {
                                    persistPreparedState: persistPreparedState)
     }
 
-    func deleteManagedIPv4RouteIfPresent(_ route: ManagedIPv4Route,
-                                         verifyRemoval: Bool = false,
-                                         requiresHostFlag: Bool = false) throws {
+    func deleteManagedIPv4RouteIfPresent(_ route: ManagedIPv4Route, requiresHostFlag: Bool = false) throws {
         guard ownedManagedIPv4RouteExists(route, in: try ipv4RoutingTableEntries(), requiresHostFlag: requiresHostFlag),
               let arguments = ipv4RouteArguments(.delete, route) else {
             return
         }
-        _ = try commandRunner.run("/sbin/route", arguments: arguments, allowNonZero: true)
-        if verifyRemoval,
-           ownedManagedIPv4RouteExists(route, in: try ipv4RoutingTableEntries(), requiresHostFlag: requiresHostFlag) {
+        try commandRunner.run("/sbin/route", arguments: arguments, allowNonZero: true)
+        if ownedManagedIPv4RouteExists(route, in: try ipv4RoutingTableEntries(), requiresHostFlag: requiresHostFlag) {
             throw RouteManagerError.failedToDeleteManagedRoute(route.destination)
         }
     }
@@ -202,7 +197,7 @@ extension RouteManager {
               try ipv4RoutingTableEntries().contains(where: { ipv4RouteEntryMatches($0, ownershipOf: entry) }) else {
             return
         }
-        _ = try commandRunner.run("/sbin/route", arguments: arguments, allowNonZero: true)
+        try commandRunner.run("/sbin/route", arguments: arguments, allowNonZero: true)
         if verifyRemoval,
            try ipv4RoutingTableEntries().contains(where: { ipv4RouteEntryMatches($0, ownershipOf: entry) }) {
             throw RouteManagerError.failedToDeleteManagedRoute(route.destination)
@@ -236,9 +231,7 @@ extension RouteManager {
         if ipv4RouteExists(route, in: matchingEntries) {
             return false
         }
-        guard !matchingEntries.contains(where: {
-            $0.interfaceName != route.interfaceName || $0.isInterfaceScoped == route.isInterfaceScoped
-        }) else {
+        guard !matchingEntries.contains(where: { $0.occupiesRoutingKey(scoped: route.isInterfaceScoped, interfaceName: route.interfaceName) }) else {
             throw RouteManagerError.refusingToReplaceExistingRoute(route.destination)
         }
         return true
@@ -266,7 +259,7 @@ extension RouteManager {
         }
     }
 
-    func deleteManagedIPv6RouteIfPresent(_ route: ManagedIPv6Route, verifyRemoval: Bool = false) throws {
+    func deleteManagedIPv6RouteIfPresent(_ route: ManagedIPv6Route) throws {
         guard ipv6RouteExists(route, in: try ipv6RoutingTableEntries()),
               let canonical = IPRoute.canonicalIPv6(route.destination) else {
             return
@@ -278,8 +271,8 @@ extension RouteManager {
         case .reject:
             arguments += ["-reject", route.nextHopValue]
         }
-        _ = try commandRunner.run("/sbin/route", arguments: arguments, allowNonZero: true)
-        if verifyRemoval, ipv6RouteExists(route, in: try ipv6RoutingTableEntries()) {
+        try commandRunner.run("/sbin/route", arguments: arguments, allowNonZero: true)
+        if ipv6RouteExists(route, in: try ipv6RoutingTableEntries()) {
             throw RouteManagerError.failedToDeleteManagedRoute(route.destination)
         }
     }
@@ -297,13 +290,8 @@ extension RouteManager {
         if entry.flags.contains("G") { arguments.append(entry.gateway) }
         else { arguments += ["-interface", entry.interfaceName] }
         if entry.isInterfaceScoped { arguments += ["-ifscope", entry.interfaceName] }
-        _ = try commandRunner.run("/sbin/route", arguments: arguments, allowNonZero: true)
+        try commandRunner.run("/sbin/route", arguments: arguments, allowNonZero: true)
         if try ipv6RoutingTableEntries().contains(where: matches) { throw RouteManagerError.failedToDeleteManagedRoute(entry.destination) }
-    }
-
-    func deleteIPv6RouteIfPresent(_ destination: String, interfaceName: String, verifyRemoval: Bool = false) throws {
-        try deleteManagedIPv6RouteIfPresent(ManagedIPv6Route(destination: destination, viaInterface: interfaceName),
-                                            verifyRemoval: verifyRemoval)
     }
 
     func managedIPv6RouteNeedsInstallation(_ route: ManagedIPv6Route, in entries: [RouteEntry]) throws -> Bool {
@@ -314,7 +302,7 @@ extension RouteManager {
         if ipv6RouteExists(route, in: matchingEntries) {
             return false
         }
-        guard matchingEntries.isEmpty else {
+        guard !matchingEntries.contains(where: { $0.occupiesRoutingKey(scoped: route.isInterfaceScoped, interfaceName: route.interfaceName) }) else {
             throw RouteManagerError.refusingToReplaceExistingRoute(route.destination)
         }
         return true
@@ -388,7 +376,7 @@ extension RouteManager {
             }
             for route in tunnelDefaultHalves {
                 do {
-                    try deleteManagedIPv4RouteIfPresent(route, verifyRemoval: true)
+                    try deleteManagedIPv4RouteIfPresent(route)
                 } catch {
                     firstError = firstError ?? error
                 }
@@ -410,8 +398,7 @@ extension RouteManager {
 
     func removeTunnelIPv6DefaultRoutes(tunnelName: String) throws {
         for route in Self.ipv6DefaultHalfRoutes {
-            try deleteManagedIPv6RouteIfPresent(ManagedIPv6Route(destination: route, viaInterface: tunnelName),
-                                                verifyRemoval: true)
+            try deleteManagedIPv6RouteIfPresent(ManagedIPv6Route(destination: route, viaInterface: tunnelName))
         }
     }
 
@@ -464,6 +451,7 @@ extension RouteManager {
             throw RouteManagerError.couldNotDeterminePhysicalGateway
         }
         guard let parsed = try routeLookup(for: gateway, interfaceScope: scoped ? interfaceName : nil),
+              !parsed.isRejected,
               parsed.interfaceName == interfaceName,
               !NetworkValidation.isNonPhysicalUplinkInterface(parsed.interfaceName) else {
             return false
@@ -530,6 +518,10 @@ struct RouteEntry {
 
     var isInterfaceScoped: Bool {
         flags.contains("I")
+    }
+
+    func occupiesRoutingKey(scoped: Bool, interfaceName: String) -> Bool {
+        isInterfaceScoped == scoped && (!scoped || self.interfaceName == interfaceName)
     }
 
     var isKernelCacheEntry: Bool {

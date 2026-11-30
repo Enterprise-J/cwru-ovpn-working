@@ -128,7 +128,7 @@ struct ProfileAndWebAuthTests {
 
     @Test
     func profileManifestApproval() throws {
-        let profile = Data("client\nremote vpn.case.edu 443 tcp\n".utf8)
+        let profile = Data("client\nsetenv CLIENT_CERT 0\nremote vpn.case.edu 443 tcp\n".utf8)
         let digest = ProfileManifest.digest(of: profile)
 
         #expect(
@@ -139,7 +139,7 @@ struct ProfileAndWebAuthTests {
             "A profile must match its own pinned digest.")
         #expect(
             !ProfileManifest.matches(
-                profileData: Data("client\nremote evil.example 443 tcp\n".utf8),
+                profileData: Data("client\nsetenv CLIENT_CERT 0\nremote evil.example 443 tcp\n".utf8),
                 approvedDigest: digest),
             "A changed profile must not match the pinned digest.")
         #expect(
@@ -152,31 +152,87 @@ struct ProfileAndWebAuthTests {
             try ProfileManifest.verifyApproved(profileData: profile)
         }
 
-        try Setup.validateProfileForApproval(
-            profileData: Data("client\nremote vpn.case.edu 1194 udp\n".utf8))
-        var acceptedLineCount = 1
-        var rejectedLineCount = 40_000
-        while rejectedLineCount - acceptedLineCount > 1 {
-            let lineCount = (acceptedLineCount + rejectedLineCount) / 2
-            if (try? OpenVPNProfile(content: String(repeating: "client\n", count: lineCount))) == nil {
-                rejectedLineCount = lineCount
-            } else {
-                acceptedLineCount = lineCount
-            }
+        let truncatedAuthority = "-----BEGIN CERTIFICATE-----\nMIIBbjCCARSgAwIBAgIUUhx6uh5bWuSw3uP6dsAWjIoBI8wwCgYIKoZIzj0EAwIw\nHDEaMBgGA1UEAwwRY3dydS1vdnBuIHRlc3QgQ0EwIBcNMjYxMTMwMDgwNzAwWhgP\n-----END CERTIFICATE-----"
+        func profileTrusting(_ authority: String) -> Data {
+            Data("client\nsetenv CLIENT_CERT 0\nremote vpn.case.edu 1194 udp\n<ca>\n\(authority)\n</ca>\n".utf8)
         }
-        let largestParsableProfile = String(repeating: "client\n", count: acceptedLineCount)
-        _ = try OpenVPNProfile(content: largestParsableProfile)
+        try Setup.validateProfileForApproval(profileData: profileTrusting(testCertificateAuthority))
         #expect(
             throws: OpenVPNProfileError.self,
-            "Setup must size-check the content handed to OpenVPN 3, which includes the application's pull filters."
+            "Setup must parse the inline TLS material so a damaged profile never replaces a working one."
         ) {
-            try Setup.validateProfileForApproval(profileData: Data(largestParsableProfile.utf8))
+            try Setup.validateProfileForApproval(profileData: profileTrusting(truncatedAuthority))
+        }
+        func padded(_ lines: Int) -> String {
+            approvableProfile + String(repeating: "client\n", count: lines)
+        }
+        func largest(_ accepts: (String) -> Bool) -> Int {
+            var accepted = 0
+            var rejected = 40_000
+            while rejected - accepted > 1 {
+                let lines = (accepted + rejected) / 2
+                if accepts(padded(lines)) { accepted = lines } else { rejected = lines }
+            }
+            return accepted
+        }
+        let largestParsable = largest { (try? OpenVPNProfile(content: $0)) != nil }
+        let largestApprovable = largest { (try? Setup.validateProfileForApproval(profileData: Data($0.utf8))) != nil }
+        #expect(largestApprovable > 0 && largestApprovable < largestParsable,
+                "Setup must size-check the content handed to OpenVPN 3, which includes the application's pull filters.")
+        do {
+            try Setup.validateProfileForApproval(profileData: Data(padded(largestApprovable + 1).utf8))
+            Issue.record("A profile over the filtered size limit was approved.")
+        } catch OpenVPNProfileError.malformed(let reason) {
+            #expect(reason.localizedCaseInsensitiveContains("too large"), "The rejection must name the size limit: \(reason)")
         }
         #expect(
             throws: (any Error).self,
             "Setup should reject unsafe profiles before pinning an approved digest."
         ) {
             try Setup.validateProfileForApproval(profileData: Data("client\nup /tmp/run.sh\n".utf8))
+        }
+        #expect(
+            throws: OpenVPNProfileError.self,
+            "Setup must apply the connect-time eligibility check so an interactive profile is never approved."
+        ) {
+            try Setup.validateProfileForApproval(profileData: Data("client\nremote vpn.case.edu 1194 udp\nauth-user-pass\n".utf8))
+        }
+        #expect(
+            throws: OpenVPNProfileError.self,
+            "A profile without a certificate needs an external key this client cannot supply."
+        ) {
+            try Setup.validateProfileForApproval(profileData: Data("client\nremote vpn.case.edu 1194 udp\n".utf8))
+        }
+    }
+
+    @Test
+    func approvalRequiresAMatchingClientCertificateAndKey() throws {
+        let directory = temporaryDirectory(named: "cwru-ovpn-client-identity")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func generate(_ arguments: [String]) throws {
+            let openssl = Process()
+            openssl.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+            openssl.arguments = arguments
+            openssl.standardOutput = FileHandle.nullDevice
+            openssl.standardError = FileHandle.nullDevice
+            try openssl.run()
+            openssl.waitUntilExit()
+            try #require(openssl.terminationStatus == 0)
+        }
+        let certificate = directory.appendingPathComponent("client.pem")
+        let key = directory.appendingPathComponent("client.key")
+        let otherKey = directory.appendingPathComponent("other.key")
+        try generate(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                      "-keyout", key.path, "-out", certificate.path, "-days", "1", "-subj", "/CN=cwru-ovpn test client"])
+        try generate(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", otherKey.path])
+        func profile(key: URL) throws -> Data {
+            let certificateText = try String(contentsOf: certificate, encoding: .utf8)
+            let keyText = try String(contentsOf: key, encoding: .utf8)
+            return Data("client\nremote vpn.case.edu 1194 udp\n<ca>\n\(certificateText)</ca>\n<cert>\n\(certificateText)</cert>\n<key>\n\(keyText)</key>\n".utf8)
+        }
+        try Setup.validateProfileForApproval(profileData: try profile(key: key))
+        #expect(throws: OpenVPNProfileError.self, "A client certificate paired with another identity's key must not be approved.") {
+            try Setup.validateProfileForApproval(profileData: try profile(key: otherKey))
         }
     }
 
@@ -202,6 +258,14 @@ struct ProfileAndWebAuthTests {
         #expect(
             embeddedItems?.count == 1 && embeddedItems?.first?.value == "true",
             "System-session WebAuth should normalize embedded to one true value.")
+        #expect(
+            parseWebAuth(info: "WEB_AUTH::https://cwru.openvpn.com/connect?state=A%2BB&embedded=false")?
+                .presentationURL.absoluteString == "https://cwru.openvpn.com/connect?state=A%2BB&embedded=true",
+            "Adding embedded=true must keep the exact encoding of the other query items.")
+        #expect(
+            parseWebAuth(info: "WEB_AUTH::https://cwru.openvpn.com/connect?%65mbedded=false&state=1")?
+                .presentationURL.absoluteString == "https://cwru.openvpn.com/connect?state=1&embedded=true",
+            "A percent-encoded embedded parameter must be replaced, not duplicated.")
         #expect(
             parseWebAuth(info: "WEB_AUTH:external:https://cwru.openvpn.com/connect")?
                 .presentationURL.absoluteString.contains("embedded=true") == true,
@@ -423,13 +487,12 @@ struct ProfileAndWebAuthTests {
                 throw error
             }
         }
-
     }
 
     @Test
     func openVPNConfigSeparatesRawProfileFromNetworkPolicy() throws {
-        let profile = "client\nremote vpn.case.edu 1194 udp\nremote vpn.case.edu 443 tcp"
-        let content = try OpenVPNProfile.connectContent(profile)
+        let profile = "client\nsetenv CLIENT_CERT 0\nremote vpn.case.edu 1194 udp\nremote vpn.case.edu 443 tcp\n<ca>\n\(testCertificateAuthority)\n</ca>"
+        let content = try OpenVPNProfile(content: profile).connectContent()
         #expect(content.hasSuffix(profile))
         #expect(content.hasPrefix("pull-filter ignore \"route ''\""))
         #expect(content.contains("pull-filter ignore redirect-gateway"))

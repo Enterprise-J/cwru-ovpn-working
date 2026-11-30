@@ -84,13 +84,12 @@ struct SessionState: Codable {
         didSet { lastEventName = lastEventName.map(redactSensitiveText) }
     }
     var diagnosticDetail: String? {
-        didSet { diagnosticDetail = diagnosticDetail.map(redactSensitiveText) }
+        didSet { diagnosticDetail = diagnosticDetail.map(Self.storedDetail) }
     }
     var physicalGateway: String
     var physicalInterface: String
     var physicalServiceID: String
     var serviceMutations: [ServiceMutation] = []
-    var physicalServiceName: String?
     var originalDNSServers: [String]?
     var originalSearchDomains: [String]?
     var originalDefaultSearchDomains: [String]?
@@ -134,7 +133,6 @@ struct SessionState: Codable {
         case physicalInterface
         case physicalServiceID
         case serviceMutations
-        case physicalServiceName
         case originalDNSServers
         case originalSearchDomains
         case originalDefaultSearchDomains
@@ -176,7 +174,6 @@ struct SessionState: Codable {
          physicalGateway: String,
          physicalInterface: String,
          physicalServiceID: String,
-         physicalServiceName: String? = nil,
          originalDNSServers: [String]? = nil,
          originalSearchDomains: [String]? = nil,
          originalDefaultSearchDomains: [String]? = nil,
@@ -205,11 +202,10 @@ struct SessionState: Codable {
         self.startedAt = startedAt
         self.connectedAt = connectedAt
         self.lastEventName = lastEventName.map(redactSensitiveText)
-        self.diagnosticDetail = diagnosticDetail.map(redactSensitiveText)
+        self.diagnosticDetail = diagnosticDetail.map(Self.storedDetail)
         self.physicalGateway = physicalGateway
         self.physicalInterface = physicalInterface
         self.physicalServiceID = physicalServiceID
-        self.physicalServiceName = physicalServiceName
         self.originalDNSServers = originalDNSServers
         self.originalSearchDomains = originalSearchDomains
         self.originalDefaultSearchDomains = originalDefaultSearchDomains
@@ -246,12 +242,11 @@ struct SessionState: Codable {
         startedAt = try container.decode(Date.self, forKey: .startedAt)
         connectedAt = try container.decodeIfPresent(Date.self, forKey: .connectedAt)
         lastEventName = try container.decodeIfPresent(String.self, forKey: .lastEventName).map(redactSensitiveText)
-        diagnosticDetail = try container.decodeIfPresent(String.self, forKey: .diagnosticDetail).map(redactSensitiveText)
+        diagnosticDetail = try container.decodeIfPresent(String.self, forKey: .diagnosticDetail).map(Self.storedDetail)
         physicalGateway = try container.decode(String.self, forKey: .physicalGateway)
         physicalInterface = try container.decode(String.self, forKey: .physicalInterface)
         physicalServiceID = try container.decode(String.self, forKey: .physicalServiceID)
         serviceMutations = try container.decode([ServiceMutation].self, forKey: .serviceMutations)
-        physicalServiceName = try container.decodeIfPresent(String.self, forKey: .physicalServiceName)
         originalDNSServers = try container.decodeIfPresent([String].self, forKey: .originalDNSServers)
         originalSearchDomains = try container.decodeIfPresent([String].self, forKey: .originalSearchDomains)
         originalDefaultSearchDomains = try container.decodeIfPresent([String].self, forKey: .originalDefaultSearchDomains)
@@ -358,7 +353,13 @@ struct SessionState: Codable {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(self)
+        var persisted = self
+        var data = try encoder.encode(persisted)
+        if data.count > Self.maxSessionStateBytes {
+            persisted.diagnosticDetail = nil
+            persisted.modeReceipts = modeReceipts.map { ModeReceipt(id: $0.id, outcome: $0.outcome, detail: nil) }
+            data = try encoder.encode(persisted)
+        }
         guard data.count <= Self.maxSessionStateBytes else {
             throw SessionStateError.encodedStateTooLarge(actualBytes: data.count,
                                                          maximumBytes: Self.maxSessionStateBytes)
@@ -372,7 +373,7 @@ struct SessionState: Codable {
         }
         if store.usesRuntimePaths, ExecutionIdentity.isPrivileged {
             do {
-                var mirror = self
+                var mirror = persisted
                 mirror.serviceMutations = []
                 try RuntimePaths.writeHomeStateFileAtomically(try encoder.encode(mirror), name: Self.fileName)
             } catch {
@@ -386,9 +387,12 @@ struct SessionState: Codable {
     }
 
     func requestingModeSwitch(to mode: AppTunnelMode) -> SessionState {
+        if let outstanding = modeRequest ?? applyingModeRequest, outstanding.mode == mode, outstanding.deferral == nil {
+            return self
+        }
         var updated = self
         if let previous = modeRequest { updated.finish(previous, outcome: .superseded) }
-        updated.modeRequest = ModeRequest(id: UUID(), mode: mode)
+        updated.modeRequest = mode == tunnelMode && applyingModeRequest == nil ? nil : ModeRequest(id: UUID(), mode: mode)
         if updated.lastEventName == "MODE_SWITCH_DEFERRED" {
             updated.lastEventName = nil
             updated.diagnosticDetail = nil
@@ -398,22 +402,38 @@ struct SessionState: Codable {
 
     mutating func claim(_ request: ModeRequest) -> Bool {
         guard !stopRequestedByUser, applyingModeRequest == nil, modeRequest?.id == request.id else { return false }
-        applyingModeRequest = request
+        var claimed = request
+        claimed.deferral = nil
+        applyingModeRequest = claimed
         modeRequest = nil
         return true
     }
 
     mutating func finish(_ request: ModeRequest, outcome: ModeReceipt.Outcome, detail: String? = nil) {
         modeReceipts.removeAll { $0.id == request.id }
-        modeReceipts.append(ModeReceipt(id: request.id, outcome: outcome, detail: detail.map(redactSensitiveText)))
-        if modeReceipts.count > 32 { modeReceipts.removeFirst(modeReceipts.count - 32) }
+        modeReceipts.append(ModeReceipt(id: request.id, outcome: outcome, detail: detail.map(Self.storedDetail)))
+        if modeReceipts.count > Self.maximumModeReceipts { modeReceipts.removeFirst(modeReceipts.count - Self.maximumModeReceipts) }
         if modeRequest?.id == request.id { modeRequest = nil }
         if applyingModeRequest?.id == request.id { applyingModeRequest = nil }
     }
 
+    static let maximumDetailBytes = 1024
+    static let maximumModeReceipts = 16
+
+    static func storedDetail(_ text: String) -> String {
+        var stored = String.UnicodeScalarView()
+        var length = 0
+        for scalar in redactSensitiveText(text).unicodeScalars {
+            let printable: Unicode.Scalar = scalar.properties.generalCategory == .control ? " " : scalar
+            length += UTF8.width(printable)
+            guard length <= maximumDetailBytes else { break }
+            stored.append(printable)
+        }
+        return String(stored)
+    }
+
     mutating func markRecoveryRequired(message: String) {
         phase = .failed
-        cleanupNeeded = true
         isRecoveryRequired = true
         lastEventName = "RECOVERY_REQUIRED"
         diagnosticDetail = message.isEmpty ? nil : message
@@ -421,14 +441,36 @@ struct SessionState: Codable {
 
     static func remove(from store: StateDirectory = StateDirectory()) throws {
         try store.withExclusiveLock(named: lockName) { directoryFD, _, _ in
-            try AnchoredFileIO.removeFileAndSync(in: directoryFD, name: fileName)
-            if store.usesRuntimePaths, ExecutionIdentity.isPrivileged {
-                do {
-                    try RuntimePaths.removeHomeStateFile(name: fileName)
-                } catch {
-                    fputs("Failed to remove the session status mirror: \(error.localizedDescription)\n", stderr)
+            try removeUnlocked(in: store, directoryFD: directoryFD)
+        }
+    }
+
+    static func retire(from store: StateDirectory = StateDirectory()) throws {
+        try store.withExclusiveLock(named: lockName) { directoryFD, _, _ in
+            switch loadResult(from: store) {
+            case .missing:
+                break
+            case .invalid(let message):
+                throw SessionStateError.invalidPersistedState(message)
+            case .loaded(var session):
+                if session.cleanupNeeded {
+                    session.cleanupNeeded = false
+                    try session.saveUnlocked(in: store)
                 }
             }
+            try removeUnlocked(in: store, directoryFD: directoryFD)
         }
+    }
+
+    private static func removeUnlocked(in store: StateDirectory, directoryFD: Int32) throws {
+        _ = try AnchoredFileIO.removeFileIfPresent(in: directoryFD, name: fileName)
+        if store.usesRuntimePaths, ExecutionIdentity.isPrivileged {
+            do {
+                try RuntimePaths.removeHomeStateFile(name: fileName)
+            } catch {
+                fputs("\(AppIdentity.executableName): failed to remove the session status mirror: \(error.localizedDescription)\n", stderr)
+            }
+        }
+        try AnchoredFileIO.syncDirectory(directoryFD, holding: fileName)
     }
 }

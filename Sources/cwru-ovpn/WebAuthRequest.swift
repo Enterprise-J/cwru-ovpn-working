@@ -32,9 +32,9 @@ struct WebAuthRequest {
             return url
         }
 
-        var items = (components.queryItems ?? []).filter { $0.name != "embedded" }
+        var items = (components.percentEncodedQueryItems ?? []).filter { $0.name.removingPercentEncoding != "embedded" }
         items.append(URLQueryItem(name: "embedded", value: "true"))
-        components.queryItems = items
+        components.percentEncodedQueryItems = items
         return components.url ?? url
     }
 

@@ -11,7 +11,7 @@ struct CleanupRecoveryTests {
     func cleanupPreservesRoutesOnAReusedTunnelInterface(gateway: String) throws {
         var state = makeSessionState(
             pid: 1207, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
         state.appliedSplitIPv4Routes = ["129.22.0.0/16"]
@@ -29,7 +29,7 @@ struct CleanupRecoveryTests {
             })
         try CommandRunner.withCommandHandler(system: system, system.handle) {
             let manager = RouteManager(campusPolicy: .fixed)
-            #expect(try manager.cleanup(using: state))
+            #expect(try manager.cleanup(using: state, persist: persistPreparedState))
             let ipv4Entries = try manager.ipv4RoutingTableEntries()
             let ipv6Entries = try manager.ipv6RoutingTableEntries()
             #expect(ipv4Destinations.allSatisfy { manager.ipv4RouteExists($0, on: "utun7", in: ipv4Entries) })
@@ -47,7 +47,7 @@ struct CleanupRecoveryTests {
         let store = StateDirectory(directory: directory.appendingPathComponent("state"))
         let expected = makeSessionState(
             pid: 1201, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Automatic",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         var replacement = expected
@@ -95,7 +95,7 @@ struct CleanupRecoveryTests {
     func cleanupPreservesAnUnselectedDefaultRoute(scoped: Bool) throws {
         let state = makeSessionState(
             pid: 1205, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         let system = MockSystem(
@@ -105,7 +105,7 @@ struct CleanupRecoveryTests {
                                   flags: scoped ? "UGSI" : "UGS")])
         try CommandRunner.withCommandHandler(system: system, system.handle) { () throws -> Void in
             let manager = RouteManager(campusPolicy: .fixed)
-            #expect(try manager.cleanup(using: state))
+            #expect(try manager.cleanup(using: state, persist: persistPreparedState))
             #expect(try manager.ipv4RoutingTableEntries().contains {
                 $0.destination == "default" && $0.interfaceName == "utun7" && $0.isInterfaceScoped == scoped
             })
@@ -116,7 +116,7 @@ struct CleanupRecoveryTests {
     func cleanupPreservesIPv6Defaults(interfaceName: String) throws {
         let state = makeSessionState(
             pid: 1206, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         let system = MockSystem(
@@ -125,7 +125,7 @@ struct CleanupRecoveryTests {
             initialIPv6Routes: ["default": interfaceName])
         try CommandRunner.withCommandHandler(system: system, system.handle) { () throws -> Void in
             let manager = RouteManager(campusPolicy: .fixed)
-            #expect(try manager.cleanup(using: state))
+            #expect(try manager.cleanup(using: state, persist: persistPreparedState))
             #expect(try manager.ipv6RoutingTableEntries().contains {
                 $0.destination == "default" && $0.interfaceName == interfaceName
             })
@@ -135,15 +135,12 @@ struct CleanupRecoveryTests {
 
     @Test
     func offlineCleanupHealthMessaging() throws {
-        let onlineMessages = SessionControl.unhealthyCleanupMessage(networkOffline: false)
-        #expect(
-            onlineMessages.contains("disconnect --force"),
-            "Online unhealthy cleanup should keep pointing at disconnect --force.")
+        let onlineMessages = NetworkRecovery.unhealthyCleanupMessage(networkOffline: false)
         #expect(
             onlineMessages.contains("Cleanup ran"),
             "Online unhealthy cleanup recovery text should describe the cleanup outcome.")
 
-        let offlineMessages = SessionControl.unhealthyCleanupMessage(networkOffline: true)
+        let offlineMessages = NetworkRecovery.unhealthyCleanupMessage(networkOffline: true)
         #expect(
             offlineMessages.contains("captive portal"),
             "Offline unhealthy cleanup should explain the captive-portal or offline cause.")
@@ -194,7 +191,6 @@ struct CleanupRecoveryTests {
             configFilePath: nil,
             physicalGateway: "172.30.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -236,6 +232,26 @@ struct CleanupRecoveryTests {
             !strandedHealthy,
             "A missing default route on a reachable physical gateway should still count as an unhealthy cleanup."
         )
+
+        var gatewayLookups = 0
+        let blockedDefaultHealthy = try CommandRunner.withCommandHandler({ invocation in
+            guard invocation.launchPath == "/sbin/route" else {
+                return CommandResult(exitCode: 1, stdout: "", stderr: "unexpected")
+            }
+            if invocation.arguments == ["-n", "get", "default"] {
+                return CommandResult(
+                    exitCode: 0,
+                    stdout: "   route to: default\n    gateway: 192.168.9.1\n  interface: en0\n      flags: <UP,GATEWAY,REJECT,DONE,STATIC>\n",
+                    stderr: "")
+            }
+            gatewayLookups += 1
+            return CommandResult(
+                exitCode: 2, stdout: "", stderr: "route: writing to routing socket: not in table")
+        }) {
+            try manager.cleanupDefaultRouteLooksHealthy(using: session)
+        }
+        #expect(!blockedDefaultHealthy, "A rejecting default route must not count as restored, even when the saved gateway is gone.")
+        #expect(gatewayLookups == 0, "An existing default route is judged by its own flags.")
 
         let replacementDefaultHealthy = try CommandRunner.withCommandHandler({ invocation in
             guard invocation.launchPath == "/sbin/route",
@@ -344,14 +360,14 @@ struct CleanupRecoveryTests {
             "An interface without an IPv4 address cannot carry a restored host route.")
     }
 
-    @Test(arguments: [false, true], ["healthy", "network", "ledger", "withdrawal"])
-    func cleanupCompletionRequiresNetworkAndLedger(isDisconnectingAfterWake: Bool, scenario: String) throws {
+    @Test(arguments: ["healthy", "network", "ledger"])
+    func cleanupCompletionRequiresNetworkAndLedger(scenario: String) throws {
         let directory = temporaryDirectory(named: "cwru-ovpn-cleanup-completion")
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = StateDirectory(directory: directory.appendingPathComponent("state"))
         var state = makeSessionState(
             pid: 1200, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: ["1.1.1.1"], originalSearchDomains: ["home"], originalIPv6Mode: "Automatic",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         state.managedIPv6Routes = [ManagedIPv6Route(blocking: "::/1")]
@@ -370,21 +386,19 @@ struct CleanupRecoveryTests {
                                                  ofItemAtPath: store.url.appendingPathComponent(SessionState.lockName).path)
         }
 
-        do {
-            try VPNController.restoreNetworkConfiguration(using: state, routeManager: manager, sessionStore: store,
-                                                           dnsWithdrawalFailure: scenario == "withdrawal" ? POSIXError(.ETIMEDOUT) : nil,
-                                                           isDisconnectingAfterWake: isDisconnectingAfterWake)
-            #expect(scenario == "healthy")
-        } catch {
-            #expect(scenario != "healthy")
-            if scenario == "network" {
-                #expect(error.localizedDescription.contains("after wake") == isDisconnectingAfterWake)
+        let outcome = try? NetworkRecovery.recover(state, in: store, routeManager: manager, renewDHCP: false)
+        switch scenario {
+        case "healthy":
+            #expect(outcome == .restored && SessionState.load(from: store) == nil)
+        case "network":
+            guard case .recoveryRequired(let message) = outcome else {
+                Issue.record("An unhealthy restore must require recovery.")
+                return
             }
-        }
-        if scenario == "healthy" {
-            #expect(SessionState.load(from: store) == nil)
-        } else {
-            #expect(SessionState.load(from: store)?.cleanupNeeded == true)
+            #expect(message == "Cleanup failed: Failed to delete the cwru-ovpn-owned route ::/1.")
+            #expect(SessionState.load(from: store)?.isRecoveryRequired == true)
+        default:
+            #expect(outcome == nil, "A ledger that cannot be written must surface the failure instead of discarding it.")
         }
         #expect(try manager.validateCleanupState(using: state) == (scenario != "network"))
     }
@@ -402,7 +416,7 @@ struct CleanupRecoveryTests {
                                              nextHopValue: ownedRoute.nextHopValue, interfaceName: "en0", isInterfaceScoped: true)
         var state = makeSessionState(
             pid: 1203, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: ["1.1.1.1"], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         state.managedRemoteIPv4Routes = [ownedRoute]
@@ -431,17 +445,14 @@ struct CleanupRecoveryTests {
             }), resolverDirectory: directory.appendingPathComponent("resolvers"),
             remoteHostRouteLedger: ledger, eventLogDirectory: directory.appendingPathComponent("events"))
         if failure == "persistent" {
-            #expect(throws: Error.self) {
-                try VPNController.restoreNetworkConfiguration(using: state, routeManager: manager, sessionStore: store,
-                                                               isDisconnectingAfterWake: false)
-            }
+            var attempted = state
+            #expect(NetworkRecovery.restore(&attempted, routeManager: manager, renewDHCP: false) { try $0.save(in: store) } != nil)
             #expect(SessionState.load(from: store)?.cleanupNeeded == true)
             #expect(try manager.validateCleanupState(using: state))
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: lockFile.path)
             #expect(try ledger.entries().map(\.route) == [ownedRoute])
         }
-        try VPNController.restoreNetworkConfiguration(using: state, routeManager: manager, sessionStore: store,
-                                                       isDisconnectingAfterWake: false)
+        #expect(try NetworkRecovery.recover(state, in: store, routeManager: manager, renewDHCP: false) == .restored)
         #expect(SessionState.load(from: store) == nil)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: lockFile.path)
         #expect(try ledger.entries().isEmpty)
@@ -528,7 +539,7 @@ struct CleanupRecoveryTests {
         let store = StateDirectory(directory: directory.appendingPathComponent("state"))
         var state = makeSessionState(
             pid: 1204, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: ["1.1.1.1"], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         if operation.hasPrefix("replaced-") {
@@ -593,8 +604,9 @@ struct CleanupRecoveryTests {
             } else if operation == "full-support" {
                 try manager.assertFullTunnelSupported(physicalInterface: state.physicalInterface, ipv6Mode: state.originalIPv6Mode)
             } else {
-                try VPNController.restoreNetworkConfiguration(using: state, routeManager: manager, sessionStore: store,
-                                                               isDisconnectingAfterWake: false)
+                if case .recoveryRequired(let message) = try NetworkRecovery.recover(state, in: store, routeManager: manager, renewDHCP: false) {
+                    throw VPNControllerError.cleanupFailed(message)
+                }
             }
         }
         if scenario.hasPrefix("offline") {
@@ -618,7 +630,7 @@ struct CleanupRecoveryTests {
         defer { try? FileManager.default.removeItem(at: stateDirectory) }
         let resolverDirectory = temporaryDirectory(named: "cwru-ovpn-resolver-recovery")
         defer { try? FileManager.default.removeItem(at: resolverDirectory) }
-        let sessionStore = StateDirectory(directory: stateDirectory)
+        let sessionStore = StateDirectory(directory: stateDirectory.appendingPathComponent("state", isDirectory: true))
         let routeLedger = RemoteHostRouteLedger(store: StateDirectory(directory: stateDirectory.appendingPathComponent("route-ledger", isDirectory: true)))
 
         let mockSystem = MockSystem(
@@ -648,7 +660,6 @@ struct CleanupRecoveryTests {
             configFilePath: configURL.path,
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -692,7 +703,7 @@ struct CleanupRecoveryTests {
         defer { try? FileManager.default.removeItem(at: stateDirectory) }
         let resolverDirectory = temporaryDirectory(named: "cwru-ovpn-resolver-missing-config")
         defer { try? FileManager.default.removeItem(at: resolverDirectory) }
-        let sessionStore = StateDirectory(directory: stateDirectory)
+        let sessionStore = StateDirectory(directory: stateDirectory.appendingPathComponent("state", isDirectory: true))
         let routeLedger = RemoteHostRouteLedger(store: StateDirectory(directory: stateDirectory.appendingPathComponent("route-ledger", isDirectory: true)))
 
         let mockSystem = MockSystem(
@@ -717,7 +728,6 @@ struct CleanupRecoveryTests {
             configFilePath: stateDirectory.appendingPathComponent("missing.json").path,
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -761,7 +771,7 @@ struct CleanupRecoveryTests {
         defer { try? FileManager.default.removeItem(at: stateDirectory) }
         let resolverDirectory = temporaryDirectory(named: "cwru-ovpn-resolver-force-dhcp")
         defer { try? FileManager.default.removeItem(at: resolverDirectory) }
-        let sessionStore = StateDirectory(directory: stateDirectory)
+        let sessionStore = StateDirectory(directory: stateDirectory.appendingPathComponent("state", isDirectory: true))
         let routeLedger = RemoteHostRouteLedger(store: StateDirectory(directory: stateDirectory.appendingPathComponent("route-ledger", isDirectory: true)))
 
         let mockSystem = MockSystem(
@@ -779,7 +789,6 @@ struct CleanupRecoveryTests {
             configFilePath: nil,
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -818,7 +827,7 @@ struct CleanupRecoveryTests {
         defer { try? FileManager.default.removeItem(at: stateDirectory) }
         let resolverDirectory = temporaryDirectory(named: "cwru-ovpn-resolver-unhealthy-reconnect")
         defer { try? FileManager.default.removeItem(at: resolverDirectory) }
-        let sessionStore = StateDirectory(directory: stateDirectory)
+        let sessionStore = StateDirectory(directory: stateDirectory.appendingPathComponent("state", isDirectory: true))
         let routeLedger = RemoteHostRouteLedger(store: StateDirectory(directory: stateDirectory.appendingPathComponent("route-ledger", isDirectory: true)))
 
         let mockSystem = MockSystem(
@@ -845,7 +854,6 @@ struct CleanupRecoveryTests {
             configFilePath: nil,
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -873,7 +881,7 @@ struct CleanupRecoveryTests {
         } catch {
             let message = error.localizedDescription
             #expect(
-                message.contains("Cleanup ran"),
+                message.contains("Failed to delete the cwru-ovpn-owned route ::/1."),
                 "The command should surface the stale cleanup recovery failure.")
             #expect(
                 message.contains("disconnect --force"),
@@ -913,7 +921,6 @@ struct CleanupRecoveryTests {
             configFilePath: nil,
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -939,13 +946,13 @@ struct CleanupRecoveryTests {
             remoteHostRouteLedger: routeLedger,
             eventLogDirectory: resolverDirectory.appendingPathComponent(
                 ".event-log", isDirectory: true)
-        ).cleanup(using: session)
+        ).cleanup(using: session, persist: persistPreparedState)
         let directCleanupHealthy = try makeRouteManager(
             campusPolicy: .fixed,
             commandRunner: commandRunner,
             resolverDirectory: resolverDirectory
         )
-        .cleanup(using: session)
+        .cleanup(using: session, persist: persistPreparedState)
 
         #expect(
             cleanupHealthy,
@@ -963,7 +970,7 @@ struct CleanupRecoveryTests {
     func cleanupDetectsManagedIPv6RouteResidue() throws {
         var state = makeSessionState(
             pid: 1024, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
         state.managedIPv6Routes = [ManagedIPv6Route(blocking: "::/1")]
@@ -974,10 +981,10 @@ struct CleanupRecoveryTests {
             initialIPv6Routes: ["::/1": "lo0"])
         try CommandRunner.withCommandHandler(system: system, system.handle) { () throws -> Void in
             let manager = RouteManager(campusPolicy: .fixed)
-            #expect(try !manager.cleanup(using: state))
+            #expect(throws: RouteManagerError.self, "A managed route that survives deletion must surface its own failure.") {
+                try manager.cleanup(using: state, persist: persistPreparedState)
+            }
             #expect(try !manager.validateCleanupState(using: state))
-            #expect(try manager.cleanupPhysicalDNSLooksHealthy(using: state))
-            #expect(try manager.cleanupPhysicalIPv6LooksHealthy(using: state))
         }
     }
 
@@ -1025,7 +1032,6 @@ struct CleanupRecoveryTests {
             configFilePath: configURL.path,
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "-Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1087,15 +1093,13 @@ struct CleanupRecoveryTests {
             reloaded?.cleanupNeeded == true,
             "Cleanup watchdog should keep cleanupNeeded enabled after a failed cleanup attempt.")
         #expect(
-            reloaded?.diagnosticDetail?.contains("Cleanup watchdog failed") == true,
+            reloaded?.diagnosticDetail?.hasPrefix("Cleanup failed:") == true,
             "Cleanup watchdog should record the validation failure message.")
         guard case .finished(criticalAlert: _?) = failedOutcome else {
             Issue.record("Cleanup watchdog should report one critical alert after a failed cleanup attempt.")
             return
         }
-        #expect(
-            (try? ControllerLock(in: sessionStore)) != nil,
-            "Cleanup watchdog must release the lifecycle lock before its alert is presented.")
+        _ = try whenLockReleased { try ControllerLock(in: sessionStore) }
 
         let repeatedOutcome = CleanupWatchdog.performCleanup(
             parentPID: session.pid,
@@ -1120,16 +1124,16 @@ struct CleanupRecoveryTests {
     func staleRecoveryRespectsControllerLock(watchdog: Bool) throws {
         let directory = temporaryDirectory(named: "cwru-ovpn-recovery-lock")
         defer { try? FileManager.default.removeItem(at: directory) }
-        let store = StateDirectory(directory: directory)
+        let store = StateDirectory(directory: directory.appendingPathComponent("state", isDirectory: true))
         var session = makeSessionState(
             pid: Int32.max - 17, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
             physicalGateway: "192.168.1.1", physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi", originalDNSServers: ["1.1.1.1"],
+            originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: [], originalIPv6Mode: "Automatic", tunnelName: "utun7",
             tunnelMode: .split, cleanupNeeded: true)
         session.executablePath = try ExecutionIdentity.currentExecutablePath()
         try session.save(in: store)
-        var lock: ControllerLock? = try controllerLock(at: directory.appendingPathComponent("controller.lock"))
+        var lock: ControllerLock? = try ControllerLock(in: store)
         defer { withExtendedLifetime(lock) {} }
         let system = MockSystem(serviceName: "Wi-Fi", physicalGateway: "192.168.1.1",
                                 physicalInterface: "en0", physicalDNSServers: ["1.1.1.1"],
@@ -1151,14 +1155,11 @@ struct CleanupRecoveryTests {
         #expect(SessionState.load(from: store)?.pid == session.pid)
         if watchdog {
             lock = nil
-            let deadline = Date().addingTimeInterval(5)
-            var outcome = CleanupWatchdog.CleanupOutcome.lockBusy
-            while outcome == .lockBusy, Date() < deadline {
-                outcome = CleanupWatchdog.performCleanup(parentPID: session.pid, parentStartTime: session.processStartTime,
-                                                         sessionStore: store, routeManager: routeManager)
-                if outcome == .lockBusy {
-                    usleep(10_000)
-                }
+            let outcome = try whenLockReleased {
+                let outcome = CleanupWatchdog.performCleanup(parentPID: session.pid, parentStartTime: session.processStartTime,
+                                                             sessionStore: store, routeManager: routeManager)
+                guard outcome != .lockBusy else { throw ControllerLockError.busy }
+                return outcome
             }
             #expect(outcome == .finished(criticalAlert: nil))
             #expect(SessionState.load(from: store) == nil)
@@ -1185,34 +1186,39 @@ struct CleanupRecoveryTests {
         let session = makeSessionState(
             pid: Int32.max - 23, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
             physicalGateway: "192.168.1.1", physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi", originalDNSServers: ["1.1.1.1"],
+            originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: [], originalIPv6Mode: "Automatic", tunnelName: "utun7",
             tunnelMode: .split, cleanupNeeded: true)
         #expect(
-            !CleanupWatchdog.ledgerAwaitsCleanup(in: store, parentPID: session.pid,
-                                                 parentStartTime: session.processStartTime),
+            CleanupWatchdog.ledgerOwnership(in: store, parentPID: session.pid,
+                                            parentStartTime: session.processStartTime) == .released,
             "A missing ledger means the parent finished its own cleanup.")
         try session.save(in: store)
         #expect(
-            CleanupWatchdog.ledgerAwaitsCleanup(in: store, parentPID: session.pid,
-                                                parentStartTime: session.processStartTime),
+            CleanupWatchdog.ledgerOwnership(in: store, parentPID: session.pid,
+                                            parentStartTime: session.processStartTime) == .owned,
             "A ledger naming the parent keeps the watchdog armed.")
         #expect(
-            !CleanupWatchdog.ledgerAwaitsCleanup(in: store, parentPID: session.pid + 1,
-                                                 parentStartTime: session.processStartTime),
+            CleanupWatchdog.ledgerOwnership(in: store, parentPID: session.pid + 1,
+                                            parentStartTime: session.processStartTime) == .released,
             "A ledger written by a later controller is not this watchdog's to clean.")
         #expect(
-            !CleanupWatchdog.ledgerAwaitsCleanup(
+            CleanupWatchdog.ledgerOwnership(
                 in: store, parentPID: session.pid,
                 parentStartTime: ProcessStartTime(seconds: session.processStartTime.seconds + 1,
-                                                  microseconds: session.processStartTime.microseconds)),
+                                                  microseconds: session.processStartTime.microseconds)) == .released,
             "A reused process identifier with a different start time is not the parent.")
         var reportedFailure = session
         reportedFailure.markRecoveryRequired(message: "Cleanup failed: route restoration was refused.")
         try reportedFailure.save(in: store)
         #expect(
-            !CleanupWatchdog.ledgerAwaitsCleanup(in: store, parentPID: session.pid,
-                                                 parentStartTime: session.processStartTime),
+            CleanupWatchdog.ledgerOwnership(in: store, parentPID: session.pid,
+                                            parentStartTime: session.processStartTime) == .released,
             "A failure the controller already reported is left for explicit recovery without taking the lifecycle lock.")
+        try Data("{".utf8).write(to: directory.appendingPathComponent(SessionState.fileName))
+        #expect(
+            CleanupWatchdog.ledgerOwnership(in: store, parentPID: session.pid,
+                                            parentStartTime: session.processStartTime) == .unreadable,
+            "An unreadable ledger keeps an armed watchdog watching but never acknowledges a new owner.")
     }
 }

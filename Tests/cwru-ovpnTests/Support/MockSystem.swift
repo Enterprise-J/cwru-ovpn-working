@@ -64,6 +64,7 @@ final class MockSystem: NetworkServiceStore, @unchecked Sendable {
     private var pendingSupplementalPublicationReads: Int?
     private var observedSupplementalResolvers: [String: [String]] = [:]
     private var activeSupplementalResolvers: [String: [String]] = [:]
+    var scopedResolvers: [(interfaceName: String, servers: [String])] = []
     private let ignoreIPv6OffRequests: Bool
     private let physicalIPv6RouteSnapshotsAfterIPv6Off: [[RouteRecord]]?
     private let repeatPhysicalIPv6RouteSnapshotsAfterIPv6Off: Bool
@@ -533,10 +534,15 @@ final class MockSystem: NetworkServiceStore, @unchecked Sendable {
         return CommandResult(exitCode: 0, stdout: "", stderr: "")
     }
 
+    func primaryInterface() throws -> String? {
+        if failServiceRead { throw POSIXError(.EIO) }
+        return defaultInterface
+    }
+
     func activeService(for interface: String) throws -> PhysicalServiceConfiguration? {
         if failServiceRead { throw POSIXError(.EIO) }
         guard interface == defaultInterface else { return nil }
-        return PhysicalServiceConfiguration(serviceID: "service-" + defaultInterface, serviceName: serviceName,
+        return PhysicalServiceConfiguration(serviceID: "service-" + defaultInterface,
                                             dnsServers: dnsServers, searchDomains: searchDomains, ipv6Mode: ipv6Mode)
     }
 
@@ -548,7 +554,7 @@ final class MockSystem: NetworkServiceStore, @unchecked Sendable {
 
     func configuration(serviceID: String, kind: ServiceProtocol) throws -> ProtocolConfiguration {
         if failServiceRead { throw POSIXError(.EIO) }
-        guard serviceID == "service-" + defaultInterface else { throw POSIXError(.ENOENT) }
+        guard serviceID == "service-" + defaultInterface else { throw RouteManagerError.networkServiceDeleted(serviceID) }
         switch kind {
         case .dns:
             var fields: [String: Any] = [:]
@@ -564,6 +570,10 @@ final class MockSystem: NetworkServiceStore, @unchecked Sendable {
     func replace(serviceID: String, kind: ServiceProtocol, expected: ProtocolConfiguration, desired: ProtocolConfiguration) throws {
         let current = try configuration(serviceID: serviceID, kind: kind)
         let next = try current.merging(desired, from: expected, for: kind)
+        guard next != current else {
+            try afterServiceCommit?(kind)
+            return
+        }
         try beforeServiceCommit?(kind)
         let fields = try next.fields()
         switch kind {
@@ -617,6 +627,15 @@ final class MockSystem: NetworkServiceStore, @unchecked Sendable {
         }
         lines.append("")
         lines.append("DNS configuration (for scoped queries)")
+        for (index, resolver) in scopedResolvers.enumerated() {
+            lines.append("")
+            lines.append("resolver #\(index + 1)")
+            for (serverIndex, server) in resolver.servers.enumerated() {
+                lines.append("  nameserver[\(serverIndex)] : \(server)")
+            }
+            lines.append("  if_index : \(index + 4) (\(resolver.interfaceName))")
+            lines.append("  flags    : Scoped, Request A records")
+        }
 
         return CommandResult(
             exitCode: 0,

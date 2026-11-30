@@ -7,11 +7,18 @@ import Testing
 
 @Suite
 struct FullTunnelIPv4SafetyTests {
+    @Test(arguments: [("192.0.0.9/32", true), ("192.0.0.10/32", true), ("192.0.0.0/24", true), ("192.0.0.8/31", true), ("192.0.0.8/32", false),
+                      ("192.0.0.170/32", false), ("10.1.0.0/16", false), ("129.22.0.0/16", true)] as [(String, Bool)])
+    func globallyReachableSpecialPurposeAddressesArePublic(route: String, isPublic: Bool) throws {
+        let canonical = try #require(IPRoute.canonicalIPv4(route))
+        #expect(RouteManager.ipv4RouteTouchesPublicUnicast(canonical) == isPublic)
+    }
+
     @Test
     func fullTunnelSafetyDoesNotCombineDifferentRouteSnapshots() throws {
         let session = makeSessionState(
             pid: 1112, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
         var routeReads = 0
@@ -37,12 +44,34 @@ struct FullTunnelIPv4SafetyTests {
         #expect(routeReads == 1)
     }
 
+    @Test(arguments: [("USc", true), ("USRc", false), ("USBc", false)] as [(String, Bool)])
+    func blockedHalfDefaultIsNotTunnelCoverage(flags: String, safe: Bool) throws {
+        let session = makeSessionState(
+            pid: 1113, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
+            originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Off",
+            tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
+        try CommandRunner.withCommandHandler({ invocation in
+            if invocation.launchPath == "/sbin/ifconfig", invocation.arguments == ["en0"] {
+                return CommandResult(exitCode: 0, stdout: "en0: flags=8863<UP,BROADCAST>\n", stderr: "")
+            }
+            guard invocation.launchPath == "/usr/sbin/netstat" else {
+                throw MockSystemError.unexpectedCommand(invocation.launchPath)
+            }
+            return CommandResult(exitCode: 0, stdout: "0.0.0.0/1 link#9 \(flags) utun7\n128.0.0.0/1 link#9 USc utun7\n", stderr: "")
+        }) {
+            let manager = RouteManager(campusPolicy: .fixed)
+            let looksSafe = try manager.fullTunnelIPv4LooksSafe(tunnelName: "utun7", using: session)
+            #expect(looksSafe == safe)
+        }
+    }
+
     @Test
     func fullTunnelRepairsScopedOnlyDefaultCoverage() throws {
         let configuration = CampusNetworkPolicy(ipv4Routes: [], dnsDomains: ["case.edu"], dnsServers: ["10.8.0.2"])
         var session = makeSessionState(
             pid: 1110, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: ["1.1.1.1"], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true, vpnIPv6: nil)
         let system = MockSystem(
@@ -75,7 +104,7 @@ struct FullTunnelIPv4SafetyTests {
     func ipv4SafetyDiagnosticsDistinguishUnavailableFromAbsent(failedRead: Int) throws {
         let session = makeSessionState(
             pid: 1111, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
         var routeReads = 0
@@ -101,12 +130,58 @@ struct FullTunnelIPv4SafetyTests {
         #expect(routeReads == 1)
     }
 
+    @Test(arguments: ["pass", "missing-resolver", "recovering", "peer-in-tunnel"])
+    func fullTunnelHealthRowNamesTheFailedInvariant(scenario: String) throws {
+        let policy = CampusNetworkPolicy(ipv4Routes: [], dnsDomains: [], dnsServers: [])
+        var state = makeSessionState(
+            pid: 72, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
+            originalDNSServers: ["192.168.1.1"], originalSearchDomains: [], originalIPv6Mode: "Off",
+            tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
+        state.pushedDNS = makeTunnelDNS(servers: ["10.8.0.53"])
+        state.connectedServerAddress = "203.0.113.10"
+        if scenario == "recovering" {
+            state.transportHealth = .reconnecting
+        }
+        var routes = ["0.0.0.0/1", "128.0.0.0/1"].map {
+            MockSystem.RouteRecord(destination: $0, gateway: "link#9", interfaceName: "utun7")
+        }
+        routes.append(MockSystem.RouteRecord(destination: "192.168.1.0/24", gateway: "link#4", interfaceName: "en0", flags: "UCS"))
+        if scenario != "peer-in-tunnel" {
+            routes.append(MockSystem.RouteRecord(destination: "203.0.113.10/32", gateway: "192.168.1.1", interfaceName: "en0", flags: "UGHS"))
+        }
+        let mock = MockSystem(
+            serviceName: "Wi-Fi", physicalGateway: "192.168.1.1", physicalInterface: "en0",
+            physicalDNSServers: ["10.8.0.53"], physicalSearchDomains: [], ipv6Mode: "Off",
+            activeDefaultDNSServers: scenario == "pass" || scenario == "peer-in-tunnel" ? nil : [],
+            tunnelInterfaces: ["utun7"],
+            initialRoutes: routes,
+            initialIPv6Routes: ["::/1": "lo0", "8000::/1": "lo0"])
+        try CommandRunner.withCommandHandler(system: mock, mock.handle) {
+            let check = RouteManager(campusPolicy: policy).fullTunnelHealthCheck(using: state)
+            let logDirectory = try #require(TestDependencies.eventLogDirectory)
+            #expect((try? FileManager.default.contentsOfDirectory(atPath: logDirectory.path))?.isEmpty ?? true,
+                    "Status and doctor must not write the event log.")
+            switch scenario {
+            case "pass":
+                #expect(check.status == .pass)
+            case "missing-resolver":
+                #expect(check.status == .fail && check.detail == "No default DNS resolver is published.")
+            case "recovering":
+                #expect(check.status == .warn && check.detail.hasPrefix("No default DNS resolver is published while the connection recovers."))
+            default:
+                #expect(check.status == .fail && check.detail.contains("VPN server 203.0.113.10 routes via tunnel on utun7 instead of en0"))
+            }
+        }
+        #expect(mock.recordedCommands.allSatisfy { !$0.contains(" add ") && !$0.contains(" delete ") })
+    }
+
     @Test
     func settlingFullTunnelChecksCurrentRoutesAndDNSWithoutMutation() throws {
         let policy = CampusNetworkPolicy(ipv4Routes: [], dnsDomains: [], dnsServers: [])
         var state = makeSessionState(
             pid: 71, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: ["192.168.1.1"], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
         state.pushedDNS = makeTunnelDNS(servers: ["10.8.0.53"])
@@ -131,7 +206,7 @@ struct FullTunnelIPv4SafetyTests {
                 ] : [])
             try CommandRunner.withCommandHandler(system: mock, mock.handle) {
                 let manager = RouteManager(campusPolicy: policy)
-                let settledSafely = scenario == "safe"
+                let settledSafely = scenario == "safe" || scenario == "offline"
                 #expect(manager.canDeferFullTunnelFailure(
                     RouteManagerError.failedToSecureControlChannel,
                     using: state) == settledSafely)
@@ -141,17 +216,17 @@ struct FullTunnelIPv4SafetyTests {
                     RouteManagerError.failedToInspectPublicIPv6Routes, using: state))
                 #expect(!manager.canDeferFullTunnelFailure(POSIXError(.EIO), using: state))
                 if settledSafely {
-                    try manager.validateNetworkSafetyWhileSettling(using: state)
+                    try manager.validateSettlingNetworkSafety(using: state)
                 } else {
                     do {
-                        try manager.validateNetworkSafetyWhileSettling(using: state)
+                        try manager.validateSettlingNetworkSafety(using: state)
                         Issue.record("Unsafe settling network was accepted: \(scenario)")
                     } catch {
                         let expected: RouteManagerError
                         switch scenario {
                         case "ipv4": expected = .failedToSecureFullTunnelIPv4Routes
                         case "ipv6": expected = .failedToSecureFullTunnelIPv6Routes
-                        case "dns", "offline": expected = .failedToSecureFullTunnelDNS
+                        case "dns": expected = .failedToSecureFullTunnelDNS
                         default: expected = .missingTunnelInterface
                         }
                         #expect(error.localizedDescription == expected.localizedDescription)
@@ -182,7 +257,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -384,7 +458,7 @@ struct FullTunnelIPv4SafetyTests {
 
             mockSystem.releaseTunnelInterface(named: "utun7")
             let cleanupHealthy = try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
-                try RouteManager(campusPolicy: configuration).cleanup(using: session)
+                try RouteManager(campusPolicy: configuration).cleanup(using: session, persist: persistPreparedState)
             }
             #expect(
                 cleanupHealthy,
@@ -409,7 +483,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -494,7 +567,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["10.8.0.2"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -556,7 +628,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -601,7 +672,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -652,7 +722,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -705,7 +774,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -756,7 +824,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -810,7 +877,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "129.22.0.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -866,7 +932,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "129.22.0.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -945,7 +1010,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "129.22.0.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1020,7 +1084,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "129.22.0.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1078,7 +1141,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "129.22.0.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1150,7 +1212,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1205,7 +1266,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1262,7 +1322,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1322,7 +1381,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1373,7 +1431,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1427,7 +1484,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1503,7 +1559,6 @@ struct FullTunnelIPv4SafetyTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1541,7 +1596,7 @@ struct FullTunnelIPv4SafetyTests {
         var monitorState = session
         var preparedRejectSnapshots: [(routes: Set<String>, commandCount: Int)] = []
         let stillConnected = try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
-            try RouteManager(campusPolicy: configuration).monitorFullTunnel(
+            try RouteManager(campusPolicy: configuration).monitorTunnel(
                 using: &monitorState
             ) {
                 preparedState in

@@ -1,12 +1,12 @@
 # Third-Party Software Notices
 
-This file provides copyright attributions and license terms for third-party software statically linked or bundled in `cwru-ovpn` 1.1.0. Project-authored code, including `Sources/COpenVPN3Wrapper/openvpn3_wrapper.mm` and `Sources/COpenVPN3Wrapper/include/cwru_openvpn3_wrapper.h`, is covered by the [MIT License](LICENSE). Retain both `LICENSE` and `THIRD_PARTY_NOTICES.md` with redistributed binaries or archives.
+This file provides copyright attributions and license terms for third-party software statically linked or bundled in `cwru-ovpn` 1.2.0. Project-authored code, including `Sources/COpenVPN3Wrapper/openvpn3_wrapper.mm` and `Sources/COpenVPN3Wrapper/include/cwru_openvpn3_wrapper.h`, is covered by the [MIT License](LICENSE). Retain both `LICENSE` and `THIRD_PARTY_NOTICES.md` with redistributed binaries or archives.
 
 The commit containing `dist/ad-hoc/build-info.json` includes the matching source and build scripts. The manifest records the SHA-256 digest of the source tree excluding `dist` and the source commit timestamp.
 
 ## OpenVPN 3
 
-`cwru-ovpn` integrates [OpenVPN 3 commit `4f3bdef73245d4ee9e8216c5d65baccc9568f6ef`](https://github.com/OpenVPN/openvpn3/tree/4f3bdef73245d4ee9e8216c5d65baccc9568f6ef), dual-licensed upstream under `MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception`, and distributes this code under Mozilla Public License 2.0 (`MPL-2.0`) with upstream dual-license headers retained. Three vendored files (`Sources/COpenVPN3/include/ovpncli.hpp`, `Sources/COpenVPN3/ovpncli.cpp`, and `Sources/COpenVPN3/data_epoch.cpp`) adapt upstream client and crypto sources. Complete corresponding source combines those three files from this release with `scripts/patches/openvpn3-cwru-policy.patch` applied to the pinned OpenVPN 3 checkout for the remaining core.
+`cwru-ovpn` integrates [OpenVPN 3 commit `4f3bdef73245d4ee9e8216c5d65baccc9568f6ef`](https://github.com/OpenVPN/openvpn3/tree/4f3bdef73245d4ee9e8216c5d65baccc9568f6ef), dual-licensed upstream under `MPL-2.0 OR AGPL-3.0-only WITH openvpn3-openssl-exception`, and distributes this code under Mozilla Public License 2.0 (`MPL-2.0`) with upstream dual-license headers retained. Two vendored files (`Sources/COpenVPN3/include/ovpncli.hpp` and `Sources/COpenVPN3/ovpncli.cpp`) adapt the upstream client API. `Sources/COpenVPN3/data_epoch.cpp` is an unmodified copy of `openvpn/crypto/data_epoch.cpp` from the patched checkout. Complete corresponding source combines the two client files from this release with `scripts/patches/openvpn3-cwru-policy.patch` applied to the pinned OpenVPN 3 checkout for the remaining core.
 
 Copyright (C) 2012- OpenVPN Inc.
 
@@ -639,31 +639,4 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-```
-
-## fmt 12.2.0
-
-Formatting uses [fmt 12.2.0](https://github.com/fmtlib/fmt/tree/12.2.0) under the MIT License (`MIT`).
-
-```text
-Copyright (c) 2012 - present, Victor Zverovich and {fmt} contributors
-
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of this software and associated documentation files (the
-"Software"), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```

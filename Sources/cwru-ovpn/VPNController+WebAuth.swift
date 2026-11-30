@@ -89,8 +89,13 @@ extension VPNController {
             EventLog.append(note: "Could not install scoped resolver files for the sign-in host: \(error.localizedDescription)",
                             phase: sessionState.phase)
             emit("Could not work around this network's DNS block for the sign-in page: \(error.localizedDescription)", level: .debug)
-            _ = try? routeManager.removeWebAuthBootstrapResolvers()
-            try? routeManager.flushDNS()
+            do {
+                try routeManager.removeWebAuthBootstrapResolvers()
+                try routeManager.flushDNS()
+            } catch {
+                EventLog.append(note: "Could not roll back the partial sign-in DNS workaround: \(error.localizedDescription)",
+                                phase: sessionState.phase)
+            }
         }
     }
 
@@ -129,11 +134,11 @@ extension VPNController {
     }
 
     private func startWebAuthSession(_ request: WebAuthRequest) {
-        let prefersEphemeralSession = webAuthSessionMode == .ephemeral
+        let prefersEphemeralSession = intent.configuration.webAuthSessionMode == .ephemeral
         EventLog.append(note: "Opening \(prefersEphemeralSession ? "an ephemeral" : "the shared") system authentication session for a validated CWRU WebAuth endpoint.",
                         phase: sessionState.phase)
         guard let userInterface else {
-            failSession(event: "AUTH_SESSION_FAILED", message: "Sign-in requires a logged-in macOS user.")
+            failSession(event: "AUTH_SESSION_FAILED", message: "The VPN menu and sign-in process is not running.")
             return
         }
         webAuth.isPresenting = true
@@ -256,7 +261,10 @@ extension VPNController {
                         phase: sessionState.phase)
         emit("Reconnecting to the VPN gateway using the address from the configured DNS bootstrap servers.", level: .debug)
 
-        shutdownOpenVPNClient()
+        guard shutdownOpenVPNClient() else {
+            failSession(event: "CORE_EXIT", message: "The previous OpenVPN worker did not stop, so the connection could not be retried.")
+            return
+        }
 
         do {
             try launchOpenVPNClient(profileContent: profileContent, serverOverride: resolvedIP)
@@ -310,7 +318,10 @@ extension VPNController {
 
         let serverOverride = webAuth.serverOverride
         closeAuthenticationUI()
-        shutdownOpenVPNClient()
+        guard shutdownOpenVPNClient() else {
+            failSession(event: "AUTH_RETRY_FAILED", message: "The previous OpenVPN worker did not stop, so sign-in could not be retried.")
+            return
+        }
         webAuth.bootstrapGeneration += 1
         webAuth.hasAttemptedBootstrapRetry = false
         webAuth.hasObservedHandshake = false
@@ -323,7 +334,9 @@ extension VPNController {
                         isError: false,
                         isFatal: false,
                         phase: sessionState.phase)
-        emit("Retrying sign-in. Your existing browser sign-in may be reused.")
+        emit(intent.configuration.webAuthSessionMode == .shared
+             ? "Retrying sign-in. Your existing browser sign-in may be reused."
+             : "Retrying sign-in.")
 
         do {
             try saveState()

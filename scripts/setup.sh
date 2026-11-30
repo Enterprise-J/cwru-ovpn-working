@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "${ROOT}/scripts/common.sh"
 
 if [[ ${EUID} -eq 0 ]]; then
-  echo "setup.sh: Run ./scripts/setup.sh as your login user. It requests administrator access when needed." >&2
+  echo "${SCRIPT_NAME}: Run ./scripts/setup.sh as your login user. It requests administrator access when needed." >&2
   exit 1
 fi
 
@@ -14,6 +14,7 @@ CONFIG_PATH="${STATE_DIR}/config.json"
 PROFILE_PATH="${STATE_DIR}/profile.ovpn"
 PRIVILEGED_INSTALL_DIR="/Library/PrivilegedHelperTools/cwru-ovpn"
 PRIVILEGED_INSTALL_BIN="${PRIVILEGED_INSTALL_DIR}/cwru-ovpn.app/Contents/MacOS/cwru-ovpn"
+STAGING_PARENT="/private/var/tmp"
 BUILD_FROM_SOURCE=0
 EXAMPLE_CONFIG="${ROOT}/examples/cwru-ovpn.config.example.json"
 ALIASES_SRC="${ROOT}/scripts/cwru-ovpn.zsh"
@@ -22,12 +23,12 @@ EXPECTED_APP_VERSION="$(app_identity_value version "${ROOT}/Sources/cwru-ovpn/Ap
 
 MACOS_MAJOR_VERSION="$(sw_vers -productVersion | cut -d '.' -f1)"
 if [[ "${MACOS_MAJOR_VERSION}" -lt 15 ]]; then
-  echo "setup.sh: cwru-ovpn ${EXPECTED_APP_VERSION} supports macOS 15 or later." >&2
+  echo "${SCRIPT_NAME}: cwru-ovpn ${EXPECTED_APP_VERSION} supports macOS 15 or later." >&2
   exit 1
 fi
 
 if [[ "$(uname -m)" != "arm64" ]]; then
-  echo "setup.sh: Apple Silicon is required." >&2
+  echo "${SCRIPT_NAME}: Apple Silicon is required." >&2
   exit 1
 fi
 ARCHIVE_NAME="cwru-ovpn-macos${MACOS_MAJOR_VERSION}-arm64-ad-hoc.app.tar.gz"
@@ -40,7 +41,7 @@ STAGED_INSTALL_BIN=""
 
 cleanup_staged_install() {
   if [[ -n "${STAGED_INSTALL_DIR}" && -d "${STAGED_INSTALL_DIR}" ]]; then
-    if [[ "$STAGED_INSTALL_DIR" == "$PRIVILEGED_INSTALL_DIR"/.setup-candidate.* && "${STAGED_INSTALL_DIR%/*}" == "$PRIVILEGED_INSTALL_DIR" ]]; then
+    if [[ "$STAGED_INSTALL_DIR" == "$STAGING_PARENT"/cwru-ovpn-setup.* && "${STAGED_INSTALL_DIR%/*}" == "$STAGING_PARENT" ]]; then
       sudo -n /bin/rm -rf -- "$STAGED_INSTALL_DIR" || echo "Could not clean $STAGED_INSTALL_DIR" >&2
     fi
   fi
@@ -54,9 +55,9 @@ verify_archive_checksum() {
   local actual_sha
   actual_sha="$(/usr/bin/shasum -a 256 < "$1" | /usr/bin/awk '{ print $1 }')" || return 1
   if [[ "$actual_sha" != "$INSTALL_ARCHIVE_SHA256" ]]; then
-    echo "setup.sh: checksum mismatch for $1" >&2
-    echo "setup.sh: expected $INSTALL_ARCHIVE_SHA256" >&2
-    echo "setup.sh:   actual $actual_sha" >&2
+    echo "${SCRIPT_NAME}: checksum mismatch for $1" >&2
+    echo "${SCRIPT_NAME}: expected $INSTALL_ARCHIVE_SHA256" >&2
+    echo "${SCRIPT_NAME}:   actual $actual_sha" >&2
     return 1
   fi
 }
@@ -64,14 +65,14 @@ verify_archive_checksum() {
 verify_install_bundle() {
   local app="$1" binary="$1/Contents/MacOS/cwru-ovpn" version
   if [[ ! -x "$binary" || "$(LC_ALL=C /usr/bin/file -b "$binary")" != "Mach-O 64-bit executable arm64" ]]; then
-    echo "setup.sh: expected an Apple Silicon executable at $binary" >&2
+    echo "${SCRIPT_NAME}: expected an Apple Silicon executable at $binary" >&2
     return 1
   fi
   verify_ad_hoc_signature "$app" || return 1
   "$binary" verify-bundle "$app" || return 1
   version="$("$binary" version)" || return 1
   if [[ "$version" != "cwru-ovpn $EXPECTED_APP_VERSION" ]]; then
-    echo "setup.sh: $binary reports '$version', expected 'cwru-ovpn $EXPECTED_APP_VERSION'" >&2
+    echo "${SCRIPT_NAME}: $binary reports '$version', expected 'cwru-ovpn $EXPECTED_APP_VERSION'" >&2
     return 1
   fi
 }
@@ -82,7 +83,7 @@ prepare_install_source() {
     "$ROOT/scripts/build-release-binaries.sh" "$MACOS_MAJOR_VERSION"
     artifact_dir="$ROOT/.build/local-artifacts"
   elif [[ ! -f "$artifact_dir/$ARCHIVE_NAME" ]]; then
-    echo "setup.sh: No prebuilt Release archive for macOS $MACOS_MAJOR_VERSION was found in $artifact_dir. Run ./scripts/setup.sh --build to compile from a clean checkout." >&2
+    echo "${SCRIPT_NAME}: No prebuilt Release archive for macOS $MACOS_MAJOR_VERSION was found in $artifact_dir. Run ./scripts/setup.sh --build to compile from a clean checkout." >&2
     return 1
   fi
   INSTALL_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cwru-ovpn-install.XXXXXX")"
@@ -97,13 +98,11 @@ prepare_install_source() {
 
 stage_install_source() {
   local staged_archive
-  sudo /bin/mkdir -p "${PRIVILEGED_INSTALL_DIR}"
-  sudo /usr/sbin/chown root:wheel "${PRIVILEGED_INSTALL_DIR}"
-  sudo /bin/chmod 755 "${PRIVILEGED_INSTALL_DIR}"
-  STAGED_INSTALL_DIR="$(sudo /usr/bin/mktemp -d "${PRIVILEGED_INSTALL_DIR}/.setup-candidate.XXXXXX")"
+  STAGED_INSTALL_DIR="$(sudo /usr/bin/mktemp -d "${STAGING_PARENT}/cwru-ovpn-setup.XXXXXX")"
   sudo /bin/chmod 755 "${STAGED_INSTALL_DIR}"
   staged_archive="${STAGED_INSTALL_DIR}/application.tar.gz"
-  sudo /usr/bin/install -m 644 "${INSTALL_SOURCE_ARCHIVE}" "${staged_archive}"
+  sudo /usr/bin/tee "${staged_archive}" < "${INSTALL_SOURCE_ARCHIVE}" > /dev/null
+  sudo /bin/chmod 644 "${staged_archive}"
   verify_archive_checksum "$staged_archive"
   validate_application_archive "${staged_archive}"
   sudo /usr/bin/tar -xzf "${staged_archive}" -C "${STAGED_INSTALL_DIR}" --no-same-owner --no-same-permissions --no-acls --no-xattrs --no-fflags
@@ -123,7 +122,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --profile)
       if [[ -z "${2:-}" || "$2" == --* || "$2" == -h ]]; then
-        echo "setup.sh: missing value for --profile" >&2
+        echo "${SCRIPT_NAME}: missing value for --profile" >&2
         exit 2
       fi
       PROFILE_SOURCE="$2"
@@ -144,7 +143,7 @@ EOF
       exit 0
       ;;
     *)
-      echo "setup.sh: unexpected argument '$1'" >&2
+      echo "${SCRIPT_NAME}: unexpected argument '$1'" >&2
       echo "Usage: ./scripts/setup.sh [--build] [--profile PATH]" >&2
       exit 2
       ;;
@@ -178,7 +177,7 @@ elif [[ ! -f "${PROFILE_PATH}" ]]; then
   if [[ ${#repo_profiles[@]} -eq 1 ]]; then
     SETUP_ARGS+=(--profile "${repo_profiles[0]}")
   elif [[ ${#repo_profiles[@]} -gt 1 ]]; then
-    echo "setup.sh: found multiple .ovpn profiles in ${ROOT}. Pass --profile PATH to choose one." >&2
+    echo "${SCRIPT_NAME}: found multiple .ovpn profiles in ${ROOT}. Pass --profile PATH to choose one." >&2
     exit 1
   fi
 fi

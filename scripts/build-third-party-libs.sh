@@ -5,12 +5,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "${ROOT}/scripts/common.sh"
 source "${ROOT}/scripts/dependency-pins.env"
 BUILD_ROOT="${CWRU_OVPN_THIRD_PARTY_BUILD_ROOT:-${ROOT}/.build/third-party}"
+if [[ -z "${CWRU_OVPN_THIRD_PARTY_BUILD_LOCKED:-}" ]]; then
+  mkdir -p "${BUILD_ROOT}"
+  exec /usr/bin/lockf -k "${BUILD_ROOT}/.lock" /usr/bin/env CWRU_OVPN_THIRD_PARTY_BUILD_LOCKED=1 "${BASH_SOURCE[0]}" "$@"
+fi
 SOURCE_CACHE="${CWRU_OVPN_THIRD_PARTY_SOURCE_CACHE:-${BUILD_ROOT}/sources}"
 SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
 SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
 SDK_BUILD_VERSION="$(xcrun --sdk macosx --show-sdk-build-version)"
 CLANG_VERSION_SHA256="$(xcrun --sdk macosx clang --version | shasum -a 256 | awk '{print $1}')"
-CMAKE_VERSION_SHA256="$(cmake --version | shasum -a 256 | awk '{print $1}')"
 BUILD_SCRIPT_SHA256="$(cat "${BASH_SOURCE[0]}" "${ROOT}/scripts/common.sh" "${ROOT}/scripts/tree-sha256.py" "${ROOT}/scripts/dependency-pins.env" | shasum -a 256 | awk '{print $1}')"
 CPU_COUNT="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 CURRENT_TARGET_ROOT=""
@@ -18,12 +21,12 @@ FORCE_REBUILD="${CWRU_OVPN_FORCE_THIRD_PARTY_REBUILD:-0}"
 APP_VERSION="$(app_identity_value version "${ROOT}/Sources/cwru-ovpn/AppIdentity.swift")"
 
 if [[ "${FORCE_REBUILD}" != "0" && "${FORCE_REBUILD}" != "1" ]]; then
-  echo "build-third-party-libs.sh: CWRU_OVPN_FORCE_THIRD_PARTY_REBUILD must be 0 or 1." >&2
+  echo "${SCRIPT_NAME}: CWRU_OVPN_FORCE_THIRD_PARTY_REBUILD must be 0 or 1." >&2
   exit 1
 fi
 
 if [[ "$(uname -m)" != "arm64" ]]; then
-  echo "build-third-party-libs.sh: Apple Silicon is required." >&2
+  echo "${SCRIPT_NAME}: Apple Silicon is required." >&2
   exit 1
 fi
 OPENSSL_TARGET="darwin64-arm64-cc"
@@ -40,8 +43,6 @@ OPENSSL_URL="https://github.com/openssl/openssl/releases/download/openssl-${OPEN
 OPENSSL_ARCHIVE="${SOURCE_CACHE}/openssl-${OPENSSL_VERSION}.tar.gz"
 LZ4_URL="https://github.com/lz4/lz4/archive/refs/tags/v${LZ4_VERSION}.tar.gz"
 LZ4_ARCHIVE="${SOURCE_CACHE}/lz4-${LZ4_VERSION}.tar.gz"
-FMT_URL="https://github.com/fmtlib/fmt/releases/download/${FMT_VERSION}/fmt-${FMT_VERSION}.zip"
-FMT_ARCHIVE="${SOURCE_CACHE}/fmt-${FMT_VERSION}.zip"
 
 verify_archive_sha256() {
   local archive_path="$1"
@@ -51,7 +52,7 @@ verify_archive_sha256() {
 
   actual_sha256="$(shasum -a 256 "${archive_path}" | awk '{print $1}')"
   if [[ "${actual_sha256}" != "${expected_sha256}" ]]; then
-    echo "build-third-party-libs.sh: ${label} checksum mismatch" >&2
+    echo "${SCRIPT_NAME}: ${label} checksum mismatch" >&2
     echo "expected: ${expected_sha256}" >&2
     echo "actual:   ${actual_sha256}" >&2
     exit 1
@@ -83,19 +84,7 @@ extract_archive() {
 
   rm -rf "${destination_root}"
   mkdir -p "${destination_root}"
-
-  case "${archive_path}" in
-    *.tar.gz|*.tgz)
-      tar -xzf "${archive_path}" -C "${destination_root}"
-      ;;
-    *.zip)
-      unzip -q "${archive_path}" -d "${destination_root}"
-      ;;
-    *)
-      echo "build-third-party-libs.sh: unsupported archive format: ${archive_path}" >&2
-      exit 1
-      ;;
-  esac
+  tar -xzf "${archive_path}" -C "${destination_root}"
 }
 
 first_directory_child() {
@@ -109,11 +98,9 @@ build_metadata() {
   cat <<EOF
 deployment_target=${deployment_target}
 arch=$(uname -m)
-sdk_path=${SDK_PATH}
 sdk_version=${SDK_VERSION}
 sdk_build_version=${SDK_BUILD_VERSION}
 clang_version_sha256=${CLANG_VERSION_SHA256}
-cmake_version_sha256=${CMAKE_VERSION_SHA256}
 build_script_sha256=${BUILD_SCRIPT_SHA256}
 openssl_target=${OPENSSL_TARGET}
 source_date_epoch=${SOURCE_DATE_EPOCH}
@@ -123,9 +110,6 @@ openssl_sha256=${OPENSSL_SHA256}
 lz4_archive=$(basename "${LZ4_ARCHIVE}")
 lz4_url=${LZ4_URL}
 lz4_sha256=${LZ4_SHA256}
-fmt_archive=$(basename "${FMT_ARCHIVE}")
-fmt_url=${FMT_URL}
-fmt_sha256=${FMT_SHA256}
 EOF
 }
 
@@ -141,10 +125,8 @@ cached_prefix_is_valid() {
     && [[ -f "${prefix}/lib/libssl.a" ]] \
     && [[ -f "${prefix}/lib/libcrypto.a" ]] \
     && [[ -f "${prefix}/lib/liblz4.a" ]] \
-    && [[ -f "${prefix}/lib/libfmt.a" ]] \
     && [[ -f "${prefix}/include/openssl/ssl.h" ]] \
     && [[ -f "${prefix}/include/lz4.h" ]] \
-    && [[ -f "${prefix}/include/fmt/core.h" ]] \
     && [[ "$(cat "${metadata_file}")" == "${expected_metadata}" ]] \
     || return 1
 
@@ -161,8 +143,6 @@ cleanup_workdirs() {
     "${target_root}/openssl-src" \
     "${target_root}/openssl-install" \
     "${target_root}/lz4-src" \
-    "${target_root}/fmt-src" \
-    "${target_root}/fmt-build" \
     "${target_root}/archives"
 }
 
@@ -243,34 +223,6 @@ build_lz4() {
   popd >/dev/null
 }
 
-build_fmt() {
-  local deployment_target="$1"
-  local prefix="$2"
-  local work_root="$3"
-  local archive_path="$4"
-  local source_root="${work_root}/fmt-src"
-  local build_dir="${work_root}/fmt-build"
-
-  verify_archive_sha256 "${archive_path}" "${FMT_SHA256}" "fmt"
-  extract_archive "${archive_path}" "${source_root}"
-  local source_dir
-  source_dir="$(first_directory_child "${source_root}")"
-
-  cmake -S "${source_dir}" -B "${build_dir}" \
-    --log-level=NOTICE \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX=/usr \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET="${deployment_target}" \
-    -DCMAKE_OSX_SYSROOT="${SDK_PATH}" \
-    "-DCMAKE_CXX_FLAGS=-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST -ffile-prefix-map=${source_dir}=/src/fmt" \
-    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-    -DBUILD_SHARED_LIBS=OFF \
-    -DFMT_DOC=OFF \
-    -DFMT_TEST=OFF
-  cmake --build "${build_dir}" --parallel "${CPU_COUNT}"
-  cmake --install "${build_dir}" --prefix "${prefix}"
-}
-
 build_target_libraries() {
   local major_version="$1"
   local deployment_target="${major_version}.0"
@@ -278,7 +230,7 @@ build_target_libraries() {
   local prefix="${target_root}/prefix"
   local metadata_file="${target_root}/build-metadata.txt"
   local hash_file="${target_root}/prefix-sha256.txt"
-  local expected_metadata archive_root openssl_build_archive lz4_build_archive fmt_build_archive
+  local expected_metadata archive_root openssl_build_archive lz4_build_archive
 
   expected_metadata="$(build_metadata "${deployment_target}")"
   CURRENT_TARGET_ROOT="${target_root}"
@@ -296,13 +248,10 @@ build_target_libraries() {
   mkdir -p "${archive_root}"
   openssl_build_archive="${archive_root}/$(basename "${OPENSSL_ARCHIVE}")"
   lz4_build_archive="${archive_root}/$(basename "${LZ4_ARCHIVE}")"
-  fmt_build_archive="${archive_root}/$(basename "${FMT_ARCHIVE}")"
   install -m 644 "${OPENSSL_ARCHIVE}" "${openssl_build_archive}"
   install -m 644 "${LZ4_ARCHIVE}" "${lz4_build_archive}"
-  install -m 644 "${FMT_ARCHIVE}" "${fmt_build_archive}"
   build_openssl "${deployment_target}" "${prefix}" "${target_root}" "${openssl_build_archive}"
   build_lz4 "${deployment_target}" "${prefix}" "${target_root}" "${lz4_build_archive}"
-  build_fmt "${deployment_target}" "${prefix}" "${target_root}" "${fmt_build_archive}"
 
   printf "%s\n" "${expected_metadata}" > "${metadata_file}.tmp"
   python3 "$ROOT/scripts/tree-sha256.py" "$prefix" > "${hash_file}.tmp"
@@ -313,7 +262,6 @@ build_target_libraries() {
 
 ensure_downloaded_archive "${OPENSSL_ARCHIVE}" "${OPENSSL_URL}" "${OPENSSL_SHA256}" "OpenSSL ${OPENSSL_VERSION}"
 ensure_downloaded_archive "${LZ4_ARCHIVE}" "${LZ4_URL}" "${LZ4_SHA256}" "LZ4 ${LZ4_VERSION}"
-ensure_downloaded_archive "${FMT_ARCHIVE}" "${FMT_URL}" "${FMT_SHA256}" "fmt ${FMT_VERSION}"
 
 mkdir -p "${BUILD_ROOT}"
 

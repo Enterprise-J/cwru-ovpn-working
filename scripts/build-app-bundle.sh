@@ -8,7 +8,7 @@ OUTPUT_APP="${2:?Usage: build-app-bundle.sh BINARY OUTPUT.app}"
 IDENTITY_SOURCE="${ROOT}/Sources/cwru-ovpn/AppIdentity.swift"
 
 if [[ $# -ne 2 || ! -f "${SOURCE_BINARY}" || "${OUTPUT_APP}" != *.app || -e "${OUTPUT_APP}" || -L "${OUTPUT_APP}" ]]; then
-  echo "build-app-bundle.sh: expected a binary and a new .app destination" >&2
+  echo "${SCRIPT_NAME}: expected a binary and a new .app destination" >&2
   exit 1
 fi
 
@@ -17,7 +17,7 @@ APP_IDENTIFIER="$(app_identity_value bundleIdentifier "${IDENTITY_SOURCE}")"
 APP_NAME="$(app_identity_value bundleName "${IDENTITY_SOURCE}")"
 APP_VERSION="$(app_identity_value version "${IDENTITY_SOURCE}")"
 if [[ -z "${APP_EXECUTABLE}" || -z "${APP_IDENTIFIER}" || -z "${APP_NAME}" || -z "${APP_VERSION}" ]]; then
-  echo "build-app-bundle.sh: could not read application identity" >&2
+  echo "${SCRIPT_NAME}: could not read application identity" >&2
   exit 1
 fi
 

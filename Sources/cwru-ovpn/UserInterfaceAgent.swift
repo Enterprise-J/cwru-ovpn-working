@@ -10,10 +10,10 @@ enum InterfaceUpdate: Codable {
 
 enum InterfaceAction: Codable {
     case disconnect
-    case switchMode
+    case selectMode(AppTunnelMode)
     case retry
     case cancelled(generation: Int)
-    case authenticationFailed(generation: Int)
+    case authenticationFailed(generation: Int, reason: String)
 }
 
 private final class InterfaceSocketSource {
@@ -115,22 +115,31 @@ final class InterfaceChannel<Incoming: Codable, Outgoing: Codable> {
         if count < 0 && (errno == EAGAIN || errno == EINTR) { return }
         guard count > 0 else { disconnected(); return }
         buffer.append(contentsOf: chunk.prefix(count))
-        do {
-            while let end = buffer.firstIndex(of: 10) {
-                guard buffer.distance(from: buffer.startIndex, to: end) <= Self.maximumBytes else { throw POSIXError(.EMSGSIZE) }
-                let message = try JSONDecoder().decode(Incoming.self, from: buffer[..<end])
-                buffer.removeSubrange(...end)
-                onMessage(message)
-                if reader == nil { return }
+        if !decodeBufferedMessages(into: { message in
+            if reader != nil { onMessage(message) }
+        }) {
+            disconnected()
+        }
+    }
+
+    private func decodeBufferedMessages(into deliver: (Incoming) -> Void) -> Bool {
+        while let end = buffer.firstIndex(of: 10) {
+            guard buffer.distance(from: buffer.startIndex, to: end) <= Self.maximumBytes,
+                  let message = try? JSONDecoder().decode(Incoming.self, from: buffer[..<end]) else {
+                return false
             }
-            if buffer.count > Self.maximumBytes { throw POSIXError(.EMSGSIZE) }
-        } catch { disconnected() }
+            buffer.removeSubrange(...end)
+            deliver(message)
+        }
+        return buffer.count <= Self.maximumBytes
     }
 
     private func disconnected() {
         guard reader != nil else { return }
         close()
-        onClose()
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.onClose() }
+        }
     }
 
     func close() {
@@ -147,20 +156,18 @@ final class UserInterfaceAgent {
     private var channel: InterfaceChannel<InterfaceUpdate, InterfaceAction>?
 
     static func run() throws {
-        guard getuid() != 0, geteuid() == getuid(), getegid() == getgid() else { throw POSIXError(.EPERM) }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let agent = UserInterfaceAgent()
         try agent.start()
         withExtendedLifetime(agent) { app.run() }
-        agent.menu.close()
     }
 
     private func start() throws {
         channel = try InterfaceChannel(owning: STDIN_FILENO, onMessage: { [weak self] in self?.update($0) },
                                        onClose: { NSApplication.shared.terminate(nil) })
         menu.onDisconnect = { [weak self] in self?.channel?.send(.disconnect) }
-        menu.onSwitchMode = { [weak self] in self?.channel?.send(.switchMode) }
+        menu.onSelectMode = { [weak self] mode in self?.channel?.send(.selectMode(mode)) }
         menu.onRetrySignIn = { [weak self] in self?.channel?.send(.retry) }
     }
 
@@ -173,15 +180,20 @@ final class UserInterfaceAgent {
             auth = nil
         case .authenticate(let url, let ephemeral, let generation):
             auth?.close()
+            auth = nil
             guard WebAuthRequest.validatedWebAuthURL(url) != nil else {
-                channel?.send(.authenticationFailed(generation: generation))
+                channel?.send(.authenticationFailed(generation: generation, reason: "The sign-in address was rejected."))
                 return
             }
             let session = SystemWebAuthSession(url: url, prefersEphemeralSession: ephemeral)
             session.onUserCancelled = { [weak self] in self?.channel?.send(.cancelled(generation: generation)) }
-            session.onFailure = { [weak self] _ in self?.channel?.send(.authenticationFailed(generation: generation)) }
+            session.onFailure = { [weak self] error in
+                self?.channel?.send(.authenticationFailed(generation: generation, reason: error.localizedDescription))
+            }
             auth = session
-            if !session.start() { channel?.send(.authenticationFailed(generation: generation)) }
+            if !session.start() {
+                channel?.send(.authenticationFailed(generation: generation, reason: "The sign-in window could not be opened."))
+            }
         }
     }
 }

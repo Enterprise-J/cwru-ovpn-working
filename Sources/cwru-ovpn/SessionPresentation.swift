@@ -3,16 +3,18 @@ import Foundation
 enum SessionPresentation {
     static let estimatedSessionCountdownInterval: TimeInterval = 43_140
 
+    static let recoveryAdvice = "Run ovpnd to retry restoring routes and DNS, or sudo \"$CWRU_OVPN_BIN\" disconnect --force to also renew DHCP."
+
+    static func recoveryMessage(_ failure: String) -> String {
+        "\(failure) \(recoveryAdvice)"
+    }
+
     static func recoveryDetail(for session: SessionState, stale: Bool) -> String? {
         guard stale, session.cleanupNeeded else {
             return nil
         }
-
-        if let message = session.diagnosticDetail, !message.isEmpty {
-            return "\(message) Run ovpnd again to retry restoring routes and DNS."
-        }
-
-        return "Previous cleanup did not finish. Run ovpnd again to retry restoring routes and DNS."
+        let failure = session.isRecoveryRequired ? session.diagnosticDetail : nil
+        return recoveryMessage(failure ?? "The previous session ended before restoring routes and DNS.")
     }
 
     static func estimatedSessionCountdownText(for session: SessionState,
@@ -59,10 +61,10 @@ enum SessionPresentation {
         return "\(minutes)m"
     }
 
-    enum StatusIndicator: String {
-        case idle = "○"
-        case split = "◐"
-        case full = "●"
+    enum StatusIndicator {
+        case idle
+        case split
+        case full
 
         var symbolName: String {
             switch self {
@@ -114,6 +116,8 @@ enum SessionPresentation {
         switch session.transportHealth {
         case .reconnecting:
             return "Reconnecting"
+        case .networkSettling:
+            return "Waiting for Network"
         case .hostPathDegraded:
             return "Degraded"
         case .stabilizing:
@@ -185,6 +189,17 @@ enum SessionPresentation {
 
     static func statusLine(for phase: SessionState.Phase, stale: Bool, recoveryNeeded: Bool) -> String {
         statusLine(title: statusTitle(for: phase, stale: stale, recoveryNeeded: recoveryNeeded))
+    }
+
+    static func queuedUntilConnectedDetail(for mode: AppTunnelMode) -> String {
+        "The VPN will switch to \(mode.modeDescription) mode once it connects."
+    }
+
+    static func modeRequestDetail(for state: SessionState) -> String? {
+        if let request = state.modeRequest {
+            return request.deferral ?? (state.phase == .connected ? nil : queuedUntilConnectedDetail(for: request.mode))
+        }
+        return ["MODE_SWITCH_FAILED", "MODE_SWITCH_ROLLBACK_FAILED"].contains(state.lastEventName) ? state.diagnosticDetail : nil
     }
 
     static func statusLine(title: String) -> String {

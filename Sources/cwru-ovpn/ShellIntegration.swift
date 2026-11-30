@@ -41,23 +41,23 @@ enum ShellIntegration {
         let trimmed: String
     }
 
-    static var installedHelperURL: URL {
-        RuntimePaths.homeStateDirectory.appendingPathComponent("cwru-ovpn.zsh")
-    }
+    static let helperFileName = "cwru-ovpn.zsh"
 
-    static func install(preferredShellPath: String?) throws -> URL {
+    static func install(preferredShellPath: String?) throws -> [URL] {
         let owner = try ExecutionIdentity.invokingUser()
-        let targetURL = preferredRCFile(preferredShellPath: preferredShellPath)
-        let snapshot = try readRCFileIfPresent(at: targetURL, owner: owner)
-        let updated = try installBlock(into: snapshot.content,
-                                       helperPath: installedHelperURL.path)
-        if updated != snapshot.content {
-            try replaceRCFile(at: targetURL,
-                              expectedContent: snapshot.data == nil ? nil : snapshot.content,
-                              updatedContent: updated,
-                              owner: owner)
+        let helperPath = RuntimePaths.homeStateDirectory(of: owner).appendingPathComponent(helperFileName).path
+        let targets = startupFiles(preferredShellPath: preferredShellPath, homeDirectory: owner.homeDirectory)
+        for targetURL in targets {
+            let snapshot = try readRCFileIfPresent(at: targetURL, owner: owner)
+            let updated = try installBlock(into: snapshot.content, helperPath: helperPath)
+            if updated != snapshot.content {
+                try replaceRCFile(at: targetURL,
+                                  expectedContent: snapshot.data == nil ? nil : snapshot.content,
+                                  updatedContent: updated,
+                                  owner: owner)
+            }
         }
-        return targetURL
+        return targets
     }
 
     static func remove() throws -> [URL] {
@@ -65,7 +65,7 @@ enum ShellIntegration {
         var updatedFiles: [URL] = []
 
         var failures: [String] = []
-        for candidate in knownRCFiles() {
+        for candidate in knownRCFiles(homeDirectory: owner.homeDirectory) {
             do {
                 let snapshot = try readRCFileIfPresent(at: candidate, owner: owner)
                 guard snapshot.data != nil else {
@@ -92,7 +92,7 @@ enum ShellIntegration {
 
         let block = [
             startMarker,
-            "source \(shellQuoted(helperPath))",
+            ". \(shellQuoted(helperPath))",
             endMarker,
         ].joined(separator: "\n") + "\n"
 
@@ -183,25 +183,22 @@ enum ShellIntegration {
         }
     }
 
-    private static func preferredRCFile(preferredShellPath: String?) -> URL {
-        let homeDirectory = RuntimePaths.userHomeDirectory
-        let shellName = preferredShellPath
-            .flatMap { URL(fileURLWithPath: $0).lastPathComponent.isEmpty ? nil : URL(fileURLWithPath: $0).lastPathComponent }
-            ?? "zsh"
-
-        guard shellName == "bash" else {
-            return homeDirectory.appendingPathComponent(".zshrc")
+    static func startupFiles(preferredShellPath: String?, homeDirectory: URL) -> [URL] {
+        guard preferredShellPath.map({ URL(fileURLWithPath: $0).lastPathComponent }) == "bash" else {
+            return [homeDirectory.appendingPathComponent(".zshrc")]
         }
-        let bashRC = homeDirectory.appendingPathComponent(".bashrc")
-        return FileManager.default.fileExists(atPath: bashRC.path) ? bashRC : homeDirectory.appendingPathComponent(".bash_profile")
+        let loginFiles = [".bash_profile", ".bash_login", ".profile"].map { homeDirectory.appendingPathComponent($0) }
+        let loginFile = loginFiles.first { FileManager.default.isReadableFile(atPath: $0.path) } ?? loginFiles[2]
+        return [loginFile, homeDirectory.appendingPathComponent(".bashrc")]
     }
 
-    private static func knownRCFiles() -> [URL] {
-        let homeDirectory = RuntimePaths.userHomeDirectory
-        return [
+    private static func knownRCFiles(homeDirectory: URL) -> [URL] {
+        [
             homeDirectory.appendingPathComponent(".zshrc"),
             homeDirectory.appendingPathComponent(".bashrc"),
             homeDirectory.appendingPathComponent(".bash_profile"),
+            homeDirectory.appendingPathComponent(".bash_login"),
+            homeDirectory.appendingPathComponent(".profile"),
         ]
     }
 
@@ -280,32 +277,36 @@ enum ShellIntegration {
                                    ownerGroupID: owner.groupID,
                                    path: url.path)
 
-            var currentInfo = Darwin.stat()
-            let currentResult = name.withCString {
-                fstatat(directoryFD, $0, &currentInfo, AT_SYMLINK_NOFOLLOW)
-            }
-            if let sourceInfo {
-                guard currentResult == 0,
-                      currentInfo.st_dev == sourceInfo.st_dev,
-                      currentInfo.st_ino == sourceInfo.st_ino else {
+            if let sourceInfo, let original = expected.data {
+                guard renameatx_np(directoryFD, temporaryName, directoryFD, name, UInt32(RENAME_SWAP)) == 0 else {
+                    throw FileIO.failure("Failed to install \(url.path)", errno)
+                }
+                let displacedFD = temporaryName.withCString { openat(directoryFD, $0, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) }
+                defer { if displacedFD >= 0 { close(displacedFD) } }
+                var displacedInfo = Darwin.stat()
+                let unchanged = displacedFD >= 0 && fstat(displacedFD, &displacedInfo) == 0
+                    && displacedInfo.st_dev == sourceInfo.st_dev && displacedInfo.st_ino == sourceInfo.st_ino
+                    && (try? FileIO.readAll(from: displacedFD, maximumBytes: original.count)) == original
+                guard unchanged else {
+                    guard renameatx_np(directoryFD, temporaryName, directoryFD, name, UInt32(RENAME_SWAP)) == 0 else {
+                        installed = true
+                        throw FileIO.failure("\(url.path) changed during the update. The edited copy was kept as \(temporaryName)", errno)
+                    }
                     throw ShellIntegrationError.fileChanged(url.path)
+                }
+                installed = true
+                guard temporaryName.withCString({ unlinkat(directoryFD, $0, 0) }) == 0 else {
+                    throw FileIO.failure("Failed to remove the previous \(url.path)", errno)
                 }
             } else {
-                guard currentResult != 0, errno == ENOENT else {
-                    throw ShellIntegrationError.fileChanged(url.path)
+                guard renameatx_np(directoryFD, temporaryName, directoryFD, name, UInt32(RENAME_EXCL)) == 0 else {
+                    throw errno == EEXIST ? ShellIntegrationError.fileChanged(url.path)
+                        : FileIO.failure("Failed to install \(url.path)", errno)
                 }
+                installed = true
             }
 
-            let renameResult = temporaryName.withCString { temporaryPointer in
-                name.withCString { namePointer in
-                    renameat(directoryFD, temporaryPointer, directoryFD, namePointer)
-                }
-            }
-            guard renameResult == 0 else {
-                throw FileIO.failure("Failed to install \(url.path)", errno)
-            }
-            installed = true
-
+            var currentInfo = Darwin.stat()
             var installedInfo = Darwin.stat()
             guard fstat(temporaryFD, &currentInfo) == 0,
                   name.withCString({ fstatat(directoryFD, $0, &installedInfo, AT_SYMLINK_NOFOLLOW) }) == 0,

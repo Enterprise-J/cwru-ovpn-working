@@ -38,29 +38,28 @@ struct CLIAndSudoersTests {
         }
 
         switch try CLI.parse(arguments: ["connect"]) {
-        case .connect(
-            _, _, _, let foregroundRequested, let backgroundChild):
+        case .connect(_, _, _, let foregroundRequested):
             #expect(
                 !foregroundRequested,
                 "connect should detach from the terminal by default.")
-            #expect(
-                !backgroundChild,
-                "connect should not mark itself as the background child.")
         default:
             try #require(Bool(false), "connect should parse as the connect command.")
         }
 
         switch try CLI.parse(arguments: ["connect", "--foreground"]) {
-        case .connect(
-            _, _, _, let foregroundRequested, let backgroundChild):
+        case .connect(_, _, _, let foregroundRequested):
             #expect(
                 foregroundRequested,
                 "connect --foreground should honor --foreground.")
-            #expect(
-                !backgroundChild,
-                "connect --foreground should not mark itself as the background child.")
         default:
             try #require(Bool(false), "connect --foreground should parse as connect.")
+        }
+
+        switch try CLI.parse(arguments: ["controller"]) {
+        case .controller:
+            break
+        default:
+            try #require(Bool(false), "controller should parse as the internal controller command.")
         }
 
         switch try CLI.parse(arguments: ["disconnect", "--force"]) {
@@ -85,7 +84,7 @@ struct CLIAndSudoersTests {
         }
 
         switch try CLI.parse(arguments: ["connect", "--config", "/tmp/config.json"]) {
-        case .connect(let configFilePath, _, _, _, _):
+        case .connect(let configFilePath, _, _, _):
             #expect(
                 configFilePath == "/tmp/config.json",
                 "connect should accept --config for the config file.")
@@ -133,22 +132,25 @@ struct CLIAndSudoersTests {
             "--parent-pid", "42",
             "--parent-start-seconds", "123",
             "--parent-start-microseconds", "456",
+            "--privacy-mode", "off",
         ]) {
-        case .cleanupWatchdog(let parentPID, let parentStartTime):
+        case .cleanupWatchdog(let parentPID, let parentStartTime, let privacyMode):
             #expect(
                 parentPID == 42,
                 "cleanup-watchdog should accept internal parent PIDs greater than 1.")
             #expect(
                 parentStartTime == ProcessStartTime(seconds: 123, microseconds: 456),
                 "cleanup-watchdog should require the complete parent process identity.")
+            #expect(!privacyMode, "cleanup-watchdog must log with the controller's privacy setting.")
         default:
             try #require(
                 Bool(false), "cleanup-watchdog should parse as the internal helper command.")
         }
 
-        switch try CLI.parse(arguments: ["show-alert", "--message", "Cleanup failed."]) {
-        case .showAlert(let message):
+        switch try CLI.parse(arguments: ["show-alert", "--style", "informational", "--message", "Cleanup failed."]) {
+        case .showAlert(let message, let style):
             #expect(message == "Cleanup failed.", "show-alert should carry its message unchanged.")
+            #expect(style == .informational, "show-alert should carry the requested alert style.")
         default:
             try #require(Bool(false), "show-alert should parse as the internal alert command.")
         }
@@ -190,6 +192,18 @@ struct CLIAndSudoersTests {
             command: "show-alert",
             argument: "--message")
         try expectRejectsMissingValue(
+            ["show-alert", "--message", "Cleanup failed."],
+            command: "show-alert",
+            argument: "--style")
+        try expectRejectsUnexpectedArgument(
+            ["show-alert", "--style", "loud", "--message", "Cleanup failed."],
+            command: "show-alert",
+            argument: "loud")
+        try expectRejectsUnexpectedArgument(
+            ["controller", "--intent", "{}"],
+            command: "controller",
+            argument: "--intent")
+        try expectRejectsMissingValue(
             ["connect", "--config"],
             command: "connect",
             argument: "--config")
@@ -201,6 +215,12 @@ struct CLIAndSudoersTests {
             ["setup", "--profile"],
             command: "setup",
             argument: "--profile")
+        for arguments in [["connect", "--mode", "full", "--mode", "split"], ["disconnect", "--force", "--force"],
+                          ["logs", "--tail", "3", "--tail", "4"], ["setup", "--profile", "a.ovpn", "--profile", "b.ovpn"]] {
+            #expect(throws: CLIError.self, "\(arguments) repeats an option, so the parser must not pick one silently.") {
+                _ = try CLI.parse(arguments: arguments)
+            }
+        }
     }
 
     @Test
@@ -260,9 +280,9 @@ struct CLIAndSudoersTests {
         for invocation in permittedInvocations {
             let arguments = Array(invocation.dropFirst())
             switch try CLI.parse(arguments: arguments) {
-            case .connect(let configFilePath, let verbosityOverride, _, let foregroundRequested, let backgroundChild):
+            case .connect(let configFilePath, let verbosityOverride, _, let foregroundRequested):
                 #expect(
-                    configFilePath == nil && verbosityOverride == nil && !foregroundRequested && !backgroundChild,
+                    configFilePath == nil && verbosityOverride == nil && !foregroundRequested,
                     "Passwordless connect must select only a tunnel mode: \(arguments.joined(separator: " "))")
             case .disconnect:
                 break
@@ -271,10 +291,10 @@ struct CLIAndSudoersTests {
             }
         }
 
-        let tempURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("cwru-ovpn-sudoers-test-\(UUID().uuidString)")
+        let directory = temporaryDirectory(named: "cwru-ovpn-sudoers-test")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tempURL = directory.appendingPathComponent("sudoers")
         try sudoers.appending("\n").write(to: tempURL, atomically: true, encoding: .utf8)
-        defer { try? FileManager.default.removeItem(at: tempURL) }
 
         let validation = try Setup.validateSudoersFile(at: tempURL.path)
         #expect(
@@ -290,7 +310,6 @@ struct CLIAndSudoersTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -378,9 +397,7 @@ struct CLIAndSudoersTests {
                         repeating: "1", count: NetworkValidation.maxIPAddressLength + 1)
                 }
             ),
-            ("pushed DNS server", { $0.pushedDNS = makeTunnelDNS(servers: ["bad dns"]) }),
             ("full-tunnel DNS server", { $0.pendingDNSWithdrawal.servers = ["999.999.999.999"] }),
-            ("pushed search domain", { $0.pushedDNS = makeTunnelDNS(searchDomains: ["bad/domain"]) }),
             ("full-tunnel search domain", { $0.pendingDNSWithdrawal.searchDomains = [".case.edu"] }),
             ("IPv6 mode", { $0.originalIPv6Mode = "Automatic\n-setv6off" }),
             ("IPv6 reject destination", { $0.managedIPv6Routes = [ManagedIPv6Route(blocking: "::/0")] }),
@@ -469,7 +486,7 @@ struct CLIAndSudoersTests {
         let store = StateDirectory(directory: directory)
         var session = makeSessionState(
             pid: getpid(), profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         session.executablePath = try ExecutionIdentity.currentExecutablePath()
@@ -488,27 +505,6 @@ struct CLIAndSudoersTests {
             }
         }
     }
-
-    @Test
-    func startupDoesNotTrustADeadControllersConnectedState() throws {
-        let directory = temporaryDirectory(named: "cwru-ovpn-dead-startup")
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let store = StateDirectory(directory: directory)
-        let session = makeSessionState(
-            pid: Int32.max - 19, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi", originalDNSServers: [], originalSearchDomains: [],
-            originalIPv6Mode: "Automatic", tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
-        try session.save(in: store)
-        #expect(throws: (any Error).self) {
-            try DetachedConnectLauncher.waitForConnection(childPID: session.pid,
-                                                           expectedExecutablePath: session.executablePath,
-                                                           expectedStartTime: session.processStartTime,
-                                                           statusChannel: FileHandle.nullDevice,
-                                                           sessionStore: store)
-        }
-    }
-
 }
 
 private func expectRejectsUnexpectedArgument(

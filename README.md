@@ -1,6 +1,6 @@
 # cwru-ovpn
 
-`cwru-ovpn` 1.1.0 is an unofficial OpenVPN 3 client for Case Western Reserve University on Apple Silicon Macs (macOS 15, 26, or 27). Campus network use follows the CWRU Acceptable Use Policy.
+`cwru-ovpn` 1.2.0 is an unofficial OpenVPN 3 client for Case Western Reserve University on Apple Silicon Macs (macOS 15, 26, or 27). Campus network use follows the CWRU Acceptable Use Policy.
 
 ## Installation
 
@@ -12,7 +12,7 @@ Download and extract a trusted copy of this repository, or open an existing chec
 
 Setup installs the prebuilt app for the Mac’s operating system. The three [release archives](dist/ad-hoc/) are Release-optimized, ad-hoc-signed development builds for Apple Silicon with minimum macOS versions of 15, 26, and 27. Setup verifies the package before requesting administrator access. To check all published digests, run `(cd dist/ad-hoc && shasum -a 256 -c SHA256SUMS)`.
 
-To upgrade, run `ovpnd` and rerun `./scripts/setup.sh` from the new copy to reuse your profile.
+To upgrade, run `ovpnd` with the installed version, then rerun `./scripts/setup.sh` from the new copy to reuse your profile. Do not start a connection while setup runs.
 
 ## Usage
 
@@ -24,7 +24,7 @@ Open a new `zsh` or `bash` shell after installation to load `CWRU_OVPN_BIN` and 
 - `ovpnstatus` shows status without `sudo`.
 - `ovpnd` disconnects the session.
 
-The menu bar item switches modes, disconnects, or retries sign-in, and closing the sign-in window cancels connecting. Check health with `"$CWRU_OVPN_BIN" doctor` and logs with `"$CWRU_OVPN_BIN" logs`. After failed cleanup, `sudo "$CWRU_OVPN_BIN" disconnect --force` retries recovery and can renew DHCP.
+The session keeps running after the terminal closes or quits. The menu bar item switches modes, disconnects, or retries sign-in, and closing the sign-in window cancels connecting. Check health with `"$CWRU_OVPN_BIN" doctor` and logs with `"$CWRU_OVPN_BIN" logs`. After failed cleanup, `sudo "$CWRU_OVPN_BIN" disconnect --force` retries recovery and can renew DHCP.
 
 ## Configuration
 
@@ -40,7 +40,7 @@ Split mode tunnels campus traffic and DNS only. Full mode tunnels public IPv4 an
 
 ## Optional Build from Source
 
-Source builds require a clean Git checkout, Swift 6.2 or later, and CMake. Prepare pinned sibling checkouts before testing or building archives into `.build/local-artifacts`. Tests require `openvpn3-cwru-policy.patch` in `../openvpn3`, and packaging exports clean pinned sources and applies the patch itself.
+Source builds require a clean Git checkout and Swift 6.2 or later. Prepare pinned sibling checkouts before testing or building archives into `.build/local-artifacts`. Tests require `openvpn3-cwru-policy.patch` in `../openvpn3`, and packaging exports clean pinned sources and applies the patch itself.
 
 ```bash
 source scripts/dependency-pins.env

@@ -8,7 +8,6 @@ func makeSessionState(
     configFilePath: String?,
     physicalGateway: String,
     physicalInterface: String,
-    physicalServiceName: String,
     originalDNSServers: [String],
     originalSearchDomains: [String],
     originalDefaultSearchDomains: [String]? = nil,
@@ -32,7 +31,6 @@ func makeSessionState(
         physicalGateway: physicalGateway,
         physicalInterface: physicalInterface,
         physicalServiceID: "service-" + physicalInterface,
-        physicalServiceName: physicalServiceName,
         originalDNSServers: originalDNSServers,
         originalSearchDomains: originalSearchDomains,
         originalDefaultSearchDomains: originalDefaultSearchDomains,
@@ -43,7 +41,6 @@ func makeSessionState(
         serverHost: "cwru.openvpn.com",
         connectedServerAddress: "203.0.113.10",
         tunnelMode: tunnelMode,
-
         appliedSplitIPv4Routes: nil,
         appliedScopedDNSDomains: nil,
         cleanupNeeded: cleanupNeeded

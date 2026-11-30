@@ -163,12 +163,14 @@ enum CommandError: LocalizedError {
     case timedOut(String, TimeInterval, String)
     case outputLimitExceeded(String, Int)
 
+    private static let describedErrorCharacters = 1024
+
     var errorDescription: String? {
         switch self {
         case .commandFailed(let command, let termination, let stderr):
-            return "Command failed (\(termination)): \(command)\n\(stderr)"
+            return "Command failed (\(termination)): \(command)\n\(stderr.prefix(Self.describedErrorCharacters))"
         case .timedOut(let command, let timeout, let stderr):
-            return "Command timed out after \(String(format: "%.1f", timeout)) seconds: \(command)\n\(stderr)"
+            return "Command timed out after \(String(format: "%.1f", timeout)) seconds: \(command)\n\(stderr.prefix(Self.describedErrorCharacters))"
         case .outputLimitExceeded(let command, let maximumBytes):
             return "Command output exceeded \(maximumBytes) bytes: \(command)"
         }
@@ -236,7 +238,7 @@ struct CommandRunner: @unchecked Sendable {
         try requireSpawnSuccess(posix_spawnattr_setpgroup(&attributes, 0))
         var defaultSignals = sigset_t()
         sigemptyset(&defaultSignals)
-        for signalNumber in [SIGINT, SIGTERM, SIGUSR1, SIGHUP, SIGPIPE] {
+        for signalNumber in [SIGINT, SIGTERM, SIGHUP, SIGPIPE] {
             sigaddset(&defaultSignals, signalNumber)
         }
         try requireSpawnSuccess(posix_spawnattr_setsigdefault(&attributes, &defaultSignals))

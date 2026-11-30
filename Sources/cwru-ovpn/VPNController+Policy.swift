@@ -3,7 +3,12 @@ import Foundation
 
 nonisolated extension VPNController {
     static let connectingDeadlineSeconds = 60
+    static let endedBeforeConnecting = "The VPN session ended before connecting."
+    static let missingTunnelFailure = "The VPN tunnel interface is no longer available. Disconnecting to restore normal network settings."
+    static let watchdogLossFailure = "The cleanup watchdog stopped unexpectedly. Disconnecting to restore normal network settings."
     static let dnsBootstrapRetryDeadlineSeconds = 3
+    static let nativeShutdownSeconds = 5
+    static let routeAuditIntervalSeconds: Double = 60
     static let dnsBootstrapResolveTimeoutSeconds = 1
     static let localTransportFailureWindowSeconds: TimeInterval = 60
     static let localTransportOpenVPNReconnectSeconds: TimeInterval = 3
@@ -19,6 +24,8 @@ nonisolated extension VPNController {
     static let reconnectLifecycleEventLogWindowSeconds: TimeInterval = 60
     static let duplicateLogLineSuppressionSeconds: TimeInterval = 1
     static let fullTunnelControlChannelSettleMaxRetries = 3
+    static let transportReconnectSettleSeconds: Double = 3
+    static let ledgerReadRetries = 3
     static let postConnectConfigurationSettleMaxRetries = 3
     static let postConnectConfigurationSettleDelaySeconds = 3
     static let supportedSSOMethods = "webauth"
@@ -64,6 +71,7 @@ nonisolated extension VPNController {
             && remaining.map { $0 <= 0 } == true
     }
 
+    static let startupCancelledMessage = "The VPN did not connect in time, so the attempt was cancelled."
     static let startupConnectTimeoutMessage = "The VPN did not finish connecting in time. On public Wi-Fi, finish any captive-portal sign-in and wait for the network to stabilize, then try again."
 
     static func shouldPreResolveGateway(host: String, bootstrapServers: [String]) -> Bool {
@@ -149,23 +157,8 @@ nonisolated extension VPNController {
     static func reachabilityDegradationStateNeedsUpdate(health: TransportRecoveryState?,
                                                         diagnosticDetail: String?,
                                                         detail: String) -> Bool {
-        health != .reconnecting
+        (health?.precedence ?? 0) <= TransportRecoveryState.hostPathDegraded.precedence
             && (health != .hostPathDegraded || diagnosticDetail != detail)
-    }
-
-    static func managedReconnectTunnelMode(persistedState: SessionState?,
-                                           controllerPID: Int32,
-                                           controllerExecutablePath: String,
-                                           controllerStartTime: ProcessStartTime,
-                                           currentMode: AppTunnelMode) -> AppTunnelMode {
-        guard let persistedState,
-              persistedState.pid == controllerPID,
-              persistedState.executablePath == controllerExecutablePath,
-              persistedState.processStartTime == controllerStartTime,
-              let requestedTunnelMode = persistedState.requestedTunnelMode else {
-            return currentMode
-        }
-        return requestedTunnelMode
     }
 
     static func routeHealthCheckSchedule(existingDeadline: DispatchTime?, proposed: DispatchTime) -> DispatchTime? {
@@ -224,10 +217,6 @@ nonisolated extension VPNController {
         return tunnelMode == .split && phase == .connected
     }
 
-    static func splitDNSRepairFailureRequiresFlush(_ error: Error) -> Bool {
-        (error as? RouteManagerError)?.mayHaveMutatedDNS ?? false
-    }
-
     static func sessionStateForSave(currentState: SessionState,
                                     persistedState: SessionState?) -> SessionState {
         guard let persistedState, persistedState.pid == currentState.pid,
@@ -271,9 +260,7 @@ nonisolated extension VPNController {
             || currentState.originalSearchDomains != capturedSearchDomains
             || currentState.originalDefaultSearchDomains != capturedDefaultSearchDomains
             || currentState.originalIPv6Mode != capturedIPv6Mode
-        let changed = serviceChanged || transportAffecting
-            || currentState.physicalServiceName != physicalDNSConfiguration.serviceName
-            || configurationChanged
+        let changed = serviceChanged || transportAffecting || configurationChanged
 
         guard changed else {
             return (currentState, false, false, false)
@@ -283,7 +270,6 @@ nonisolated extension VPNController {
         updated.physicalGateway = physicalNetwork.gateway
         updated.physicalInterface = physicalNetwork.interfaceName
         updated.physicalServiceID = physicalDNSConfiguration.serviceID
-        updated.physicalServiceName = physicalDNSConfiguration.serviceName
         updated.originalDNSServers = capturedDNSServers
         updated.originalSearchDomains = capturedSearchDomains
         updated.originalDefaultSearchDomains = capturedDefaultSearchDomains
@@ -326,22 +312,6 @@ nonisolated extension VPNController {
         }
     }
 
-    static func restoreNetworkConfiguration(using state: SessionState,
-                                            routeManager: RouteManager,
-                                            sessionStore: StateDirectory = StateDirectory(),
-                                            dnsWithdrawalFailure: Error? = nil,
-                                            isDisconnectingAfterWake: Bool, keepLedger: Bool = false,
-                                            persist: (SessionState) throws -> Void = { _ in }) throws {
-        if state.cleanupNeeded, try !routeManager.cleanup(using: state, persist: persist) {
-            let context = isDisconnectingAfterWake ? " after wake" : ""
-            throw VPNControllerError.cleanupFailed("Cleanup completed\(context), but the network still looks unhealthy.")
-        }
-        if let dnsWithdrawalFailure {
-            throw dnsWithdrawalFailure
-        }
-        if !keepLedger { try SessionState.remove(from: sessionStore) }
-    }
-
     static func fatalDisconnectRecord(name: String,
                                       info: String,
                                       isFatal: Bool) -> (event: String, alertMessage: String)? {
@@ -370,5 +340,4 @@ nonisolated extension VPNController {
             return "VPN disconnected after \(eventDescription): \(detail)"
         }
     }
-
 }

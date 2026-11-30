@@ -1,21 +1,35 @@
 import AppKit
 import Foundation
 
+enum UserAlertStyle: String, Codable {
+    case critical
+    case warning
+    case informational
+
+    var alertStyle: NSAlert.Style {
+        switch self {
+        case .critical: .critical
+        case .warning: .warning
+        case .informational: .informational
+        }
+    }
+}
+
 enum UserAlert {
-    static func present(_ message: String) {
+    static func present(_ message: String, style: UserAlertStyle = .critical) {
         do {
-            _ = try ChildProcess.launch(arguments: ["show-alert", "--message", redactSensitiveText(message)])
+            try ChildProcess.launchUserInterface(arguments: ["show-alert", "--style", style.rawValue,
+                                                             "--message", redactSensitiveText(message)])
         } catch {
-            EventLog.append(note: "Could not present a critical alert: \(error.localizedDescription)")
+            EventLog.append(note: "Could not present an alert: \(error.localizedDescription)")
         }
     }
 
     @MainActor
-    static func showInCurrentProcess(_ message: String) {
-        guard getuid() != 0, geteuid() == getuid() else { return }
+    static func showInCurrentProcess(_ message: String, style: UserAlertStyle) {
         NSApplication.shared.setActivationPolicy(.accessory)
         let alert = NSAlert()
-        alert.alertStyle = .critical
+        alert.alertStyle = style.alertStyle
         alert.messageText = AppIdentity.bundleName
         alert.informativeText = sanitizedMessage(message)
         NSApplication.shared.activate(ignoringOtherApps: true)

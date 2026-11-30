@@ -6,10 +6,12 @@ struct ResolverDirectory {
     let owner: uid_t
     let group: gid_t
 
-    func read(_ name: String) throws -> Data? {
+    func read(_ name: String, mode: mode_t = RouteManager.resolverFileMode) throws -> Data? {
         try AnchoredFileIO.readOwnedRegularFile(in: fd, name: name, userID: owner, groupID: group,
-                                                maximumBytes: RouteManager.maxResolverFileBytes, mode: RouteManager.resolverFileMode)
+                                                maximumBytes: RouteManager.maxResolverFileBytes, mode: mode)
     }
+
+    private static let temporaryCreationMode: mode_t = 0o600
 
     static func isManaged(_ data: Data) -> Bool {
         let marker = Data(RouteManager.resolverManagedMarker.utf8)
@@ -33,8 +35,9 @@ struct ResolverDirectory {
         for entry in names.sorted() where entry.hasPrefix(prefix) {
             let fields = entry.dropFirst(prefix.count).split(separator: ".", omittingEmptySubsequences: false)
             guard fields.count == 2, UUID(uuidString: String(fields[0])) != nil,
-                  fields[1] == "tmp" || fields[1] == "remove",
-                  let data = try? read(entry) else { continue }
+                  fields[1] == "tmp" || fields[1] == "remove" else { continue }
+            let modes = fields[1] == "tmp" ? [RouteManager.resolverFileMode, Self.temporaryCreationMode] : [RouteManager.resolverFileMode]
+            guard let data = modes.lazy.compactMap({ try? self.read(entry, mode: $0) }).first else { continue }
             if fields[1] == "tmp" {
                 guard Self.isManaged(data) || Data(RouteManager.resolverManagedMarker.utf8).starts(with: data) else { continue }
             } else {
@@ -52,7 +55,7 @@ struct ResolverDirectory {
 
     func install(_ data: Data, as name: String) throws {
         let temporary = ".\(name).\(UUID().uuidString).tmp"
-        let file = openat(fd, temporary, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        let file = openat(fd, temporary, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, Self.temporaryCreationMode)
         guard file >= 0 else { throw FileIO.failure("Could not create resolver \(temporary)", errno) }
         var removeTemporary = true
         defer {

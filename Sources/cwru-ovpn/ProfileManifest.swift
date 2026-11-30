@@ -6,7 +6,7 @@ enum ProfileManifestError: LocalizedError {
     case notApproved
 
     var errorDescription: String? {
-        "The VPN profile was not approved by setup, or it changed since setup. Run 'sudo cwru-ovpn setup --profile /path/to/profile.ovpn' to approve the current profile."
+        "The VPN profile was not approved by setup, or it changed since setup. Run sudo \"$CWRU_OVPN_BIN\" setup --profile /path/to/profile.ovpn to approve the current profile."
     }
 }
 

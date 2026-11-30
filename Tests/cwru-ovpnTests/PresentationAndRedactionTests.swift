@@ -8,6 +8,30 @@ import Testing
 @Suite
 struct PresentationAndRedactionTests {
     @Test
+    func menuDetailExplainsTheModeRequestOutcome() {
+        var state = makeSessionState(
+            pid: 4242, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
+            originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Automatic",
+            tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
+        state.phase = .authPending
+        state.modeRequest = ModeRequest(id: UUID(), mode: .full)
+        #expect(SessionPresentation.modeRequestDetail(for: state) == SessionPresentation.queuedUntilConnectedDetail(for: .full))
+        state.phase = .connected
+        #expect(SessionPresentation.modeRequestDetail(for: state) == nil,
+                "A request that is about to apply needs no explanation.")
+        state.modeRequest?.deferral = "The switch to full-tunnel mode is queued because the VPN connection is recovering."
+        #expect(SessionPresentation.modeRequestDetail(for: state) == state.modeRequest?.deferral)
+        state.modeRequest = nil
+        state.lastEventName = "MODE_SWITCH_FAILED"
+        state.diagnosticDetail = "The switch to full-tunnel mode failed: Route rejected."
+        #expect(SessionPresentation.modeRequestDetail(for: state) == state.diagnosticDetail)
+        state.lastEventName = "MODE_SWITCHED"
+        #expect(SessionPresentation.modeRequestDetail(for: state) == nil,
+                "Unrelated status text must not appear as a mode request outcome.")
+    }
+
+    @Test
     func statusIndicators() throws {
         #expect(
             SessionPresentation.statusIndicator(for: .connected, tunnelMode: .split) == .split,
@@ -156,7 +180,6 @@ struct PresentationAndRedactionTests {
             configFilePath: nil,
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Automatic",
@@ -318,6 +341,12 @@ struct PresentationAndRedactionTests {
         #expect(
             bridgedChallenge == "openvpn.auth:CR_TEXT:[redacted]",
             "Protocol-prefixed interactive challenges should redact the entire payload.")
+        #expect(redactSensitiveText("DYNAMIC_CHALLENGE CRV1:R,E:state-id:dXNlcg==:Enter code") == "DYNAMIC_CHALLENGE CRV1:[redacted]")
+        #expect(redactSensitiveText("INFO: Authorization: Basic dXNlcjpwYXNz") == "INFO: Authorization: [redacted]")
+        #expect(redactSensitiveText("  Cookie: sid=abc") == "  Cookie: [redacted]")
+        #expect(redactSensitiveText("session_id=abc sessionid=def") == "session_id=[redacted] sessionid=[redacted]")
+        #expect(redactSensitiveText("Could not read the saved session: invalid JSON") == "Could not read the saved session: invalid JSON",
+                "Prose that mentions a session must not be mistaken for a credential.")
     }
 
     @Test
@@ -332,5 +361,4 @@ struct PresentationAndRedactionTests {
             #expect(!redactSensitiveText(input).contains("sensitive-suffix"))
         }
     }
-
 }

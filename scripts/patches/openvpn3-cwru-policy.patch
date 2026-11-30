@@ -116,6 +116,34 @@ index cc4fdfe9b872860214a0198639175d9c35ca4798..6066dd5d3222c127c14f93c0a2362a5e
          ev->vpn_ip4 = tun->vpn_ip4();
          ev->vpn_ip6 = tun->vpn_ip6();
          ev->vpn_gw4 = tun->vpn_gw4();
+diff --git a/openvpn/crypto/data_epoch.cpp b/openvpn/crypto/data_epoch.cpp
+index 35607cb76e7b0a7f10f07afdb7ade55f7cfb4136..5841ec258fb32122e5d286e3f2350912d36f49a7 100644
+--- a/openvpn/crypto/data_epoch.cpp
++++ b/openvpn/crypto/data_epoch.cpp
+@@ -171,11 +171,6 @@ void openvpn::DataChannelEpoch::generate_future_receive_keys()
+     if (current_epoch_recv == 0)
+         throw epoch_key_exception("Current receive key not initialised");
+
+-    /* Either we have not generated any future keys yet or the last
+-     * index is the same as our current epoch key */
+-    if (future_keys.size() > 0 && future_keys.back().epoch != receive.epoch)
+-        throw epoch_key_exception("Epoch key generation and future keys mismatch detected");
+-
+     /* free the keys that are not used anymore */
+     for (auto it = future_keys.begin(); it != future_keys.end();)
+     {
+@@ -190,6 +185,11 @@ void openvpn::DataChannelEpoch::generate_future_receive_keys()
+         }
+     }
+
++    /* Either we have not generated any future keys yet or the last
++     * index is the same as our current epoch key */
++    if (future_keys.size() > 0 && future_keys.back().epoch != receive.epoch)
++        throw epoch_key_exception("Epoch key generation and future keys mismatch detected");
++
+     /* regenerate the array elements at the end */
+     while (future_keys.size() < future_keys_count)
+     {
 diff --git a/openvpn/openssl/pki/x509certinfo.hpp b/openvpn/openssl/pki/x509certinfo.hpp
 index cb9a203f6fd03dcfee1a955cd6c556967ba4bf9f..04ecd31e3b4c00397e5286f1de8916db31a30880 100644
 --- a/openvpn/openssl/pki/x509certinfo.hpp
@@ -210,7 +238,7 @@ index cb9a203f6fd03dcfee1a955cd6c556967ba4bf9f..04ecd31e3b4c00397e5286f1de8916db
 
  /**
 diff --git a/openvpn/openssl/ssl/sslctx.hpp b/openvpn/openssl/ssl/sslctx.hpp
-index ed9652eab34ab552f4a216d38ac9e330b9b9aca1..d84195fd8637a1b6b7517e0b6217952ca42affd3 100644
+index ed9652eab34ab552f4a216d38ac9e330b9b9aca1..755db28cc4a14c8d74c8db71fb1e2b8aa6e9da53 100644
 --- a/openvpn/openssl/ssl/sslctx.hpp
 +++ b/openvpn/openssl/ssl/sslctx.hpp
 @@ -1882,16 +1882,17 @@ class OpenSSLContext : public SSLFactoryAPI
@@ -223,7 +251,7 @@ index ed9652eab34ab552f4a216d38ac9e330b9b9aca1..d84195fd8637a1b6b7517e0b6217952c
 +        if (!bn)
              return;
 -        if (!is_safe_conversion<int>(authcert.serial.size()))
-+        if (BN_is_negative(bn.get())) // negative serial number is considered to be undefined
++        if (BN_is_negative(bn.get()))
              return;
 -        BIGNUM *bn = ASN1_INTEGER_to_BN(ai, NULL);
 -        if (!bn)

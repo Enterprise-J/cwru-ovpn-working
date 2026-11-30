@@ -26,6 +26,10 @@ struct ScopedServiceStore: NetworkServiceStore {
         return system
     }
 
+    func primaryInterface() throws -> String? {
+        try current().primaryInterface()
+    }
+
     func activeService(for interface: String) throws -> PhysicalServiceConfiguration? {
         try current().activeService(for: interface)
     }
@@ -111,6 +115,12 @@ func testResolverFileURL(for domain: String) -> URL {
 
 func scopedResolverContents(domain: String, nameServer: String) -> String {
     "\(RouteManager.resolverManagedMarker)\nnameserver \(nameServer)\ndomain \(domain)\nsearch_order 1\n"
+}
+
+func withSessionStore<T>(_ body: () throws -> T) throws -> T {
+    let directory = temporaryDirectory(named: "cwru-ovpn-session-store")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    return try TestDependencies.$sessionStore.withValue(StateDirectory(directory: directory), operation: body)
 }
 
 func persistPreparedState(_ state: SessionState) throws {

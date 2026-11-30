@@ -100,7 +100,6 @@ func dependencyPrefix(overrideKey: String, homebrewName: String) -> String {
 
 let openSSLPrefix = dependencyPrefix(overrideKey: "OPENSSL_PREFIX", homebrewName: "openssl@4")
 let lz4Prefix = dependencyPrefix(overrideKey: "LZ4_PREFIX", homebrewName: "lz4")
-let fmtPrefix = dependencyPrefix(overrideKey: "FMT_PREFIX", homebrewName: "fmt")
 let openVPN3Root = firstExistingPath(
     [
         environment["OPENVPN3_DIR"],
@@ -130,7 +129,6 @@ let staticThirdPartyLibraries = [
     "\(openSSLPrefix)/lib/libssl.a",
     "\(openSSLPrefix)/lib/libcrypto.a",
     "\(lz4Prefix)/lib/liblz4.a",
-    "\(fmtPrefix)/lib/libfmt.a",
 ]
 if preferStaticThirdPartyLibraries && !staticThirdPartyLibraries.allSatisfy({ FileManager.default.fileExists(atPath: $0) }) {
     fatalError(
@@ -148,7 +146,6 @@ let thirdPartyIncludeDirs = uniquePaths(
         thirdPartyPrefix.map { "\($0)/include" },
         "\(openSSLPrefix)/include",
         "\(lz4Prefix)/include",
-        "\(fmtPrefix)/include",
     ].compactMap { $0 }
         + (preferStaticThirdPartyLibraries
             ? []
@@ -158,7 +155,6 @@ let dynamicLibrarySearchPaths = uniquePaths(
     [
         "\(openSSLPrefix)/lib",
         "\(lz4Prefix)/lib",
-        "\(fmtPrefix)/lib",
     ] + homebrewPrefixCandidates.map { "\($0)/lib" }
 )
 let openVPN3CompileFlags =
@@ -191,7 +187,6 @@ let wrapperLinkerSettings: [LinkerSetting] = {
             .unsafeFlags(dynamicLibrarySearchPaths.map { "-L\($0)" }),
             at: 0
         )
-        linkerOptions.insert(.linkedLibrary("fmt"), at: 1)
         linkerOptions.insert(.linkedLibrary("lz4"), at: 1)
         linkerOptions.insert(.linkedLibrary("ssl"), at: 1)
         linkerOptions.insert(.linkedLibrary("crypto"), at: 1)

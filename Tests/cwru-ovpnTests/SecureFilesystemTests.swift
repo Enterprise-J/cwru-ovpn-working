@@ -171,7 +171,7 @@ struct SecureFilesystemTests {
                 attributes: [.posixPermissions: 0o700])
         }
         let source = parent.appendingPathComponent("source.ovpn")
-        let sourceData = Data("client\nremote vpn.case.edu 1194 udp\n".utf8)
+        let sourceData = Data(approvableProfile.utf8)
         try sourceData.write(to: source)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: source.path)
         let stateProfile = state.appendingPathComponent("profile.ovpn")
@@ -274,6 +274,21 @@ struct SecureFilesystemTests {
         #expect(
             permissions?.intValue == 0o755,
             "Anchored directory validation should not chmod an existing unsafe directory.")
+    }
+
+    @Test
+    func anchoredDirectoriesRejectModifyingAccessControlEntries() throws {
+        let directory = temporaryDirectory(named: "cwru-ovpn-acl")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let state = directory.appendingPathComponent("state")
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let anchor = { try AnchoredFileIO.withDirectory(at: state, parentUserID: getuid(), parentGroupID: getgid(),
+                                                        userID: getuid(), groupID: getgid(), createIfMissing: false) { _ in } }
+        try anchor()
+        _ = try CommandRunner().run("/bin/chmod", arguments: ["+a", "everyone deny delete", state.path])
+        try anchor()
+        _ = try CommandRunner().run("/bin/chmod", arguments: ["+a", "everyone allow add_file", state.path])
+        #expect(throws: (any Error).self, "An entry that lets another principal add files must not be trusted.") { try anchor() }
     }
 
     @Test
@@ -440,7 +455,7 @@ struct SecureFilesystemTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: artifact.path)
         let session = makeSessionState(
             pid: 1010, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Automatic",
             tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
 
@@ -500,7 +515,7 @@ struct SecureFilesystemTests {
         let emptyTemporary = directory.appendingPathComponent(".case.edu.\(UUID().uuidString).tmp")
         try Data().write(to: emptyTemporary)
         try FileManager.default.setAttributes(
-            [.posixPermissions: 0o644],
+            [.posixPermissions: 0o600],
             ofItemAtPath: emptyTemporary.path)
         let partialTemporary = directory.appendingPathComponent(".case.edu.\(UUID().uuidString).tmp")
         try String(RouteManager.resolverManagedMarker.prefix(8)).write(to: partialTemporary, atomically: true, encoding: .utf8)
@@ -717,8 +732,8 @@ struct SecureFilesystemTests {
                                 expectedUserID: getuid(),
                                 expectedGroupID: getgid(),
                                 expectedMode: 0o600))
-                    } catch let error as NSError
-                        where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT)
+                    } catch let error as POSIXError
+                        where error.code == .ENOENT
                     {
                         observed.insert(nil)
                     }

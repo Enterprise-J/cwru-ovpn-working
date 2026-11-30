@@ -8,6 +8,27 @@ import Testing
 @Suite(.serialized)
 struct EventLogTests {
     @Test
+    func oversizedLogsRecoverOnTheNextAppend() throws {
+        let directory = temporaryDirectory(named: "cwru-ovpn-oversized-log")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        EventLog.append(note: "first", in: directory)
+        let file = directory.appendingPathComponent(EventLog.fileName)
+        let line = Data(#"{"kind":"note","message":"filler","phase":null,"pid":1,"timestamp":"2026-01-01T00:00:00Z"}"#.utf8) + Data([0x0a])
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        for _ in 0..<((EventLog.maximumBytes * 2) / line.count) { handle.write(line) }
+        try handle.close()
+        #expect(try Data(contentsOf: file).count > EventLog.maximumBytes * 2)
+        #expect(try !Diagnostics.tailLines(from: file, count: 1).isEmpty, "logs must read the newest entries of an oversized log.")
+        EventLog.append(note: "after recovery", in: directory)
+        let recovered = try Data(contentsOf: file)
+        #expect(recovered.count <= EventLog.maximumBytes)
+        let last = try #require(recovered.split(separator: 0x0a).last)
+        let record = try #require(try JSONSerialization.jsonObject(with: Data(last)) as? [String: Any])
+        #expect(record["kind"] as? String == "note" && record["pid"] as? Int == Int(getpid()))
+    }
+
+    @Test
     func heldLogLockDoesNotBlockTheController() throws {
         let directory = temporaryDirectory(named: "cwru-ovpn-contended-log")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -42,12 +63,8 @@ struct EventLogTests {
     @Test
     func privacyModeEventLog() throws {
         let homeStateDirectory = temporaryDirectory(named: "cwru-ovpn-private-log-state")
-        defer {
-            EventLog.configure(privacyMode: true)
-            try? FileManager.default.removeItem(at: homeStateDirectory)
-        }
+        defer { try? FileManager.default.removeItem(at: homeStateDirectory) }
 
-        EventLog.configure(privacyMode: true)
         EventLog.startSession(
             profilePath: "/private/tmp/sensitive-profile.ovpn",
             in: homeStateDirectory)
@@ -83,43 +100,38 @@ struct EventLogTests {
     @Test
     func eventLogKeepsHistoryAcrossSessions() throws {
         let homeStateDirectory = temporaryDirectory(named: "cwru-ovpn-log-history-state")
-        defer {
-            EventLog.configure(privacyMode: true)
-            try? FileManager.default.removeItem(at: homeStateDirectory)
+        defer { try? FileManager.default.removeItem(at: homeStateDirectory) }
+
+        try EventLog.$privacyModeOverride.withValue(false) {
+            EventLog.append(
+                note: "history-from-previous-session",
+                phase: .disconnected,
+                in: homeStateDirectory)
+            EventLog.startSession(
+                profilePath: "/private/tmp/history-profile.ovpn",
+                in: homeStateDirectory)
+            EventLog.append(
+                note: "history-from-current-session",
+                phase: .connecting,
+                in: homeStateDirectory)
+
+            let logText = try String(
+                contentsOf: homeStateDirectory.appendingPathComponent("events.ndjson"),
+                encoding: .utf8)
+            #expect(
+                logText.contains("history-from-previous-session"),
+                "Starting a session must preserve prior-session event log history.")
+            #expect(
+                logText.contains("history-from-current-session"),
+                "Starting a session should keep appending new records.")
         }
-
-        EventLog.configure(privacyMode: false)
-        EventLog.append(
-            note: "history-from-previous-session",
-            phase: .disconnected,
-            in: homeStateDirectory)
-        EventLog.startSession(
-            profilePath: "/private/tmp/history-profile.ovpn",
-            in: homeStateDirectory)
-        EventLog.append(
-            note: "history-from-current-session",
-            phase: .connecting,
-            in: homeStateDirectory)
-
-        let logText = try String(
-            contentsOf: homeStateDirectory.appendingPathComponent("events.ndjson"),
-            encoding: .utf8)
-        #expect(
-            logText.contains("history-from-previous-session"),
-            "Starting a session must preserve prior-session event log history.")
-        #expect(
-            logText.contains("history-from-current-session"),
-            "Starting a session should keep appending new records.")
     }
 
     @Test
     func eventLogSizeLimit() throws {
         let homeStateDirectory = temporaryDirectory(named: "cwru-ovpn-bounded-log-state")
         let maximumBytes = 5 * 1024 * 1024
-        defer {
-            EventLog.configure(privacyMode: true)
-            try? FileManager.default.removeItem(at: homeStateDirectory)
-        }
+        defer { try? FileManager.default.removeItem(at: homeStateDirectory) }
 
         let eventLogFile = homeStateDirectory.appendingPathComponent("events.ndjson")
         var oversizedPrefix = Data(
@@ -143,28 +155,29 @@ struct EventLogTests {
             [.posixPermissions: 0o600],
             ofItemAtPath: eventLogFile.path)
 
-        EventLog.configure(privacyMode: false)
-        EventLog.append(
-            note: "rotation-trigger",
-            phase: .connected,
-            in: homeStateDirectory)
+        try EventLog.$privacyModeOverride.withValue(false) {
+            EventLog.append(
+                note: "rotation-trigger",
+                phase: .connected,
+                in: homeStateDirectory)
 
-        let attributes = try FileManager.default.attributesOfItem(atPath: eventLogFile.path)
-        let size = (attributes[.size] as? NSNumber)?.intValue ?? Int.max
-        let contents = try String(contentsOf: eventLogFile, encoding: .utf8)
-        #expect(
-            size < maximumBytes && !contents.contains("synthetic-old-log-value"),
-            "Event logs should compact safely before exceeding the configured size limit.")
-        #expect(
-            contents.contains("Event log reached its size limit")
-                && contents.contains("rotation-trigger"),
-            "Event-log compaction should leave a marker and preserve the triggering record.")
-        #expect(
-            contents.contains("evidence-profile"),
-            "Event-log compaction should retain the current session start.")
-        #expect(
-            contents.contains(#""name":"RECONNECTING""#),
-            "Event-log compaction should retain the first transport-failure evidence.")
+            let attributes = try FileManager.default.attributesOfItem(atPath: eventLogFile.path)
+            let size = (attributes[.size] as? NSNumber)?.intValue ?? Int.max
+            let contents = try String(contentsOf: eventLogFile, encoding: .utf8)
+            #expect(
+                size < maximumBytes && !contents.contains("synthetic-old-log-value"),
+                "Event logs should compact safely before exceeding the configured size limit.")
+            #expect(
+                contents.contains("Event log reached its size limit")
+                    && contents.contains("rotation-trigger"),
+                "Event-log compaction should leave a marker and preserve the triggering record.")
+            #expect(
+                contents.contains("evidence-profile"),
+                "Event-log compaction should retain the current session start.")
+            #expect(
+                contents.contains(#""name":"RECONNECTING""#),
+                "Event-log compaction should retain the first transport-failure evidence.")
+        }
     }
 
     @Test
@@ -304,7 +317,7 @@ struct EventLogTests {
         let alias = directory.appendingPathComponent("alias")
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: file)
         #expect(throws: (any Error).self) { _ = try Diagnostics.tailLines(from: alias, count: 2) }
-        try Data(repeating: 0x61, count: EventLog.maximumBytes + 1).write(to: file)
-        #expect(throws: (any Error).self) { _ = try Diagnostics.tailLines(from: file, count: 2) }
+        try (Data(repeating: 0x61, count: EventLog.maximumBytes) + Data("\nnewest\n".utf8)).write(to: file)
+        #expect(try Diagnostics.tailLines(from: file, count: 1) == ["newest"], "An oversized log shows its newest entries.")
     }
 }

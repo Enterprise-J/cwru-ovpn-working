@@ -6,6 +6,7 @@ enum SetupError: LocalizedError {
     case unsafePath(String)
     case installFailed(String)
     case validationFailed(String)
+    case sessionActive(operation: String)
 
     var errorDescription: String? {
         switch self {
@@ -17,14 +18,13 @@ enum SetupError: LocalizedError {
             return message
         case .validationFailed(let message):
             return "Generated sudoers rules failed validation.\n\(message)"
+        case .sessionActive(let operation):
+            return "Disconnect the active VPN session before running \(operation)."
         }
     }
 }
 
 enum Setup {
-    private static let rootUserID = uid_t(0)
-    private static let wheelGroupID = gid_t(0)
-
     static func install(profileSourcePath: String?) throws {
         let targetUser = try ExecutionIdentity.invokingUser()
         let sourceExecutablePath = try ExecutionIdentity.currentExecutablePath()
@@ -44,30 +44,30 @@ enum Setup {
             }
         }
 
-        let paths = InstallationPaths.installed
+        let paths = try InstallationPaths.installed
         let installedExecutablePath = paths.executable.path
         try assertSafeForSudoers(path: installedExecutablePath, label: "Executable path")
-        for directory in [RuntimePaths.privilegedExecutableDirectory,
+        for directory in [RuntimePaths.privilegedExecutableDirectory.deletingLastPathComponent(),
+                          RuntimePaths.privilegedExecutableDirectory,
                           RuntimePaths.privilegedApplication,
                           paths.applicationInfo.deletingLastPathComponent(),
                           paths.codeResources.deletingLastPathComponent(),
                           paths.executable.deletingLastPathComponent()] {
             try ensureTrustedRootDirectory(at: directory.path, createMode: 0o755)
-            try assertSecureExecutableHierarchy(at: directory.path)
         }
         if FileManager.default.fileExists(atPath: installedExecutablePath) {
             try assertSecureExecutableHierarchy(at: installedExecutablePath)
         }
         try ensureTrustedRootDirectory(at: RuntimePaths.sudoersFile.deletingLastPathComponent().path, createMode: 0o755)
         let executableData = try SecureFile.readRegularFile(at: URL(fileURLWithPath: sourceExecutablePath),
-                                                            maximumBytes: 512 * 1024 * 1024,
+                                                            maximumBytes: AppIdentity.maximumExecutableBytes,
                                                             context: "setup executable")
         let sourceApplication = AppIdentity.applicationDirectory(for: URL(fileURLWithPath: sourceExecutablePath))
         let applicationInfo = try SecureFile.readRegularFile(at: sourceApplication.appendingPathComponent("Contents/Info.plist"),
-                                                             maximumBytes: 1024 * 1024,
+                                                             maximumBytes: AppIdentity.maximumBundleMetadataBytes,
                                                              context: "application identity")
         let codeResources = try SecureFile.readRegularFile(at: sourceApplication.appendingPathComponent("Contents/_CodeSignature/CodeResources"),
-                                                           maximumBytes: 1024 * 1024,
+                                                           maximumBytes: AppIdentity.maximumBundleMetadataBytes,
                                                            context: "application signature resources")
         try AppIdentity.validateBundleInfo(applicationInfo)
         try AppIdentity.verifyBundleSignature(at: sourceApplication)
@@ -82,17 +82,23 @@ enum Setup {
             try AppIdentity.verifyBundleSignature(at: RuntimePaths.privilegedApplication)
         }) { staged in
             let binary = try SecureFile.readRegularFile(at: staged.executable,
-                                                        maximumBytes: 512 * 1024 * 1024,
+                                                        maximumBytes: AppIdentity.maximumExecutableBytes,
                                                         context: "staged executable",
-                                                        expectedUserID: rootUserID,
-                                                        expectedGroupID: wheelGroupID,
+                                                        expectedUserID: ExecutionIdentity.rootUserID,
+                                                        expectedGroupID: ExecutionIdentity.wheelGroupID,
                                                         expectedMode: 0o555)
             try ExecutableTrust.validate(binary)
             guard binary == executableData else {
                 throw SetupError.installFailed("The staged executable changed before validation.")
             }
-            guard try Data(contentsOf: staged.applicationInfo) == applicationInfo,
-                  try Data(contentsOf: staged.codeResources) == codeResources else {
+            func stagedMetadata(_ url: URL) throws -> Data {
+                try SecureFile.readRegularFile(at: url, maximumBytes: AppIdentity.maximumBundleMetadataBytes,
+                                               context: "staged application metadata",
+                                               expectedUserID: ExecutionIdentity.rootUserID,
+                                               expectedGroupID: ExecutionIdentity.wheelGroupID, expectedMode: 0o644)
+            }
+            guard try stagedMetadata(staged.applicationInfo) == applicationInfo,
+                  try stagedMetadata(staged.codeResources) == codeResources else {
                 throw SetupError.installFailed("The staged application metadata changed before validation.")
             }
             if let approvedProfileData {
@@ -121,21 +127,28 @@ enum Setup {
         defer { withExtendedLifetime(installationGuard) {} }
 
         let routeManager = RouteManager()
+        try validateRemovalParents(of: [RuntimePaths.sudoersFile, RuntimePaths.approvedProfileManifest, RuntimePaths.privilegedExecutable,
+                                        RuntimePaths.privilegedApplicationInfo, RuntimePaths.privilegedApplicationResources])
 
-        let sudoersPath = RuntimePaths.sudoersFile.path
-        if try removeFileIfPresent(atPath: sudoersPath) {
-            print("Removed sudoers rule at \(sudoersPath).")
-        } else {
-            print("No sudoers rule found at \(sudoersPath).")
-        }
-
+        var removedResolverFiles = false
         for domain in dnsDomainsForUninstall(using: routeManager) {
             let resolverFile = ResolverPaths.fileURL(for: domain)
             if try !routeManager.removeResolverFiles(for: [domain]).isEmpty {
+                removedResolverFiles = true
                 print("Removed resolver file at \(resolverFile.path).")
             } else if FileManager.default.fileExists(atPath: resolverFile.path) {
                 print("Left unmanaged resolver file at \(resolverFile.path).")
             }
+        }
+        if removedResolverFiles {
+            try routeManager.flushDNS()
+        }
+
+        let sudoersPath = RuntimePaths.sudoersFile.path
+        if try removePrivilegedFile(RuntimePaths.sudoersFile) {
+            print("Removed sudoers rule at \(sudoersPath).")
+        } else {
+            print("No sudoers rule found at \(sudoersPath).")
         }
 
         var userCleanupErrors: [String] = []
@@ -144,22 +157,20 @@ enum Setup {
         } catch { userCleanupErrors.append(error.localizedDescription) }
         do {
             try RuntimePaths.withHomeStateDirectoryAnchor(createIfMissing: false) { directory, _, _ in
-                _ = try AnchoredFileIO.removeFileIfPresent(in: directory, name: ShellIntegration.installedHelperURL.lastPathComponent)
+                _ = try AnchoredFileIO.removeFileIfPresent(in: directory, name: ShellIntegration.helperFileName)
             }
         } catch let error as POSIXError where error.code == .ENOENT {
         } catch { userCleanupErrors.append(error.localizedDescription) }
 
-        let manifestPath = RuntimePaths.approvedProfileManifest.path
-        if try removeFileIfPresent(atPath: manifestPath) {
-            print("Removed approved-profile manifest at \(manifestPath).")
+        if try removePrivilegedFile(RuntimePaths.approvedProfileManifest) {
+            print("Removed approved-profile manifest at \(RuntimePaths.approvedProfileManifest.path).")
         }
 
-        let privilegedExecutablePath = RuntimePaths.privilegedExecutable.path
-        if try removeFileIfPresent(atPath: privilegedExecutablePath) {
-            print("Removed privileged binary at \(privilegedExecutablePath).")
+        if try removePrivilegedFile(RuntimePaths.privilegedExecutable) {
+            print("Removed privileged binary at \(RuntimePaths.privilegedExecutable.path).")
         }
         for file in [RuntimePaths.privilegedApplicationInfo, RuntimePaths.privilegedApplicationResources] {
-            _ = try removeFileIfPresent(atPath: file.path)
+            _ = try removePrivilegedFile(file)
         }
         for directory in [RuntimePaths.privilegedExecutable.deletingLastPathComponent(),
                           RuntimePaths.privilegedApplicationResources.deletingLastPathComponent(),
@@ -173,10 +184,10 @@ enum Setup {
 
         if purge {
             if try RuntimePaths.removeHomeStateDirectory() {
-                print("Removed state directory at \(RuntimePaths.homeStateDirectory.path).")
+                print("Removed state directory at \(try RuntimePaths.homeStateDirectory.path).")
             }
         } else {
-            print("Left \(RuntimePaths.homeStateDirectory.path) in place. Re-run uninstall --purge to remove profiles, configs, and logs.")
+            print("Left \(try RuntimePaths.homeStateDirectory.path) in place. Delete it to remove profiles, configs, and logs.")
         }
         if !userCleanupErrors.isEmpty { throw SetupError.installFailed(userCleanupErrors.joined(separator: "\n")) }
     }
@@ -198,16 +209,6 @@ enum Setup {
         }
     }
 
-    private static func removeFileIfPresent(atPath path: String) throws -> Bool {
-        if unlink(path) == 0 {
-            return true
-        }
-        guard errno == ENOENT else {
-            throw posixInstallFailure("Failed to remove \(path)", errno)
-        }
-        return false
-    }
-
     static func renderSudoers(userID: uid_t,
                               executablePath: String,
                               executableDigest: String) -> String {
@@ -217,8 +218,7 @@ enum Setup {
     }
 
     static func validateProfileForApproval(profileData: Data) throws {
-        let profileContent = String(decoding: profileData, as: UTF8.self)
-        _ = try OpenVPNProfile.connectContent(profileContent)
+        _ = try OpenVPNProfile(data: profileData).connectContent()
     }
 
     static func validateSudoersFile(at path: String) throws -> CommandResult {
@@ -243,23 +243,27 @@ enum Setup {
         do {
             lock = try ControllerLock(in: sessionStore)
         } catch ControllerLockError.busy {
-            throw SetupError.installFailed("Disconnect the active VPN session before running \(operation).")
+            throw SetupError.sessionActive(operation: operation)
         }
 
         switch SessionState.loadResult(from: sessionStore) {
         case .missing:
             break
         case .loaded(let session):
-            guard session.executablePath == RuntimePaths.privilegedExecutable.path,
-                  processIdentityAssessment(session.pid, expectedExecutablePath: session.executablePath,
+            guard session.executablePath == RuntimePaths.privilegedExecutable.path else {
+                throw SetupError.installFailed("The saved VPN session belongs to \(session.executablePath). Disconnect it with that build before running \(operation).")
+            }
+            guard processIdentityAssessment(session.pid, expectedExecutablePath: session.executablePath,
                                             expectedStartTime: session.processStartTime).indicatesStaleOwner else {
-                throw SetupError.installFailed("Disconnect with the installed version before running \(operation).")
+                throw SetupError.sessionActive(operation: operation)
             }
             try SessionControl.recoverUnderLifecycleLock(session, force: false, sessionStore: sessionStore, routeManager: routeManager)
         case .invalid(let reason):
             throw SetupError.installFailed("Cannot read the saved session: \(reason)")
         }
         if sessionStore.usesRuntimePaths {
+            try LaunchdJob.controller.remove()
+            try LaunchdJob.watchdog.remove()
             try routeManager.cleanupStaleLedgeredRemoteHostRoutes(excluding: [])
             guard try routeManager.remoteHostRouteLedger.entries().isEmpty else {
                 throw SetupError.installFailed("Remote-host routes are still owned by another controller.")
@@ -277,12 +281,14 @@ enum Setup {
         let sudoers: URL
 
         static var installed: InstallationPaths {
-            InstallationPaths(profile: RuntimePaths.homeProfileFile,
-                              manifest: RuntimePaths.approvedProfileManifest,
-                              executable: RuntimePaths.privilegedExecutable,
-                              applicationInfo: RuntimePaths.privilegedApplicationInfo,
-                              codeResources: RuntimePaths.privilegedApplicationResources,
-                              sudoers: RuntimePaths.sudoersFile)
+            get throws {
+                InstallationPaths(profile: try RuntimePaths.homeProfileFile,
+                                  manifest: RuntimePaths.approvedProfileManifest,
+                                  executable: RuntimePaths.privilegedExecutable,
+                                  applicationInfo: RuntimePaths.privilegedApplicationInfo,
+                                  codeResources: RuntimePaths.privilegedApplicationResources,
+                                  sudoers: RuntimePaths.sudoersFile)
+            }
         }
     }
 
@@ -293,8 +299,8 @@ enum Setup {
                                      userID: uid_t,
                                      groupID: gid_t,
                                      paths: InstallationPaths,
-                                     systemUserID: uid_t = rootUserID,
-                                     systemGroupID: gid_t = wheelGroupID,
+                                     systemUserID: uid_t = ExecutionIdentity.rootUserID,
+                                     systemGroupID: gid_t = ExecutionIdentity.wheelGroupID,
                                      verifyInstalled: (InstallationPaths) throws -> Void = { _ in },
                                      validate: (InstallationPaths) throws -> Void) throws {
         let profile = try profileData.map {
@@ -542,22 +548,43 @@ enum Setup {
         }
     }
 
-    private static func ensureRootOwnedDirectory(at path: String, mode: Int) throws {
-        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-        try FileManager.default.setAttributes([
-            .ownerAccountID: Int(rootUserID),
-            .groupOwnerAccountID: Int(wheelGroupID),
-            .posixPermissions: mode,
-        ], ofItemAtPath: path)
+    private static func ensureTrustedRootDirectory(at path: String, createMode: mode_t) throws {
+        try assertSecureExecutableHierarchy(at: URL(fileURLWithPath: path).deletingLastPathComponent().path)
+        if mkdir(path, createMode) == 0 {
+            guard chown(path, ExecutionIdentity.rootUserID, ExecutionIdentity.wheelGroupID) == 0, chmod(path, createMode) == 0 else {
+                throw posixInstallFailure("Failed to secure install directory \(path)", errno)
+            }
+        } else if errno != EEXIST {
+            throw posixInstallFailure("Failed to create install directory \(path)", errno)
+        }
         try assertRootOwnedAndNonWritableByNonRoot(path)
     }
 
-    private static func ensureTrustedRootDirectory(at path: String, createMode: Int) throws {
-        if FileManager.default.fileExists(atPath: path) {
-            try assertRootOwnedAndNonWritableByNonRoot(path)
-            return
+    private static func validateRemovalParents(of files: [URL]) throws {
+        for parent in Set(files.map { $0.deletingLastPathComponent().path }) {
+            var existing = parent
+            var info = Darwin.stat()
+            while lstat(existing, &info) != 0 {
+                guard errno == ENOENT, existing != "/" else {
+                    throw posixInstallFailure("Failed to inspect install path component \(existing)", errno)
+                }
+                existing = (existing as NSString).deletingLastPathComponent
+            }
+            guard (info.st_mode & S_IFMT) == S_IFDIR else {
+                throw SetupError.unsafePath("Refusing to remove files beneath non-directory install path component: \(existing)")
+            }
+            try assertSecureExecutableHierarchy(at: existing)
         }
-        try ensureRootOwnedDirectory(at: path, mode: createMode)
+    }
+
+    private static func removePrivilegedFile(_ url: URL) throws -> Bool {
+        if unlink(url.path) == 0 {
+            return true
+        }
+        guard errno == ENOENT else {
+            throw posixInstallFailure("Failed to remove \(url.path)", errno)
+        }
+        return false
     }
 
     private static func posixInstallFailure(_ context: String, _ error: Int32) -> SetupError {
@@ -591,7 +618,8 @@ enum Setup {
             ManagedReconnectBudget.lockName,
             RemoteHostRouteLedger.fileName,
             RemoteHostRouteLedger.lockName,
-            ControllerLock.fileName,
+            LaunchdJob.controller.definitionFileName,
+            LaunchdJob.watchdog.definitionFileName,
         ]
         try store.withAnchor { directoryFD, userID, groupID in
             for name in knownFiles {
@@ -601,6 +629,9 @@ enum Setup {
                                                              groupID: groupID) {
                     try AnchoredFileIO.removeFileAndSync(in: directoryFD, name: name)
                 }
+            }
+            for name in [LaunchChannel.controllerSocketName, LaunchChannel.watchdogSocketName] {
+                _ = try AnchoredFileIO.removeFileIfPresent(in: directoryFD, name: name)
             }
         }
         try removeDirectoryIfEmpty(store.url, label: "privileged state directory")
@@ -625,15 +656,13 @@ enum Setup {
     }
 
     private static func assertSecureExecutableHierarchy(at path: String) throws {
-        var currentURL = URL(fileURLWithPath: path).standardizedFileURL
-
+        var current = path
         while true {
-            try assertRootOwnedAndNonWritableByNonRoot(currentURL.path)
-            let parentURL = currentURL.deletingLastPathComponent()
-            if parentURL.path == currentURL.path {
-                break
+            try assertRootOwnedAndNonWritableByNonRoot(current)
+            guard current != "/" else {
+                return
             }
-            currentURL = parentURL
+            current = (current as NSString).deletingLastPathComponent
         }
     }
 
@@ -647,12 +676,17 @@ enum Setup {
             throw SetupError.unsafePath("Refusing to trust symbolic install path component: \(path)")
         }
 
-        guard fileInfo.st_uid == rootUserID else {
+        guard fileInfo.st_uid == ExecutionIdentity.rootUserID else {
             throw SetupError.unsafePath("Refusing to trust non-root-owned install path component: \(path)")
         }
 
         guard fileInfo.st_mode & 0o022 == 0 else {
             throw SetupError.unsafePath("Refusing to trust writable install path component: \(path)")
+        }
+        do {
+            try FileIO.assertNoModifyingACL(acl_get_link_np(path, ACL_TYPE_EXTENDED), path: path)
+        } catch {
+            throw SetupError.unsafePath("Refusing to trust install path component \(path): \(error.localizedDescription)")
         }
     }
 }

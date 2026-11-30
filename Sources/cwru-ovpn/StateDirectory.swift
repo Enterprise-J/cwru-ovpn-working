@@ -8,8 +8,8 @@ struct StateDirectory: Sendable {
 
     init() {
         directory = nil
-        userID = getuid()
-        groupID = getgid()
+        userID = ExecutionIdentity.rootUserID
+        groupID = ExecutionIdentity.wheelGroupID
     }
 
     init(directory: URL, userID: uid_t = getuid(), groupID: gid_t = getgid()) {
@@ -38,6 +38,18 @@ struct StateDirectory: Sendable {
                                                 groupID: groupID,
                                                 createIfMissing: createIfMissing) { directoryFD in
             try body(directoryFD, userID, groupID)
+        }
+    }
+
+    func withLifecycleLockDirectory<T>(_ body: (Int32, String, uid_t, gid_t) throws -> T) throws -> T {
+        try AnchoredFileIO.withDirectory(at: url.deletingLastPathComponent(),
+                                         parentUserID: userID,
+                                         parentGroupID: groupID,
+                                         userID: userID,
+                                         groupID: groupID,
+                                         createIfMissing: false,
+                                         mode: nil) { directoryFD in
+            try body(directoryFD, "\(url.lastPathComponent).lock", userID, groupID)
         }
     }
 

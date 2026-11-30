@@ -2,21 +2,8 @@ import Foundation
 import Darwin
 
 extension RouteManager {
-    func monitorSplitTunnel(using state: SessionState) throws -> Bool {
-        guard let tunnelName = state.tunnelName else {
-            return false
-        }
-        let validatedTunnelName = try validatedTunnelInterfaceName(tunnelName)
-
-        guard tunnelInterfaceIsPresent(named: validatedTunnelName) else {
-            return false
-        }
-
-        _ = try repairSplitTunnelState(using: state)
-        return true
-    }
-
-    func repairSplitTunnelState(using state: SessionState) throws -> Bool {
+    func repairSplitTunnelState(using state: inout SessionState,
+                                persistPreparedState: (SessionState) throws -> Void) throws {
         guard let tunnelName = state.tunnelName else {
             throw RouteManagerError.missingTunnelInterface
         }
@@ -26,46 +13,68 @@ extension RouteManager {
         try validateTunnelIPv4SupportIfNeeded(for: splitIPv4Routes, using: state)
         try validateTunnelIPv6SupportIfNeeded(for: splitIPv6Routes, using: state)
 
-        var changed = try repairPhysicalDNS(using: state)
-        changed = try repairResolverFiles(using: state) || changed
-        changed = try repairActiveDefaultResolverIsolation(using: state) || changed
-        guard try waitForDNSPublicationToMatchPolicy(using: state, retainingResolverDomains: appliedScopedDNSDomains(using: state)) else {
-            throw RouteManagerError.failedToIsolateSplitTunnelDNS
-        }
-
-        let routingTable = try ipv4RoutingTableEntries()
-        let ipv6RoutingTable = try ipv6RoutingTableEntries()
-        let needsRepair = splitIPv4Routes.contains { !ipv4RouteExists($0, on: validatedTunnelName, in: routingTable) }
-            || splitIPv6Routes.contains { !ipv6RouteExists($0, on: validatedTunnelName, in: ipv6RoutingTable) }
-            || currentDefaultInterface(in: routingTable) == validatedTunnelName
-            || tunnelIPv4DefaultHalfRouteExists(on: validatedTunnelName, in: routingTable)
-        if needsRepair {
+        var ipv4Entries = try ipv4RoutingTableEntries()
+        var ipv6Entries = try ipv6RoutingTableEntries()
+        let routesMissing = splitIPv4Routes.contains { !ipv4RouteExists($0, on: validatedTunnelName, in: ipv4Entries) }
+            || splitIPv6Routes.contains { !ipv6RouteExists($0, on: validatedTunnelName, in: ipv6Entries) }
+        if routesMissing {
             try installManagedRoutesIfMissing(
                 splitIPv4Routes.map { ManagedIPv4Route(destination: $0, viaInterface: validatedTunnelName) }
             )
             try installManagedRoutesIfMissing(
                 splitIPv6Routes.map { ManagedIPv6Route(destination: $0, viaInterface: validatedTunnelName) }
             )
-            try removeTunnelDefaultRoutes(tunnelName: validatedTunnelName)
-            appendEventLog(note: "Route health check repaired split-tunnel routing drift.",
-                           phase: state.phase)
-            changed = true
+            ipv4Entries = try ipv4RoutingTableEntries()
+            ipv6Entries = try ipv6RoutingTableEntries()
+        }
+        try requireProtectedSplitRoutes(on: validatedTunnelName, using: state, ipv4Entries: ipv4Entries, ipv6Entries: ipv6Entries)
+        try requireSplitDNSServersRoutedThroughTunnel(validatedTunnelName)
+
+        try repairPhysicalDNS(using: &state, persistPreparedState: persistPreparedState)
+        try repairResolverFiles(using: state)
+        try repairActiveDefaultResolverIsolation(using: &state, persistPreparedState: persistPreparedState)
+        guard try waitForDNSPublicationToMatchPolicy(using: state, retainingResolverDomains: appliedScopedDNSDomains(using: state)) else {
+            throw RouteManagerError.failedToIsolateSplitTunnelDNS
         }
 
-        changed = try repairSplitTunnelRouting(on: validatedTunnelName, using: state) || changed
-        changed = try repairSplitTunnelPublicIPv6Leak(on: validatedTunnelName, using: state) || changed
-        return changed
+        let tunnelOwnsDefault = currentDefaultInterface(in: ipv4Entries) == validatedTunnelName
+            || tunnelIPv4DefaultHalfRouteExists(on: validatedTunnelName, in: ipv4Entries)
+        if tunnelOwnsDefault {
+            try removeTunnelDefaultRoutes(tunnelName: validatedTunnelName)
+        }
+        if routesMissing || tunnelOwnsDefault {
+            appendEventLog(note: "Route health check repaired split-tunnel routing drift.", phase: state.phase)
+        }
+
+        try repairSplitTunnelRouting(on: validatedTunnelName, using: state)
+        try repairSplitTunnelPublicIPv6Leak(on: validatedTunnelName, using: state)
     }
 
-    func repairPhysicalDNS(using state: SessionState) throws -> Bool {
-        guard try restoreService(.dns, using: state) else {
-            return false
+    func requireProtectedSplitRoutes(on tunnelName: String, using state: SessionState,
+                                     ipv4Entries: [RouteEntry], ipv6Entries: [RouteEntry]) throws {
+        guard protectedSplitIPv4RouteOverrides(on: tunnelName, using: state, in: ipv4Entries).isEmpty,
+              protectedSplitIPv6RouteOverrides(on: tunnelName, using: state, in: ipv6Entries).isEmpty else {
+            throw RouteManagerError.failedToSecureSplitTunnelRoutes
+        }
+    }
+
+    func requireSplitDNSServersRoutedThroughTunnel(_ tunnelName: String) throws {
+        let servers = policyDNSServers()
+        guard try dnsServersRoutedThroughTunnel(servers, tunnelName: tunnelName) == servers else {
+            throw RouteManagerError.failedToIsolateSplitTunnelDNS
+        }
+    }
+
+    func repairPhysicalDNS(using state: inout SessionState,
+                           persistPreparedState: (SessionState) throws -> Void) throws {
+        guard try restoreService(.dns, using: &state, persistPreparedState: persistPreparedState) else {
+            return
         }
         try flushDNS()
         appendEventLog(note: "Restored the physical-service DNS configuration.", phase: state.phase)
-        return true
     }
 
+    @discardableResult
     func repairResolverFiles(using state: SessionState) throws -> Bool {
         let removedStaleResolvers = try removeStaleManagedResolverFiles(using: state)
         let nameServers = policyDNSServers()
@@ -97,13 +106,10 @@ extension RouteManager {
         return true
     }
 
-    private func repairSplitTunnelRouting(on validatedTunnelName: String, using state: SessionState) throws -> Bool {
+    private func repairSplitTunnelRouting(on validatedTunnelName: String, using state: SessionState) throws {
         var ipv4Entries = try ipv4RoutingTableEntries()
         var ipv6Entries = try ipv6RoutingTableEntries()
-        guard protectedSplitIPv4RouteOverrides(on: validatedTunnelName, using: state, in: ipv4Entries).isEmpty,
-              protectedSplitIPv6RouteOverrides(on: validatedTunnelName, using: state, in: ipv6Entries).isEmpty else {
-            throw RouteManagerError.failedToSecureSplitTunnelRoutes
-        }
+        try requireProtectedSplitRoutes(on: validatedTunnelName, using: state, ipv4Entries: ipv4Entries, ipv6Entries: ipv6Entries)
 
         let unexpectedIPv4Routes = unexpectedSplitIPv4RouteEntries(on: validatedTunnelName, in: ipv4Entries)
         let unexpectedIPv6Routes = unexpectedSplitIPv6RouteEntries(on: validatedTunnelName, using: state, in: ipv6Entries)
@@ -117,25 +123,29 @@ extension RouteManager {
             ipv4Entries = try ipv4RoutingTableEntries()
             ipv6Entries = try ipv6RoutingTableEntries()
         }
-        guard splitTunnelRoutingIsSafe(tunnelName: validatedTunnelName, using: state,
-                                       ipv4Entries: ipv4Entries, ipv6Entries: ipv6Entries) else {
+        guard try splitTunnelRoutingIsVerified(tunnelName: validatedTunnelName, using: state,
+                                               ipv4Entries: ipv4Entries, ipv6Entries: ipv6Entries) else {
             throw RouteManagerError.failedToSecureSplitTunnelRoutes
-        }
-
-        if ipv4Entries.contains(where: { $0.destination == "default" && $0.isInterfaceScoped && $0.interfaceName == validatedTunnelName }) {
-            for probe in ["1.1.1.1", "208.67.222.222"] where !splitIPv4RouteIsAllowed(IPRoute.canonicalIPv4(probe)!) {
-                guard try publicIPv4RouteState(for: probe, tunnelName: validatedTunnelName) != .tunnel else {
-                    throw RouteManagerError.failedToSecureSplitTunnelRoutes
-                }
-            }
         }
         let removed = unexpectedIPv4Routes.map { "\($0.destination) via \($0.gateway)" } + unexpectedIPv6Routes.map(\.destination)
         guard !removed.isEmpty else {
-            return false
+            return
         }
         appendEventLog(note: "Split-tunnel privacy check removed unexpected VPN routes: \(removed.joined(separator: ", ")).",
                        phase: state.phase)
-        return true
+    }
+
+    func splitTunnelRoutingIsVerified(tunnelName: String, using state: SessionState,
+                                      ipv4Entries: [RouteEntry], ipv6Entries: [RouteEntry]) throws -> Bool {
+        guard splitTunnelRoutingIsSafe(tunnelName: tunnelName, using: state, ipv4Entries: ipv4Entries, ipv6Entries: ipv6Entries) else {
+            return false
+        }
+        guard ipv4Entries.contains(where: { $0.destination == "default" && $0.isInterfaceScoped && $0.interfaceName == tunnelName }) else {
+            return true
+        }
+        return try ["1.1.1.1", "208.67.222.222"].allSatisfy { probe in
+            try publicIPv4RouteState(for: probe, tunnelName: tunnelName) != .tunnel
+        }
     }
 
     func splitTunnelRoutingIsSafe(tunnelName: String, using state: SessionState,
@@ -152,9 +162,11 @@ extension RouteManager {
 
     func unexpectedSplitIPv4RouteEntries(on tunnelName: String, in entries: [RouteEntry]) -> [RouteEntry] {
         entries.filter { entry in
-            guard entry.interfaceName == tunnelName,
-                  let route = IPRoute.canonicalIPv4(entry.destination) else {
+            guard entry.interfaceName == tunnelName else {
                 return false
+            }
+            guard let route = IPRoute.canonicalIPv4(entry.destination) else {
+                return entry.destination != "default"
             }
             if entry.isInterfaceScoped,
                route.prefixLength == 0 || Self.nonTransitIPv4Routes.contains(where: { IPRoute.ipv4Route($0, contains: route) }) {
@@ -188,17 +200,20 @@ extension RouteManager {
         let protectedRoutes = appliedSplitIPv4Routes(using: state).compactMap(IPRoute.canonicalIPv4)
         let controlRoute = allowedRemoteServerIPv4Route(using: state)
         return entries.compactMap { entry in
-            guard entry.interfaceName != tunnelName,
-                  let route = IPRoute.canonicalIPv4(entry.destination),
-                  protectedRoutes.contains(where: {
-                      route.prefixLength > $0.prefixLength && IPRoute.ipv4Route($0, contains: route)
-                  }) else {
+            guard entry.interfaceName != tunnelName, !entry.isInterfaceScoped else {
+                return nil
+            }
+            guard let route = IPRoute.canonicalIPv4(entry.destination) else {
+                return entry.destination == "default" ? nil : entry.destination
+            }
+            guard protectedRoutes.contains(where: {
+                route.prefixLength > $0.prefixLength && IPRoute.ipv4Route($0, contains: route)
+            }) else {
                 return nil
             }
             if route == controlRoute, entry.isStatic,
                entry.gateway == state.physicalGateway,
-               entry.interfaceName == state.physicalInterface,
-               !entry.isInterfaceScoped {
+               entry.interfaceName == state.physicalInterface {
                 return nil
             }
             if entry.interfaceName == "lo0", entry.hasHostFlag, !entry.blocksTraffic,
@@ -215,7 +230,7 @@ extension RouteManager {
                                           in entries: [RouteEntry]) -> [String] {
         let protectedRoutes = appliedSplitIPv6Routes(using: state).compactMap(IPRoute.canonicalIPv6)
         return entries.compactMap { entry in
-            guard entry.interfaceName != tunnelName,
+            guard entry.interfaceName != tunnelName, !entry.isInterfaceScoped,
                   let route = IPRoute.canonicalIPv6(entry.destination),
                   protectedRoutes.contains(where: {
                       route.prefixLength > $0.prefixLength && IPRoute.ipv6Route($0, contains: route)
@@ -246,11 +261,11 @@ extension RouteManager {
     }
 
     private func repairSplitTunnelPublicIPv6Leak(on validatedTunnelName: String,
-                                                 using state: SessionState) throws -> Bool {
+                                                 using state: SessionState) throws {
         let splitIPv6Routes = appliedSplitIPv6Routes(using: state).compactMap(IPRoute.canonicalIPv6)
         if try splitTunnelPublicIPv6AvoidsTunnel(tunnelName: validatedTunnelName,
                                                  splitIPv6Routes: splitIPv6Routes) {
-            return false
+            return
         }
 
         let probeSummary = try splitTunnelPublicIPv6ProbeSummary(tunnelName: validatedTunnelName,
@@ -267,8 +282,6 @@ extension RouteManager {
                            phase: state.phase)
             throw RouteManagerError.failedToSecureSplitTunnelIPv6Routes
         }
-
-        return true
     }
 
     func splitTunnelPublicIPv6AvoidsTunnel(tunnelName: String, splitIPv6Routes: [CanonicalIPv6Route]) throws -> Bool {
@@ -295,22 +308,21 @@ extension RouteManager {
         return parts.joined(separator: ", ")
     }
 
-    func repairActiveDefaultResolverIsolation(using state: SessionState) throws -> Bool {
+    func repairActiveDefaultResolverIsolation(using state: inout SessionState,
+                                              persistPreparedState: (SessionState) throws -> Void) throws {
         guard try activeDefaultResolverLeakState(using: state).needsRepair else {
-            return false
+            return
         }
 
         appendEventLog(note: "Split-tunnel privacy check restored the active default DNS resolver.",
                        phase: state.phase)
-        try restoreService(.dns, using: state)
+        try restoreService(.dns, using: &state, persistPreparedState: persistPreparedState)
         try flushDNS()
 
         let postRepairLeak = try waitForActiveDefaultResolverLeakState(using: state)
         guard !postRepairLeak.needsRepair else {
             throw RouteManagerError.failedToIsolateSplitTunnelDNS
         }
-
-        return true
     }
 
     func vpnDNSNameServers(using state: SessionState) -> Set<String> {

@@ -2,10 +2,12 @@ import Foundation
 import Security
 
 enum AppIdentity {
+    static let maximumExecutableBytes = 64 * 1024 * 1024
+    static let maximumBundleMetadataBytes = 1024 * 1024
     static let executableName = "cwru-ovpn"
     static let bundleIdentifier = "io.github.enterprise-j.cwru-ovpn"
     static let bundleName = "CWRU OpenVPN"
-    static let version = "1.1.0"
+    static let version = "1.2.0"
     static let displayName = "\(bundleName) \(version)"
     static let reportedClientVersion = "\(executableName) \(version)"
     static let stateDirectoryName = ".cwru-ovpn"
@@ -48,8 +50,9 @@ enum AppIdentity {
     static func verifyApplication(at directory: URL) throws {
         try verifyBundleSignature(at: directory)
         let contents = directory.appendingPathComponent("Contents")
-        try validateBundleInfo(SecureFile.readRegularFile(at: contents.appendingPathComponent("Info.plist"), maximumBytes: 65536, context: "application identity"))
+        try validateBundleInfo(SecureFile.readRegularFile(at: contents.appendingPathComponent("Info.plist"),
+                                                          maximumBytes: maximumBundleMetadataBytes, context: "application identity"))
         try ExecutableTrust.validate(SecureFile.readRegularFile(at: contents.appendingPathComponent("MacOS/" + executableName),
-                                                               maximumBytes: 64 * 1024 * 1024, context: "application executable"))
+                                                               maximumBytes: maximumExecutableBytes, context: "application executable"))
     }
 }

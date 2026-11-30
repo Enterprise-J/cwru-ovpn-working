@@ -18,10 +18,11 @@ source "$ROOT/scripts/dependency-pins.env"
 OPENVPN3_DIR="${OPENVPN3_DIR:-$ROOT/../openvpn3}"
 ASIO_DIR="${ASIO_DIR:-$ROOT/../asio}"
 export OPENVPN3_DIR ASIO_DIR
-[[ "$(git -C "$OPENVPN3_DIR" rev-parse HEAD)" == "$OPENVPN3_PINNED_COMMIT" ]]
-[[ "$(git -C "$ASIO_DIR" rev-parse HEAD)" == "$ASIO_PINNED_COMMIT" ]]
-[[ "$(python3 "$ROOT/scripts/tree-sha256.py" "$OPENVPN3_DIR" .git)" == "$OPENVPN3_TREE_SHA256" ]]
-[[ "$(python3 "$ROOT/scripts/tree-sha256.py" "$ASIO_DIR" .git)" == "$ASIO_TREE_SHA256" ]]
+require_value "OpenVPN 3 commit" "$(git -C "$OPENVPN3_DIR" rev-parse HEAD)" "$OPENVPN3_PINNED_COMMIT"
+require_value "asio commit" "$(git -C "$ASIO_DIR" rev-parse HEAD)" "$ASIO_PINNED_COMMIT"
+require_value "patched OpenVPN 3 tree digest" "$(python3 "$ROOT/scripts/tree-sha256.py" "$OPENVPN3_DIR" .git)" "$OPENVPN3_TREE_SHA256"
+require_value "asio tree digest" "$(python3 "$ROOT/scripts/tree-sha256.py" "$ASIO_DIR" .git)" "$ASIO_TREE_SHA256"
+cmp "$OPENVPN3_DIR/openvpn/crypto/data_epoch.cpp" "$ROOT/Sources/COpenVPN3/data_epoch.cpp"
 export CWRU_OVPN_THIRD_PARTY_BUILD_ROOT="$TMP_ROOT/third-party"
 "$ROOT/scripts/build-third-party-libs.sh" "${DEPLOYMENT_TARGET%%.*}"
 export CWRU_OVPN_THIRD_PARTY_PREFIX="$TMP_ROOT/third-party/macos${DEPLOYMENT_TARGET%%.*}/prefix"
@@ -69,8 +70,13 @@ fi
 
 xcrun clang++ -std=c++20 -DASIO_STANDALONE -DUSE_ASIO -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST \
   -isystem "$OPENVPN3_DIR" -isystem "$ASIO_DIR/include" -isystem "$CWRU_OVPN_THIRD_PARTY_PREFIX/include" \
-  "$ROOT/Tests/Native/CertificateUsage.cpp" "$CWRU_OVPN_THIRD_PARTY_PREFIX/lib/libfmt.a" -o "$TMP_ROOT/certificate-usage"
+  "$ROOT/Tests/Native/CertificateUsage.cpp" -o "$TMP_ROOT/certificate-usage"
 "$TMP_ROOT/certificate-usage"
+xcrun clang++ -std=c++20 -DASIO_STANDALONE -DUSE_ASIO -DUSE_OPENSSL -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST \
+  -isystem "$OPENVPN3_DIR" -isystem "$OPENVPN3_DIR/openvpn/crypto" -isystem "$ASIO_DIR/include" \
+  -isystem "$CWRU_OVPN_THIRD_PARTY_PREFIX/include" "$ROOT/Tests/Native/DataEpoch.cpp" "$ROOT/Sources/COpenVPN3/data_epoch.cpp" \
+  "$CWRU_OVPN_THIRD_PARTY_PREFIX/lib/libssl.a" "$CWRU_OVPN_THIRD_PARTY_PREFIX/lib/libcrypto.a" -o "$TMP_ROOT/data-epoch"
+"$TMP_ROOT/data-epoch"
 
 run_swift build --disable-sandbox --package-path "${ROOT}"
 if [[ "${#SWIFT_TESTING_ARGUMENTS[@]}" -eq 0 ]]; then

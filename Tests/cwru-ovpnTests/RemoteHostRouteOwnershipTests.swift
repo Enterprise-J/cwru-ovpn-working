@@ -11,7 +11,7 @@ struct RemoteHostRouteOwnershipTests {
     func transportEndpointRotationPreparesOnlyTheActivePeer() throws {
         var state = makeSessionState(
             pid: 1076, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.0.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.0.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Automatic",
             tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
         state.connectedServerAddress = "207.182.159.130"
@@ -55,7 +55,7 @@ struct RemoteHostRouteOwnershipTests {
     func endpointPreparationRejectsUnverifiedEgressAndPersistence(scenario: String) throws {
         var state = makeSessionState(
             pid: 1077, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.0.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.0.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Automatic",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         let mock = MockSystem(serviceName: "Wi-Fi", physicalGateway: "192.168.0.1", physicalInterface: "en0",
@@ -86,7 +86,7 @@ struct RemoteHostRouteOwnershipTests {
     func physicalRouteRefreshPreservesOwnershipAndRejectsIncompleteRepair(scenario: String) throws {
         var state = makeSessionState(
             pid: 1078, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.0.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.0.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Automatic",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         state.pendingTransportEndpoint = .init(address: "207.182.159.130", clientGeneration: 1, requestID: 1)
@@ -144,7 +144,7 @@ struct RemoteHostRouteOwnershipTests {
     func physicalRouteRefreshIgnoresGatewayNeighborEntriesOnOtherInterfaces() throws {
         var state = makeSessionState(
             pid: 1079, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.0.1", physicalInterface: "en0", physicalServiceName: "Ethernet",
+            physicalGateway: "192.168.0.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Automatic",
             tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
         state.pendingTransportEndpoint = .init(address: "207.182.159.130", clientGeneration: 1, requestID: 1)
@@ -192,7 +192,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "172.20.10.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["172.20.10.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Automatic",
@@ -201,6 +200,7 @@ struct RemoteHostRouteOwnershipTests {
             cleanupNeeded: true
         )
         session.connectedServerAddress = "207.182.159.133"
+        session.appliedSplitIPv4Routes = ["129.22.0.0/16"]
 
         let mockSystem = MockSystem(
             serviceName: "Wi-Fi",
@@ -211,6 +211,7 @@ struct RemoteHostRouteOwnershipTests {
             ipv6Mode: "Automatic",
             tunnelInterfaces: ["utun7"],
             initialRoutes: [
+                MockSystem.RouteRecord(destination: "129.22.0.0/16", gateway: "link#20", interfaceName: "utun7"),
                 MockSystem.RouteRecord(
                     destination: "207.182.159.133/32",
                     gateway: "192.168.0.1",
@@ -223,17 +224,9 @@ struct RemoteHostRouteOwnershipTests {
                     flags: "UGHSI"),
             ])
 
-        try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
-            let changed = try RouteManager(campusPolicy: configuration)
-                .ensureRemoteHostRoutes(
-                    using: &session,
-                    mode: .split,
-                    context: "split route repair",
-                    persistPreparedState: persistPreparedState)
-            #expect(
-                changed,
-                "Split repair should rewrite stale VPN remote host routes through the current physical gateway."
-            )
+        try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) { () throws -> Void in
+            #expect(try RouteManager(campusPolicy: configuration)
+                .monitorTunnel(using: &session, persistPreparedState: persistPreparedState))
         }
 
         #expect(
@@ -283,7 +276,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Automatic",
@@ -345,7 +337,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en1",
-            physicalServiceName: "Ethernet",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Off",
@@ -439,7 +430,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "172.20.10.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["172.20.10.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Off",
@@ -526,7 +516,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "172.20.10.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["172.20.10.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Off",
@@ -605,7 +594,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "172.20.10.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["172.20.10.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Off",
@@ -680,7 +668,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "172.20.10.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["172.20.10.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Off",
@@ -748,7 +735,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "172.20.10.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["172.20.10.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Off",
@@ -836,7 +822,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "172.20.10.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["172.20.10.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Off",
@@ -908,7 +893,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "172.20.10.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["172.20.10.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Off",
@@ -1013,7 +997,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "172.20.10.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["172.20.10.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Off",
@@ -1051,7 +1034,7 @@ struct RemoteHostRouteOwnershipTests {
                     mode: .split,
                     context: "ownership cleanup",
                     persistPreparedState: persistPreparedState)
-            return try RouteManager(campusPolicy: configuration).cleanup(using: session)
+            return try RouteManager(campusPolicy: configuration).cleanup(using: session, persist: persistPreparedState)
         }
 
         #expect(
@@ -1093,7 +1076,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "172.20.10.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["172.20.10.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Off",
@@ -1126,7 +1108,7 @@ struct RemoteHostRouteOwnershipTests {
                     mode: .split,
                     context: "tunnel ownership cleanup",
                     persistPreparedState: persistPreparedState)
-            return try RouteManager(campusPolicy: configuration).cleanup(using: session)
+            return try RouteManager(campusPolicy: configuration).cleanup(using: session, persist: persistPreparedState)
         }
 
         #expect(
@@ -1155,7 +1137,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1198,7 +1179,7 @@ struct RemoteHostRouteOwnershipTests {
             ])
 
         let healthy = try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
-            try RouteManager(campusPolicy: configuration).cleanup(using: session)
+            try RouteManager(campusPolicy: configuration).cleanup(using: session, persist: persistPreparedState)
         }
 
         #expect(
@@ -1228,7 +1209,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1262,7 +1242,7 @@ struct RemoteHostRouteOwnershipTests {
             ])
 
         try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
-            _ = try RouteManager(campusPolicy: configuration).cleanup(using: session)
+            _ = try RouteManager(campusPolicy: configuration).cleanup(using: session, persist: persistPreparedState)
         }
 
         #expect(
@@ -1284,7 +1264,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1317,7 +1296,7 @@ struct RemoteHostRouteOwnershipTests {
             #expect(
                 session.replacedRemoteIPv4Routes == nil,
                 "A dynamic gateway neighbor must not be recorded as a restorable static route.")
-            return try RouteManager(campusPolicy: configuration).cleanup(using: session)
+            return try RouteManager(campusPolicy: configuration).cleanup(using: session, persist: persistPreparedState)
         }
 
         #expect(
@@ -1392,7 +1371,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1466,7 +1444,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1523,7 +1500,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1558,7 +1534,7 @@ struct RemoteHostRouteOwnershipTests {
             ])
 
         _ = try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
-            #expect(throws: RouteManagerError.self) { try RouteManager(campusPolicy: configuration).cleanup(using: session) }
+            #expect(throws: RouteManagerError.self) { try RouteManager(campusPolicy: configuration).cleanup(using: session, persist: persistPreparedState) }
         }
     }
 
@@ -1587,7 +1563,6 @@ struct RemoteHostRouteOwnershipTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "172.30.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1740,6 +1715,18 @@ struct RemoteHostRouteOwnershipTests {
                 throws: (any Error).self,
                 "Remote-host route ledger entries should require \(identityKey)."
             ) {
+                _ = try ledger.entries()
+            }
+        }
+        for unsafeRoute in [ManagedIPv4Route(destination: "0.0.0.0/0", nextHopKind: .gateway, nextHopValue: "192.168.1.1",
+                                             interfaceName: "en0", isInterfaceScoped: false),
+                            ManagedIPv4Route(destination: "203.0.113.10/32", nextHopKind: .interface, nextHopValue: "utun7",
+                                             interfaceName: "utun7", isInterfaceScoped: false)] {
+            let unsafeEntry = RemoteHostRouteLedgerEntry(route: unsafeRoute, pid: 42,
+                                                         processStartTime: ProcessStartTime(seconds: 1, microseconds: 0),
+                                                         executablePath: "/tmp/cwru-ovpn")
+            try writeOwnedFixture(try JSONEncoder().encode([unsafeEntry]), in: ledgerDirectory, name: "remote-host-routes.json")
+            #expect(throws: (any Error).self, "The standalone ledger must apply the same host-route rules as the session ledger.") {
                 _ = try ledger.entries()
             }
         }

@@ -1,7 +1,6 @@
 #include "cwru_openvpn3_wrapper.h"
 
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -24,7 +23,9 @@
 #include <openvpn/log/logthread.hpp>
 
 #include <openvpn/client/cliconstants.hpp>
+#include <openvpn/client/cliopthelper.hpp>
 #include <openvpn/common/options.hpp>
+#include <openvpn/openssl/ssl/sslctx.hpp>
 
 using openvpn::ClientAPI::AppCustomControlMessageEvent;
 using openvpn::ClientAPI::Config;
@@ -151,11 +152,57 @@ std::string encode_connection(const ConnectionInfo &info)
     }
 }
 
+Config client_config(const std::string &content, const std::string &gui_version, const std::string &sso_methods,
+                     const std::string &server_override)
+{
+    Config config{};
+    config.content = content;
+    config.guiVersion = gui_version;
+    config.ssoMethods = sso_methods;
+    config.info = true;
+    config.dhcpSearchDomainsAsSplitDomains = false;
+    config.dco = false;
+    config.allowUnusedAddrFamilies = "yes";
+    config.serverOverride = server_override;
+    config.tunPersist = true;
+    config.protoVersionOverride = 4;
+    return config;
+}
+
+bool initialize_openssl()
+{
+    return OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, nullptr) == 1;
+}
+
+std::string eligibility_problem(const std::string &content)
+{
+    OptionList options;
+    const auto profile = openvpn::ParseClientConfig::parse(content, nullptr, options);
+    if (profile.error())
+        return profile.message().empty() ? "OpenVPN 3 rejected the profile." : profile.message();
+    if (!profile.autologin())
+        return "Only autologin certificate profiles are supported.";
+    if (profile.externalPki())
+        return "Profiles that use an external certificate key are not supported.";
+    if (profile.privateKeyPasswordRequired())
+        return "Profiles with a password-protected private key are not supported.";
+    const openvpn::OpenSSLContext::Config::Ptr tls(new openvpn::OpenSSLContext::Config());
+    tls->set_local_cert_enabled(profile.clientCertEnabled());
+    try
+    {
+        tls->load(options, openvpn::SSLConfigAPI::LF_PARSE_MODE);
+        tls->new_factory();
+    }
+    catch (const std::exception &exception)
+    {
+        return std::string("The profile's TLS material is invalid: ") + exception.what();
+    }
+    return {};
+}
+
 class BridgeClient final : public OpenVPNClient
 {
   public:
-    BridgeClient() = default;
-
     ~BridgeClient() override
     {
         shutdown();
@@ -172,15 +219,15 @@ class BridgeClient final : public OpenVPNClient
     bool transport_endpoint_pending(uint64_t request_id) const
     {
         std::scoped_lock lock(mutex_);
-        return request_id && request_id == pending_protection_id_ && std::chrono::steady_clock::now() < protection_deadline_
-               && !protection_decided_ && !stop_requested_.load(std::memory_order_acquire);
+        return request_id && request_id == pending_protection_id_ && !protection_decided_
+               && !stop_requested_.load(std::memory_order_acquire);
     }
 
     bool complete_transport_endpoint(uint64_t request_id, bool allowed)
     {
         std::scoped_lock lock(mutex_);
-        if (!request_id || request_id != pending_protection_id_
-            || std::chrono::steady_clock::now() >= protection_deadline_ || protection_decided_ || stop_requested_.load(std::memory_order_acquire))
+        if (!request_id || request_id != pending_protection_id_ || protection_decided_
+            || stop_requested_.load(std::memory_order_acquire))
             return false;
         protection_allowed_ = allowed;
         protection_decided_ = true;
@@ -195,43 +242,19 @@ class BridgeClient final : public OpenVPNClient
                std::string &error_message)
     {
         std::scoped_lock lock(mutex_);
-        if (worker_.joinable() && !worker_finished_.load(std::memory_order_acquire))
-        {
-            error_message = "VPN session is already running";
-            return false;
-        }
         if (worker_started_once_)
         {
             error_message = "This OpenVPN client is single-use. Create a new client for another session";
             return false;
         }
 
-        Config config{};
-        config.content = config_content;
-        config.guiVersion = gui_version;
-        config.ssoMethods = sso_methods;
-        config.info = true;
-        config.dhcpSearchDomainsAsSplitDomains = false;
-        config.dco = false;
-        config.allowUnusedAddrFamilies = "yes";
-        config.serverOverride = server_override;
-        config.tunPersist = true;
-        config.protoVersionOverride = 4;
-        const EvalConfig eval = eval_config(config);
+        const EvalConfig eval = eval_config(client_config(config_content, gui_version, sso_methods, server_override));
         if (eval.error)
         {
-            error_message = eval.message;
-            return false;
-        }
-        if (!eval.autologin)
-        {
-            error_message = "Only autologin certificate profiles are supported.";
+            error_message = eval.message.empty() ? "OpenVPN 3 rejected the profile." : eval.message;
             return false;
         }
 
-        worker_finished_.store(false, std::memory_order_release);
-        stop_requested_.store(false, std::memory_order_release);
-        terminal_event_emitted_.store(false, std::memory_order_release);
         worker_ = std::thread([this] { connect_thread(); });
         worker_started_once_ = true;
         return true;
@@ -241,47 +264,26 @@ class BridgeClient final : public OpenVPNClient
     {
         request_stop();
         set_callback(nullptr, nullptr);
-        stop_and_join();
+        std::thread worker;
+        {
+            std::scoped_lock lock(mutex_);
+            worker = std::move(worker_);
+        }
+        if (worker.joinable())
+            worker.join();
     }
 
     void request_stop()
     {
-        stop_requested_.store(true, std::memory_order_release);
-        bool worker_started = false;
+        bool worker_started;
         {
             std::scoped_lock lock(mutex_);
+            stop_requested_.store(true, std::memory_order_release);
             worker_started = worker_.joinable();
         }
         protection_finished_.notify_all();
         if (worker_started)
             OpenVPNClient::stop();
-    }
-
-    void stop_and_join()
-    {
-        stop_requested_.store(true, std::memory_order_release);
-        {
-            std::scoped_lock lock(mutex_);
-            if (!worker_.joinable())
-                return;
-        }
-        protection_finished_.notify_all();
-
-        OpenVPNClient::stop();
-
-        std::thread worker;
-        {
-            std::scoped_lock lock(mutex_);
-            if (!worker_.joinable())
-                return;
-            worker = std::move(worker_);
-        }
-        worker.join();
-    }
-
-    void reconnect(const int seconds)
-    {
-        OpenVPNClient::reconnect(seconds);
     }
 
     bool is_running() const
@@ -305,13 +307,12 @@ class BridgeClient final : public OpenVPNClient
             if (++next_protection_id_ == 0)
                 ++next_protection_id_;
             request_id = pending_protection_id_ = next_protection_id_;
-            protection_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(10);
             protection_decided_ = false;
             protection_allowed_ = false;
         }
         emit("TRANSPORT_ENDPOINT", std::to_string(request_id) + " " + remote, false, false);
         std::unique_lock lock(mutex_);
-        protection_finished_.wait_until(lock, protection_deadline_, [this] {
+        protection_finished_.wait(lock, [this] {
             return protection_decided_ || stop_requested_.load(std::memory_order_acquire);
         });
         const bool allowed = protection_decided_ && protection_allowed_
@@ -420,7 +421,6 @@ class BridgeClient final : public OpenVPNClient
     bool worker_started_once_ = false;
     uint64_t next_protection_id_ = 0;
     uint64_t pending_protection_id_ = 0;
-    std::chrono::steady_clock::time_point protection_deadline_;
     bool protection_decided_ = false;
     bool protection_allowed_ = false;
 };
@@ -438,7 +438,7 @@ cwru_ovpn_client_t *cwru_ovpn_client_create(void)
 {
     try
     {
-        if (OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, nullptr) != 1)
+        if (!initialize_openssl())
             return nullptr;
         return new cwru_ovpn_client_t{};
     }
@@ -547,18 +547,6 @@ void cwru_ovpn_client_stop(cwru_ovpn_client_t *client)
     }
 }
 
-void cwru_ovpn_client_shutdown(cwru_ovpn_client_t *client)
-{
-    try
-    {
-        if (client)
-            client->impl.shutdown();
-    }
-    catch (...)
-    {
-    }
-}
-
 void cwru_ovpn_client_reconnect(cwru_ovpn_client_t *client, int seconds)
 {
     try
@@ -573,7 +561,14 @@ void cwru_ovpn_client_reconnect(cwru_ovpn_client_t *client, int seconds)
 
 bool cwru_ovpn_client_is_running(const cwru_ovpn_client_t *client)
 {
-    try { return client ? client->impl.is_running() : false; } catch (...) { return false; }
+    try
+    {
+        return client && client->impl.is_running();
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 bool cwru_ovpn_profile_enumerate_options(const char *profile_content,
@@ -614,6 +609,38 @@ bool cwru_ovpn_profile_enumerate_connection_block_options(const char *connection
         options.parse_from_config(connection_block_content, &limits);
         report_profile_options(options, false, callback, context);
     });
+}
+
+bool cwru_ovpn_profile_check_eligibility(const char *profile_content, char **error_message)
+{
+    if (error_message)
+        *error_message = nullptr;
+    if (!profile_content)
+    {
+        set_error_message(error_message, "A profile is required");
+        return false;
+    }
+    try
+    {
+        if (!initialize_openssl())
+        {
+            set_error_message(error_message, "OpenSSL could not be initialized");
+            return false;
+        }
+        const std::string problem = eligibility_problem(profile_content);
+        if (problem.empty())
+            return true;
+        set_error_message(error_message, problem);
+    }
+    catch (const std::exception &exception)
+    {
+        set_error_message(error_message, exception.what());
+    }
+    catch (...)
+    {
+        set_error_message(error_message, "OpenVPN 3 failed to evaluate the profile with an unknown C++ exception");
+    }
+    return false;
 }
 
 void cwru_ovpn_string_free(char *value)

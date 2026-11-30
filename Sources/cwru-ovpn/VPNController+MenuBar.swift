@@ -3,29 +3,37 @@ import Foundation
 
 extension VPNController {
     func startUserInterface() throws {
-        guard try ExecutionIdentity.validatedSudoUserIfAvailable()?.userID != nil else { return }
         var pair: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
             throw FileIO.failure("Could not create the private interface channel", errno)
         }
         defer { close(pair[1]) }
+        guard pair.allSatisfy({ fcntl($0, F_SETFD, FD_CLOEXEC) == 0 }) else {
+            let code = errno
+            close(pair[0])
+            throw FileIO.failure("Could not create the private interface channel", code)
+        }
         userInterface = try InterfaceChannel(owning: pair[0], onMessage: { [weak self] action in
-            guard let self, !self.isStopRequested, !self.isCleanupComplete else { return }
+            guard let self, !self.isCleanupComplete else { return }
+            if case .disconnect = action {
+                self.requestStop(reason: "menu bar disconnect")
+                return
+            }
+            guard !self.isStopRequested else { return }
             switch action {
             case .retry: self.retryWebAuthentication()
-            case .disconnect: self.requestStop(reason: "menu bar disconnect")
-            case .switchMode: self.requestMenuBarModeSwitch()
+            case .selectMode(let mode): self.requestMenuBarModeSwitch(to: mode)
             case .cancelled(let generation) where generation == self.webAuth.presentationGeneration:
                 self.failSession(event: "AUTH_CANCELLED", message: "Sign-in was cancelled.")
-            case .authenticationFailed(let generation) where generation == self.webAuth.presentationGeneration:
-                self.failSession(event: "AUTH_SESSION_FAILED", message: "The sign-in session failed.")
+            case .authenticationFailed(let generation, let reason) where generation == self.webAuth.presentationGeneration:
+                self.failSession(event: "AUTH_SESSION_FAILED", message: "The sign-in session failed: \(reason)")
             default: break
             }
         }, onClose: { [weak self] in
             guard let self, !self.isCleanupComplete, !self.isStopRequested else { return }
             self.failSession(event: "UI_EXITED", message: "The VPN menu and sign-in process exited.")
         })
-        _ = try ChildProcess.launch(arguments: ["ui-agent"], input: pair[1])
+        try ChildProcess.launchUserInterface(arguments: ["ui-agent"], input: pair[1])
     }
 
     func updateMenuBar() {
@@ -36,7 +44,8 @@ extension VPNController {
                                        transportDegraded: SessionPresentation.transportStatusTitle(for: sessionState) != nil,
                                        statusText: SessionPresentation.statusTitle(for: sessionState, stale: false, recoveryNeeded: false),
                                        gatewayText: menuBarGatewayText(),
-                                       estimatedSessionText: menuBarEstimatedSessionText())
+                                       estimatedSessionText: menuBarEstimatedSessionText(),
+                                       detail: SessionPresentation.modeRequestDetail(for: sessionState))
         if snapshot != lastMenuSnapshot {
             lastMenuSnapshot = snapshot
             userInterface?.send(.status(snapshot), replacingQueuedStatus: true)
@@ -105,6 +114,6 @@ extension VPNController {
 
         hasShownSessionCountdownAlert = true
         EventLog.append(note: "Estimated session countdown reached zero.", phase: sessionState.phase)
-        UserAlert.present("The estimated session time has elapsed. The server may end the connection soon.")
+        UserAlert.present("The estimated session time has elapsed. The server may end the connection soon.", style: .informational)
     }
 }

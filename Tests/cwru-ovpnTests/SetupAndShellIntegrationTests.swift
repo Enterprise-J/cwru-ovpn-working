@@ -405,7 +405,14 @@ struct SetupAndShellIntegrationTests {
             }
         }
         #expect(releasedLock == nil)
-        _ = try controllerLock(at: lockFile)
+        if controller && duplicateDescriptor {
+            #expect(throws: ControllerLockError.self, "A handed-over descriptor keeps the lifecycle lock until it is closed.") {
+                _ = try controllerLock(at: lockFile)
+            }
+            close(duplicate)
+            duplicate = -1
+        }
+        _ = try whenLockReleased { try controllerLock(at: lockFile) }
     }
 
     @Test
@@ -415,6 +422,7 @@ struct SetupAndShellIntegrationTests {
         let store = StateDirectory(directory: directory.appendingPathComponent("state"))
         let lock = try ControllerLock(in: store)
         defer { withExtendedLifetime(lock) {} }
+        try store.withAnchor { _, _, _ in }
         try FileManager.default.createSymbolicLink(
             at: store.url.appendingPathComponent(SessionState.lockName),
             withDestinationURL: directory.appendingPathComponent("untrusted"))
@@ -435,7 +443,8 @@ struct SetupAndShellIntegrationTests {
         let lock = try ControllerLock(in: store)
         defer { withExtendedLifetime(lock) {} }
         let files = [SessionState.lockName, ManagedReconnectBudget.fileName, ManagedReconnectBudget.lockName,
-                     RemoteHostRouteLedger.fileName, RemoteHostRouteLedger.lockName, "unrecognized"]
+                     RemoteHostRouteLedger.fileName, RemoteHostRouteLedger.lockName,
+                     LaunchdJob.controller.definitionFileName, LaunchdJob.watchdog.definitionFileName, "unrecognized"]
         try store.withAnchor { directoryFD, userID, groupID in
             for name in files {
                 try AnchoredFileIO.writeOwnedRegularFileAtomically(Data(), in: directoryFD, name: name,
@@ -448,7 +457,9 @@ struct SetupAndShellIntegrationTests {
         try FileManager.default.removeItem(at: store.url.appendingPathComponent("unrecognized"))
         try Setup.cleanPrivilegedStateAfterUninstall(in: store)
         #expect(!FileManager.default.fileExists(atPath: store.url.path))
-        _ = try ControllerLock(in: store)
+        #expect(throws: ControllerLockError.self, "Removing the state directory must not release the lifecycle lock.") {
+            _ = try ControllerLock(in: store)
+        }
     }
 
     @Test
@@ -465,7 +476,6 @@ struct SetupAndShellIntegrationTests {
             configFilePath: nil,
             physicalGateway: "192.0.2.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Automatic",
@@ -481,7 +491,30 @@ struct SetupAndShellIntegrationTests {
         }
 
         try SessionState.remove(from: store)
-        _ = try Setup.acquireInstallationGuard(operation: "setup", sessionStore: store)
+        _ = try whenLockReleased { try Setup.acquireInstallationGuard(operation: "setup", sessionStore: store) }
+    }
+
+    @Test
+    func bashShortcutsReachLoginAndInteractiveShells() throws {
+        let home = temporaryDirectory(named: "cwru-ovpn-bash-home")
+        defer { try? FileManager.default.removeItem(at: home) }
+        #expect(ShellIntegration.startupFiles(preferredShellPath: "/bin/zsh", homeDirectory: home).map(\.lastPathComponent) == [".zshrc"])
+        #expect(ShellIntegration.startupFiles(preferredShellPath: nil, homeDirectory: home).map(\.lastPathComponent) == [".zshrc"])
+        #expect(ShellIntegration.startupFiles(preferredShellPath: "/bin/bash", homeDirectory: home).map(\.lastPathComponent)
+                == [".profile", ".bashrc"], "A created login file must not shadow one the user adds later.")
+        try Data().write(to: home.appendingPathComponent(".bash_login"))
+        #expect(ShellIntegration.startupFiles(preferredShellPath: "/bin/bash", homeDirectory: home).map(\.lastPathComponent)
+                == [".bash_login", ".bashrc"], "Creating .bash_profile would shadow an existing login file.")
+        try FileManager.default.removeItem(at: home.appendingPathComponent(".bash_login"))
+        try Data().write(to: home.appendingPathComponent(".profile"))
+        #expect(ShellIntegration.startupFiles(preferredShellPath: "/bin/bash", homeDirectory: home).map(\.lastPathComponent)
+                == [".profile", ".bashrc"], "Creating .bash_profile would shadow an existing login file.")
+        try Data().write(to: home.appendingPathComponent(".bash_profile"))
+        #expect(ShellIntegration.startupFiles(preferredShellPath: "/opt/homebrew/bin/bash", homeDirectory: home).map(\.lastPathComponent)
+                == [".bash_profile", ".bashrc"], "Bash reads the first existing login file.")
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: home.appendingPathComponent(".bash_profile").path)
+        #expect(ShellIntegration.startupFiles(preferredShellPath: "/bin/bash", homeDirectory: home).map(\.lastPathComponent)
+                == [".profile", ".bashrc"], "Bash skips a login file it cannot read.")
     }
 
     @Test
@@ -499,7 +532,7 @@ struct SetupAndShellIntegrationTests {
             into: initialContent,
             helperPath: installedHelperPath)
         #expect(
-            installedContent.contains("source '/Users/test/My Tools/.cwru-ovpn/cwru-ovpn.zsh'"),
+            installedContent.contains(". '/Users/test/My Tools/.cwru-ovpn/cwru-ovpn.zsh'"),
             "Shell integration should quote helper paths safely in shell rc files.")
 
         let removedContent = try ShellIntegration.removeBlock(from: installedContent)

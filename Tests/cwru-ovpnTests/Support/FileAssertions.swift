@@ -4,8 +4,20 @@ import Foundation
 @testable import cwru_ovpn
 
 func controllerLock(at file: URL) throws -> ControllerLock {
-    try ControllerLock(in: StateDirectory(directory: file.deletingLastPathComponent()),
-                       fileName: file.lastPathComponent)
+    try ControllerLock(in: StateDirectory(directory: file.deletingPathExtension()))
+}
+
+func whenLockReleased<T>(_ attempt: () throws -> T) throws -> T {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while true {
+        do {
+            return try attempt()
+        } catch ControllerLockError.busy where ContinuousClock.now < deadline {
+            usleep(10_000)
+        } catch SetupError.sessionActive where ContinuousClock.now < deadline {
+            usleep(10_000)
+        }
+    }
 }
 
 func assertInstallSource(path: String) throws {
@@ -53,4 +65,12 @@ func writeOwnedFixture(_ data: Data, in directory: URL, name: String) throws {
             userID: getuid(),
             groupID: getgid())
     }
+}
+
+func launchChannelPair() throws -> (LaunchChannel, LaunchChannel) {
+    var descriptors: [Int32] = [-1, -1]
+    guard socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    return (try LaunchChannel(fileDescriptor: descriptors[0]), try LaunchChannel(fileDescriptor: descriptors[1]))
 }

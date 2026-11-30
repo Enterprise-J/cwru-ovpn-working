@@ -1,54 +1,49 @@
 import Darwin
 import Foundation
 
-final class ChildProcess: @unchecked Sendable {
-    let processIdentifier: pid_t
-    private let lock = NSLock()
-    private let finished = DispatchGroup()
-    private var running = true
+enum ChildProcess {
+    static func launchUserInterface(arguments: [String], input: Int32? = nil) throws {
+        let identity = try userInterfaceIdentity()
+        try spawn(executablePath: LaunchdJob.launchctlPath,
+                  arguments: userInterfaceArguments(userID: identity.userID,
+                                                    executablePath: try ExecutionIdentity.currentExecutablePath(),
+                                                    arguments: arguments),
+                  sudoIdentity: identity,
+                  input: input)
+    }
 
-    private init(pid: pid_t) {
-        processIdentifier = pid
-        finished.enter()
-        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
-        source.setEventHandler { [self] in
-            lock.lock()
-            var status: Int32 = 0
-            while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-            running = false
-            lock.unlock()
-            finished.leave()
-            source.cancel()
-            source.setEventHandler(handler: nil)
+    private static func userInterfaceIdentity() throws -> ResolvedUserIdentity {
+        guard let identity = try ExecutionIdentity.validatedSudoUserIfAvailable(), identity.userID != 0 else {
+            throw VPNControllerError.operationFailed("The VPN user interface requires a logged-in macOS user.")
         }
-        source.activate()
+        return identity
     }
 
-    var isRunning: Bool { lock.withLock { running } }
-
-    func signal(_ number: Int32) {
-        lock.withLock { if running { _ = kill(processIdentifier, number) } }
+    static func userInterfaceArguments(userID: uid_t, executablePath: String, arguments: [String]) -> [String] {
+        ["asuser", String(userID), executablePath] + arguments
     }
 
-    func waitUntilExit() { finished.wait() }
-
-    static func launch(arguments: [String], standardOutput: FileHandle? = nil,
-                       input: Int32? = nil) throws -> ChildProcess {
-        let identity = try ExecutionIdentity.validatedSudoUserIfAvailable()
-        let executable = try ExecutionIdentity.currentExecutablePath()
+    private static func spawn(executablePath: String, arguments: [String],
+                              sudoIdentity: ResolvedUserIdentity?, input: Int32?) throws {
         let null = open("/dev/null", O_RDWR | O_CLOEXEC)
         guard null >= 0 else { throw FileIO.failure("Failed to open /dev/null", errno) }
         defer { close(null) }
-        return try ChildProcess(pid: CommandRunner.spawnProcessGroup(executablePath: executable, arguments: arguments,
-            environment: sanitizedPrivilegedEnvironment(sudoIdentity: identity), inputDescriptor: input,
-            outputDescriptor: standardOutput?.fileDescriptor ?? null, errorDescriptor: null))
+        let processIdentifier = try CommandRunner.spawnProcessGroup(executablePath: executablePath, arguments: arguments,
+            environment: sanitizedPrivilegedEnvironment(sudoIdentity: sudoIdentity), inputDescriptor: input,
+            outputDescriptor: null, errorDescriptor: null)
+        let exitSource = DispatchSource.makeProcessSource(identifier: processIdentifier, eventMask: .exit, queue: .global())
+        exitSource.setEventHandler {
+            var status: Int32 = 0
+            while waitpid(processIdentifier, &status, 0) < 0 && errno == EINTR {}
+            exitSource.cancel()
+            exitSource.setEventHandler(handler: nil)
+        }
+        exitSource.activate()
     }
 
     static func enterUserInterface() throws {
         if ExecutionIdentity.isPrivileged {
-            guard let identity = try ExecutionIdentity.validatedSudoUserIfAvailable(), identity.userID != 0 else {
-                throw VPNControllerError.operationFailed("The VPN user interface requires a logged-in macOS user.")
-            }
+            let identity = try userInterfaceIdentity()
             let path = try ExecutionIdentity.currentExecutablePath()
             let arguments = try CStringVector([path] + Array(CommandLine.arguments.dropFirst()))
             let environment = try CStringVector(["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=C", "LC_ALL=C",

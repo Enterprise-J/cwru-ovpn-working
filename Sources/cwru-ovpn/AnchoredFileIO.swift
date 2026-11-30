@@ -26,6 +26,10 @@ enum AnchoredFileIO {
             defer { close(directoryFD) }
 
             if created {
+                var info = stat()
+                guard fstat(directoryFD, &info) == 0, info.st_uid == geteuid() else {
+                    throw FileIO.posixError(EPERM, "Refusing to adopt \(directory.path): it was replaced after creation.")
+                }
                 try own(directoryFD, context: directory.path, userID: userID, groupID: groupID, mode: mode ?? 0o755)
             }
             try validateDirectory(fileDescriptor: directoryFD,
@@ -173,7 +177,8 @@ enum AnchoredFileIO {
                                      userID: uid_t,
                                      groupID: gid_t,
                                      maximumBytes: Int,
-                                     mode: mode_t = 0o600) throws -> Data? {
+                                     mode: mode_t = 0o600,
+                                     keepingTail: Bool = false) throws -> Data? {
         try validateComponent(name)
         guard let fileFD = try openIfPresent(in: directoryFD, name: name) else {
             return nil
@@ -185,8 +190,14 @@ enum AnchoredFileIO {
                                                   expectedGroupID: groupID,
                                                   expectedMode: mode,
                                                   allowUnlinked: true)
-        guard info.st_size <= maximumBytes else {
-            throw FileIO.posixError(EFBIG, "Refusing to read \(name): file exceeds \(maximumBytes) bytes.")
+        if info.st_size > maximumBytes {
+            guard keepingTail else {
+                throw FileIO.posixError(EFBIG, "Refusing to read \(name): file exceeds \(maximumBytes) bytes.")
+            }
+            let offset = info.st_size - off_t(maximumBytes)
+            guard lseek(fileFD, offset, SEEK_SET) == offset else {
+                throw FileIO.failure("Failed to position \(name)", errno)
+            }
         }
         return try FileIO.readAll(from: fileFD, maximumBytes: maximumBytes)
     }
@@ -368,7 +379,7 @@ enum AnchoredFileIO {
         return fileFD
     }
 
-    private static func syncDirectory(_ directoryFD: Int32, holding name: String) throws {
+    static func syncDirectory(_ directoryFD: Int32, holding name: String) throws {
         guard fsync(directoryFD) == 0 else {
             throw FileIO.failure("Failed to sync the directory holding \(name)", errno)
         }
@@ -396,6 +407,7 @@ enum AnchoredFileIO {
             throw FileIO.posixError(EPERM, "Refusing to use \(path): expected owner uid \(userID) and gid \(groupID), found uid \(info.st_uid) and gid \(info.st_gid).")
         }
         guard info.st_mode & 0o022 == 0 else { throw FileIO.posixError(EPERM, "Refusing a writable directory at \(path).") }
+        try FileIO.assertNoModifyingACL(acl_get_fd_np(fileDescriptor, ACL_TYPE_EXTENDED), path: path)
         if let mode, mode_t(info.st_mode & 0o7777) != mode {
             throw FileIO.posixError(EPERM, "Refusing to use \(path): expected mode \(FileIO.octal(mode)), found mode \(FileIO.octal(info.st_mode)).")
         }

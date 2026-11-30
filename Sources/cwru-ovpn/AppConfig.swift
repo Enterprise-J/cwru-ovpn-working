@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-enum AppVerbosity: String {
+enum AppVerbosity: String, Codable {
     case silent
     case daily
     case debug
@@ -31,6 +31,10 @@ enum AppTunnelMode: String, Codable, CaseIterable {
         }
     }
 
+    var opposite: AppTunnelMode {
+        self == .split ? .full : .split
+    }
+
     var modeDescription: String {
         switch self {
         case .split:
@@ -41,7 +45,7 @@ enum AppTunnelMode: String, Codable, CaseIterable {
     }
 }
 
-enum WebAuthSessionMode: String, Decodable {
+enum WebAuthSessionMode: String, Codable {
     case ephemeral = "system"
     case shared = "systemShared"
 }
@@ -99,7 +103,7 @@ func rejectUnknownJSONKeys<K: CodingKey & CaseIterable>(
     }
 }
 
-struct AppConfig: Decodable {
+struct AppConfig: Codable, Equatable {
     private static let maxDNSBootstrapServerCount = 16
     private static let maxConfigFileBytes = 64 * 1024
 
@@ -118,18 +122,14 @@ struct AppConfig: Decodable {
     )
 
     var effectiveDNSBootstrapServers: [String] {
-        (dnsBootstrapServers ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.uniqued()
+        dnsBootstrapServers ?? []
     }
 
-    static func load(explicitConfigPath: String?,
-                     homeConfigFile: URL = RuntimePaths.homeConfigFile) throws -> AppConfig {
-        try resolve(explicitConfigPath: explicitConfigPath, homeConfigFile: homeConfigFile).configuration
-    }
-
-    static func resolve(explicitConfigPath: String?, homeConfigFile: URL = RuntimePaths.homeConfigFile) throws -> (url: URL?, configuration: AppConfig) {
-        let url = explicitConfigPath.map { URL(fileURLWithPath: expandUserPath($0)).standardized } ?? homeConfigFile.standardized
+    static func resolve(explicitConfigPath: String?, homeConfigFile: URL? = nil) throws -> (url: URL?, configuration: AppConfig) {
+        let installedConfigFile = try RuntimePaths.homeConfigFile.standardized
+        let url = explicitConfigPath.map { URL(fileURLWithPath: expandUserPath($0)).standardized } ?? homeConfigFile?.standardized ?? installedConfigFile
         do {
-            if url == RuntimePaths.homeConfigFile.standardized {
+            if url == installedConfigFile {
                 guard let data = try RuntimePaths.readHomeStateFile(name: url.lastPathComponent, maximumBytes: maxConfigFileBytes) else {
                     if explicitConfigPath != nil { throw POSIXError(.ENOENT) }
                     return (nil, defaults)
@@ -139,13 +139,11 @@ struct AppConfig: Decodable {
             return (url, try decode(from: url))
         } catch let error as POSIXError where error.code == .ENOENT && explicitConfigPath == nil {
             return (nil, defaults)
-        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) && explicitConfigPath == nil {
-            return (nil, defaults)
         }
     }
 
-    static func approvedProfilePath(homeProfileFile: URL = RuntimePaths.homeProfileFile) throws -> String {
-        let profilePath = homeProfileFile.standardized.path
+    static func approvedProfilePath(homeProfileFile: URL? = nil) throws -> String {
+        let profilePath = try (homeProfileFile ?? RuntimePaths.homeProfileFile).standardized.path
         guard FileManager.default.fileExists(atPath: profilePath) else {
             throw CLIError.missingProfile
         }
@@ -174,11 +172,8 @@ struct AppConfig: Decodable {
             if dnsBootstrapServers.count > Self.maxDNSBootstrapServerCount {
                 return "dnsBootstrapServers contains \(dnsBootstrapServers.count) entries. The maximum is \(Self.maxDNSBootstrapServerCount)."
             }
-            for server in dnsBootstrapServers {
-                let trimmed = server.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty || !NetworkValidation.isValidIPAddress(trimmed) {
-                    return "Invalid dnsBootstrapServer '\(server)'. Expected an IP address."
-                }
+            for server in dnsBootstrapServers where !NetworkValidation.isValidIPAddress(server) {
+                return "Invalid dnsBootstrapServer '\(server)'. Expected an IP address."
             }
         }
 
@@ -216,7 +211,9 @@ struct AppConfig: Decodable {
         preventSleep = try container.decodeIfPresent(Bool.self, forKey: .preventSleep) ?? Self.defaults.preventSleep
         webAuthSessionMode = try container.decodeIfPresent(WebAuthSessionMode.self,
                                                        forKey: .webAuthSessionMode) ?? Self.defaults.webAuthSessionMode
-        dnsBootstrapServers = try container.decodeIfPresent([String].self, forKey: .dnsBootstrapServers)
+        dnsBootstrapServers = try container.decodeIfPresent([String].self, forKey: .dnsBootstrapServers)?
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .uniqued()
         if let problem = validationError() {
             throw AppConfigError.invalidConfiguration(problem)
         }

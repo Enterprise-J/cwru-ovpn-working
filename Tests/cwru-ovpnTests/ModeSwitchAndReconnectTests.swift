@@ -57,77 +57,6 @@ struct ModeSwitchAndReconnectTests {
     }
 
     @Test
-    func managedReconnectTunnelMode() throws {
-        var session = makeSessionState(
-            pid: 1005,
-            profilePath: "/tmp/profile.ovpn",
-            configFilePath: "/tmp/config.json",
-            physicalGateway: "192.168.1.1",
-            physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
-            originalDNSServers: ["1.1.1.1"],
-            originalSearchDomains: ["home"],
-            originalIPv6Mode: "Automatic",
-            tunnelName: "utun7",
-            tunnelMode: .full,
-            cleanupNeeded: true
-        )
-
-        #expect(
-            VPNController.managedReconnectTunnelMode(
-                persistedState: session,
-                controllerPID: 1005,
-                controllerExecutablePath: session.executablePath,
-                controllerStartTime: session.processStartTime,
-                currentMode: .full) == .full,
-            "Managed reconnect should keep the current mode when no switch is pending.")
-
-        session.modeRequest = ModeRequest(id: UUID(), mode: .split)
-        #expect(
-            VPNController.managedReconnectTunnelMode(
-                persistedState: session,
-                controllerPID: 1005,
-                controllerExecutablePath: session.executablePath,
-                controllerStartTime: session.processStartTime,
-                currentMode: .full) == .split,
-            "Managed reconnect should honor a pending user mode request.")
-        #expect(
-            VPNController.managedReconnectTunnelMode(
-                persistedState: session,
-                controllerPID: 1006,
-                controllerExecutablePath: session.executablePath,
-                controllerStartTime: session.processStartTime,
-                currentMode: .full) == .full,
-            "Managed reconnect must ignore persisted state owned by another controller.")
-        #expect(
-            VPNController.managedReconnectTunnelMode(
-                persistedState: session,
-                controllerPID: session.pid,
-                controllerExecutablePath: "/tmp/different-cwru-ovpn",
-                controllerStartTime: session.processStartTime,
-                currentMode: .full) == .full,
-            "Managed reconnect must ignore persisted state with a different executable identity.")
-        #expect(
-            VPNController.managedReconnectTunnelMode(
-                persistedState: session,
-                controllerPID: session.pid,
-                controllerExecutablePath: session.executablePath,
-                controllerStartTime: ProcessStartTime(
-                    seconds: 2,
-                    microseconds: 0),
-                currentMode: .full) == .full,
-            "Managed reconnect must ignore persisted state with a different process start time.")
-        #expect(
-            VPNController.managedReconnectTunnelMode(
-                persistedState: nil,
-                controllerPID: 1005,
-                controllerExecutablePath: session.executablePath,
-                controllerStartTime: session.processStartTime,
-                currentMode: .split) == .split,
-            "Managed reconnect should keep the current mode when no state is persisted.")
-    }
-
-    @Test
     func modeSwitchWaitState() throws {
         var failedSession = makeSessionState(
             pid: 1004,
@@ -135,7 +64,6 @@ struct ModeSwitchAndReconnectTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -144,7 +72,7 @@ struct ModeSwitchAndReconnectTests {
             cleanupNeeded: true
         )
         failedSession.diagnosticDetail =
-            "Mode switch to full-tunnel failed: Failed to secure full-tunnel IPv6 traffic."
+            "The switch to full-tunnel mode failed: Failed to secure full-tunnel IPv6 traffic."
 
         let request = ModeRequest(id: UUID(), mode: .full)
         failedSession.modeRequest = request
@@ -217,6 +145,31 @@ struct ModeSwitchAndReconnectTests {
             "Successful connection logs should not trigger transport recovery.")
     }
 
+    @Test
+    func matchedLogFormatsComeFromThePinnedCore() throws {
+        let core = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["OPENVPN3_DIR"]))
+            .appendingPathComponent("openvpn")
+        let formats = [
+            ("apple/maclife.hpp", #"OPENVPN_LOG("MacLifeCycle NET_IFACE ""#),
+            ("apple/maclife.hpp", #"OPENVPN_LOG("MacLifeCycle NET_STATE ""#),
+            ("apple/maclife.hpp", #"OPENVPN_LOG("MacLifeCycle ACTION "#),
+            ("client/cliopt.hpp", "client_lifecycle.reset(new MacLifeCycle)"),
+            ("transport/udplink.hpp", #"OPENVPN_LOG_UDPLINK_ERROR("UDP send exception: ""#),
+            ("client/cliproto.hpp", #"OPENVPN_LOG("Transport Error: ""#),
+            ("transport/client/udpcli.hpp", #""UDP connect error on '""#),
+            ("transport/client/tcpcli.hpp", #"" connect error on '""#),
+            ("tun/mac/gw.hpp", "OPENVPN_EXCEPTION(route_gateway_error)"),
+        ]
+        for (file, format) in formats {
+            let source = try String(contentsOf: core.appendingPathComponent(file), encoding: .utf8)
+            #expect(source.contains(format), "Recovery matches \(format) from \(file), which the pinned OpenVPN 3 core no longer emits.")
+        }
+        let bridge = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/COpenVPN3/ovpncli.cpp")
+        #expect(try String(contentsOf: bridge, encoding: .utf8).contains("#define OPENVPN_DEBUG_UDPLINK 2"),
+                "UDP send exceptions are logged only when UDP link debugging is enabled.")
+    }
+
     @Test(arguments: ["TCPv4", "TCPv6", "UDP"])
     func localConnectFailuresExcludeRemoteAndAuthenticationFailures(protocolName: String) {
         let prefix = "Transport Error: \(protocolName) connect error on 'us-cmh.gw.openvpn.com:443' (207.182.159.133:443): "
@@ -285,7 +238,7 @@ struct ModeSwitchAndReconnectTests {
         let asleep = evaluate(fourth.window, 21, isSystemAsleep: true)
         #expect(
             asleep.action != .restart,
-            "A sleeping system must never escalate to a managed reconnect: it starts a successor process that has no auth token, so the gateway answers with WEB_AUTH and the sign-in window is queued for a user session that is not being serviced."
+            "A sleeping system must never escalate to a managed reconnect: it starts a replacement controller that has no auth token, so the gateway answers with WEB_AUTH and the sign-in window is queued for a user session that is not being serviced."
         )
         #expect(
             asleep.action == .reconnect && asleep.window.count == fifth.window.count,
@@ -295,7 +248,6 @@ struct ModeSwitchAndReconnectTests {
 
     @Test
     func deadlinePoliciesSurviveSystemSleepWithoutExtendingAuthentication() {
-
         let now = ContinuousClock.now
         var authentication = WebAuthRecovery()
         let firstDeadline = authentication.begin(info: "", now: now)
@@ -560,6 +512,16 @@ struct ModeSwitchAndReconnectTests {
                 diagnosticDetail: nil,
                 detail: degradedDetail),
             "A reachability result must not overwrite an active OpenVPN reconnect event.")
+        #expect(
+            !VPNController.reachabilityDegradationStateNeedsUpdate(
+                health: .networkSettling,
+                diagnosticDetail: nil,
+                detail: degradedDetail),
+            "A data-path failure while the physical network settles is expected and must not replace that state.")
+        #expect(
+            TransportRecoveryState.allCases.sorted { $0.precedence < $1.precedence }
+                == [.stabilizing, .hostPathDegraded, .networkSettling, .reconnecting],
+            "A native reconnect outranks physical settling, which outranks a degraded data path.")
 
         var logWindow = VPNController.ReconnectLifecycleEventLogWindow(
             startedAt: nil, eventNames: [])
@@ -628,7 +590,6 @@ struct ModeSwitchAndReconnectTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Automatic",
@@ -670,7 +631,7 @@ struct ModeSwitchAndReconnectTests {
         var session = makeSessionState(
             pid: getpid(), profilePath: "/tmp/profile.ovpn", configFilePath: nil,
             physicalGateway: "192.168.1.1", physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi", originalDNSServers: [], originalSearchDomains: [],
+            originalDNSServers: [], originalSearchDomains: [],
             originalIPv6Mode: "Automatic", tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         session.executablePath = try ExecutionIdentity.currentExecutablePath()
         session.processStartTime = try #require(processStartTime(getpid()))

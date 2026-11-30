@@ -38,7 +38,7 @@ struct ResolverAndDNSTests {
         let policy = CampusNetworkPolicy(ipv4Routes: [], dnsDomains: ["case.edu"], dnsServers: ["129.22.4.32"])
         var state = makeSessionState(
             pid: 1120, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: ["1.1.1.1"], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         state.appliedScopedDNSDomains = ["case.edu"]
@@ -84,7 +84,7 @@ struct ResolverAndDNSTests {
             remoteHostRouteLedger: RemoteHostRouteLedger(store: StateDirectory(directory: directory)))
         var state = makeSessionState(
             pid: 1121, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         state.appliedScopedDNSDomains = ["case.edu"]
@@ -96,10 +96,10 @@ struct ResolverAndDNSTests {
         let check = manager.resolverFilesHealthCheck(using: state)
         #expect(check.status == .fail && check.detail.contains("invalid: case.edu"))
         #expect(throws: (any Error).self) {
-            _ = try manager.installResolverFiles(forDomains: ["case.edu"], nameServers: policy.dnsServers)
+            try manager.installResolverFiles(forDomains: ["case.edu"], nameServers: policy.dnsServers)
         }
         #expect(throws: (any Error).self) {
-            _ = try manager.repairResolverFiles(using: state)
+            try manager.repairResolverFiles(using: state)
         }
         #expect(system.recordedCommands.isEmpty)
         #expect(try Data(contentsOf: file) == data)
@@ -117,7 +117,7 @@ struct ResolverAndDNSTests {
         }), resolverDirectory: blockedDirectory)
         var state = makeSessionState(
             pid: 1122, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         state.appliedScopedDNSDomains = ["case.edu"]
@@ -126,7 +126,7 @@ struct ResolverAndDNSTests {
         #expect(check.detail.contains("unavailable: case.edu"))
         #expect(!check.detail.contains("missing:"))
         #expect(throws: (any Error).self) {
-            _ = try manager.installResolverFiles(forDomains: ["case.edu"], nameServers: policy.dnsServers)
+            try manager.installResolverFiles(forDomains: ["case.edu"], nameServers: policy.dnsServers)
         }
         #expect(try Data(contentsOf: blockedDirectory) == Data("occupied".utf8))
     }
@@ -146,7 +146,7 @@ struct ResolverAndDNSTests {
             }), resolverDirectory: blockedDirectory)
         var state = makeSessionState(
             pid: 1123, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         state.appliedScopedDNSDomains = []
@@ -167,7 +167,7 @@ struct ResolverAndDNSTests {
         }), resolverDirectory: directory)
         var state = makeSessionState(
             pid: 1124, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: [], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         state.appliedScopedDNSDomains = ["case.edu"]
@@ -236,7 +236,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -329,7 +328,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -395,7 +393,7 @@ struct ResolverAndDNSTests {
                 #expect(
                     !completeCWRUChecks.contains { $0.name == "cwru-routes" },
                     "Split health should not warn when fixed CWRU route coverage is complete.")
-                _ = try manager.monitorSplitTunnel(using: session)
+                _ = try withSessionStore { try manager.monitorTunnel(using: &session, persistPreparedState: persistPreparedState) }
             }()
 
             #expect(
@@ -586,7 +584,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -612,7 +609,7 @@ struct ResolverAndDNSTests {
 
             try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
                 let cleanupSucceeded = try RouteManager(campusPolicy: configuration).cleanup(
-                    using: session)
+                    using: session, persist: persistPreparedState)
                 #expect(
                     cleanupSucceeded,
                     "Cleanup should validate healthy after removing stale managed resolvers from incomplete state."
@@ -640,7 +637,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -658,7 +654,7 @@ struct ResolverAndDNSTests {
             ipv6Mode: "Automatic",
             tunnelInterfaces: ["utun7"])
         let cleanupHealthy = try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
-            try RouteManager(campusPolicy: configuration).cleanup(using: session)
+            try RouteManager(campusPolicy: configuration).cleanup(using: session, persist: persistPreparedState)
         }
         #expect(cleanupHealthy, "Cleanup should validate healthy once the captured DNS is back.")
         #expect(
@@ -681,7 +677,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -698,7 +693,7 @@ struct ResolverAndDNSTests {
             ipv6Mode: "Automatic",
             tunnelInterfaces: ["utun7"])
         let cleanupHealthy = try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
-            try RouteManager(campusPolicy: configuration).cleanup(using: session)
+            try RouteManager(campusPolicy: configuration).cleanup(using: session, persist: persistPreparedState)
         }
         #expect(cleanupHealthy, "Cleanup should validate healthy when the physical DNS never changed.")
         #expect(
@@ -720,7 +715,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -742,7 +736,7 @@ struct ResolverAndDNSTests {
 
         do {
             try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
-                _ = try RouteManager(campusPolicy: configuration).cleanup(using: session)
+                _ = try RouteManager(campusPolicy: configuration).cleanup(using: session, persist: persistPreparedState)
             }
             try #require(
                 Bool(false),
@@ -776,8 +770,8 @@ struct ResolverAndDNSTests {
             let captured = try RouteManager(campusPolicy: configuration)
                 .serviceStore.activeService(for: "en0")
             #expect(
-                captured?.serviceName == "Wi-Fi",
-                "Physical DNS capture should resolve the active macOS network service name.")
+                captured?.serviceID == "service-en0",
+                "Physical DNS capture should resolve the active macOS network service.")
             #expect(
                 captured?.dnsServers == ["1.1.1.1"],
                 "Physical DNS capture should read the original DNS servers.")
@@ -802,7 +796,7 @@ struct ResolverAndDNSTests {
             let captured = try RouteManager(campusPolicy: configuration)
                 .serviceStore.activeService(for: "en7")
             #expect(
-                captured?.serviceName == "USB 10/100/1000 LAN",
+                captured?.serviceID != nil,
                 "Physical DNS capture should work for non-Wi-Fi network services.")
             #expect(
                 captured?.dnsServers == ["9.9.9.9"],
@@ -811,8 +805,6 @@ struct ResolverAndDNSTests {
                 captured?.searchDomains == ["lan"],
                 "Physical DNS capture should read search domains from the active wired service.")
         }
-
-
 
         let vlanSystem = MockSystem(
             serviceName: "VLAN",
@@ -837,7 +829,6 @@ struct ResolverAndDNSTests {
         let service = MockSystem(serviceName: "-Lab Wi-Fi", physicalGateway: "192.0.2.1", physicalInterface: "en0",
                                  physicalDNSServers: [], physicalSearchDomains: [], ipv6Mode: "Automatic", tunnelInterfaces: [])
         let config = try #require(try service.activeService(for: "en0"))
-        #expect(config.serviceName == "-Lab Wi-Fi")
         #expect(config.serviceID == "service-en0")
         #expect(try service.configuration(serviceID: config.serviceID, kind: .ipv6).enabled == true)
     }
@@ -930,7 +921,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["172.19.248.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Automatic",
@@ -1038,7 +1028,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1093,7 +1082,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1148,7 +1136,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: [],
             originalSearchDomains: [],
             originalDefaultSearchDomains: ["case.edu"],
@@ -1176,7 +1163,6 @@ struct ResolverAndDNSTests {
                     using: &session, persistPreparedState: persistPreparedState)
             }
         }
-
     }
 
     @Test
@@ -1196,7 +1182,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1225,29 +1210,80 @@ struct ResolverAndDNSTests {
                     using: &session, persistPreparedState: persistPreparedState)
             }
         }
+    }
 
+    @Test
+    func fullTunnelAcceptsTheSystemsInterfaceScopedResolver() throws {
+        let policy = CampusNetworkPolicy(ipv4Routes: ["129.22.0.0/16"], dnsDomains: ["case.edu"], dnsServers: ["129.22.4.32"])
+        let state = makeSessionState(pid: 1032, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
+            originalDNSServers: ["192.168.1.1"], originalSearchDomains: [], originalIPv6Mode: "Automatic",
+            tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
+        let system = MockSystem(serviceName: "Wi-Fi", physicalGateway: "192.168.1.1", physicalInterface: "en0",
+                                physicalDNSServers: ["192.168.1.1"], physicalSearchDomains: [], ipv6Mode: "Automatic",
+                                activeDefaultDNSServers: ["129.22.4.32"], activeDefaultSearchDomains: [],
+                                tunnelInterfaces: ["utun7"],
+                                initialRoutes: [
+                                    MockSystem.RouteRecord(destination: "0.0.0.0/1", gateway: "link#20", interfaceName: "utun7"),
+                                    MockSystem.RouteRecord(destination: "128.0.0.0/1", gateway: "link#20", interfaceName: "utun7"),
+                                    MockSystem.RouteRecord(destination: "192.168.1.0/24", gateway: "link#4", interfaceName: "en0", flags: "UCS"),
+                                ])
+        try CommandRunner.withCommandHandler(system: system, system.handle) { () throws -> Void in
+            let manager = RouteManager(campusPolicy: policy)
+            try manager.installResolverFiles(forDomains: manager.fullTunnelScopedDNSDomains(), nameServers: ["129.22.4.32"])
+            try manager.waitForFullDNSPublication(using: state, expectedServers: ["129.22.4.32"])
+            system.scopedResolvers = [("en0", ["129.22.4.32"]), ("utun7", ["129.22.4.32"])]
+            #expect(try manager.fullDNSPublication(using: state, expectedServers: ["129.22.4.32"]) == .matches,
+                    "macOS publishes an en0-scoped resolver for the physical service; only interface-bound queries use it.")
+            system.scopedResolvers = [("en0", ["192.168.1.53"])]
+            #expect(try manager.fullDNSPublication(using: state, expectedServers: ["129.22.4.32"]) == .mismatched,
+                    "A published resolver whose server is outside the tunnel must still fail the full-tunnel check.")
+        }
+    }
+
+    @Test
+    func deletedNetworkServiceRetiresItsRecoveryRecord() throws {
+        var state = makeSessionState(pid: 1031, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
+            physicalGateway: "192.168.1.1", physicalInterface: "en5",
+            originalDNSServers: ["1.1.1.1"], originalSearchDomains: [], originalIPv6Mode: "Automatic",
+            tunnelName: "utun7", tunnelMode: .full, cleanupNeeded: true)
+        state.recordDNSOverride(servers: ["129.22.4.32"])
+        state.recordIPv6Override()
+        let system = MockSystem(serviceName: "Wi-Fi", physicalGateway: "192.168.1.1", physicalInterface: "en0",
+                                physicalDNSServers: ["1.1.1.1"], physicalSearchDomains: [], ipv6Mode: "Automatic", tunnelInterfaces: [])
+        let manager = RouteManager(serviceStore: system, commandRunner: CommandRunner(handler: system.handle))
+        try withSessionStore { () throws -> Void in
+            #expect(try !manager.restoreService(.dns, using: &state, persistPreparedState: persistPreparedState))
+            #expect(try !manager.restoreService(.ipv6, using: &state, persistPreparedState: persistPreparedState))
+        }
+        #expect(state.serviceMutations.isEmpty, "A deleted service cannot be restored, so its recovery record must not block recovery.")
+        #expect(system.recordedCommands.isEmpty)
     }
 
     @Test
     func physicalDNSRepairIsWriteFreeWhenHealthy() throws {
         var state = makeSessionState(pid: 1030, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: ["1.1.1.1"], originalSearchDomains: ["home"], originalIPv6Mode: "Automatic",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         let system = MockSystem(serviceName: "Wi-Fi", physicalGateway: "192.168.1.1", physicalInterface: "en0",
                                 physicalDNSServers: ["9.9.9.9"], physicalSearchDomains: [], ipv6Mode: "Automatic", tunnelInterfaces: [])
         let manager = RouteManager(serviceStore: system, commandRunner: CommandRunner(handler: system.handle))
-        #expect(try !manager.restoreService(.dns, using: state))
-        #expect(system.recordedCommands.isEmpty)
-        state.recordDNSOverride(servers: ["129.22.4.32"])
-        #expect(throws: RouteManagerError.self) { try manager.restoreService(.dns, using: state) }
-        #expect(system.recordedCommands.isEmpty)
-        let owned = MockSystem(serviceName: "Wi-Fi", physicalGateway: "192.168.1.1", physicalInterface: "en0",
-                               physicalDNSServers: ["129.22.4.32"], physicalSearchDomains: [], ipv6Mode: "Automatic", tunnelInterfaces: [])
-        let owner = RouteManager(serviceStore: owned, commandRunner: CommandRunner(handler: owned.handle))
-        #expect(try owner.restoreService(.dns, using: state))
-        #expect(try !owner.restoreService(.dns, using: state))
-        #expect(try owner.currentDNSSettings(using: state).searchDomains == ["home"])
+        try withSessionStore { () throws -> Void in
+            #expect(try !manager.restoreService(.dns, using: &state, persistPreparedState: persistPreparedState))
+            #expect(system.recordedCommands.isEmpty)
+            state.recordDNSOverride(servers: ["129.22.4.32"])
+            #expect(throws: RouteManagerError.self) { try manager.restoreService(.dns, using: &state, persistPreparedState: persistPreparedState) }
+            #expect(system.recordedCommands.isEmpty)
+            #expect(state.serviceMutations.count == 1, "A failed restoration must keep its recovery record.")
+            let owned = MockSystem(serviceName: "Wi-Fi", physicalGateway: "192.168.1.1", physicalInterface: "en0",
+                                   physicalDNSServers: ["129.22.4.32"], physicalSearchDomains: [], ipv6Mode: "Automatic", tunnelInterfaces: [])
+            let owner = RouteManager(serviceStore: owned, commandRunner: CommandRunner(handler: owned.handle))
+            #expect(try owner.restoreService(.dns, using: &state, persistPreparedState: persistPreparedState))
+            #expect(state.serviceMutations.isEmpty, "A completed restoration must retire its recovery record.")
+            #expect(try SessionState.load(from: #require(TestDependencies.sessionStore))?.serviceMutations.isEmpty == true)
+            #expect(try owner.currentDNSSettings(using: state).searchDomains == ["home"])
+        }
     }
 
     @Test
@@ -1267,7 +1303,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1303,7 +1338,7 @@ struct ResolverAndDNSTests {
                 resolverDirectory: resolverDirectory)
             try FileManager.default.createDirectory(
                 at: resolverDirectory, withIntermediateDirectories: true)
-            _ = try manager.applyFullTunnelDNSConfiguration(using: &session, persistPreparedState: { _ in })
+            try manager.applyFullTunnelDNSConfiguration(using: &session, persistPreparedState: { _ in })
 
             let caseResolver = testResolverFileURL(for: "case.edu")
             #expect(
@@ -1347,7 +1382,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1413,7 +1447,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1489,7 +1522,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1553,17 +1585,16 @@ struct ResolverAndDNSTests {
         let manager = RouteManager(serviceStore: TestDependencies.networkServices, commandRunner: CommandRunner(handler: { _ in
             CommandResult(exitCode: 1, stdout: "", stderr: "inspection unavailable")
         }))
-        let session = makeSessionState(
+        var session = makeSessionState(
             pid: Int32.max - 18, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
             physicalGateway: "192.168.1.1", physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi", originalDNSServers: ["1.1.1.1"],
+            originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: [], originalIPv6Mode: "Automatic", tunnelName: "utun7",
             tunnelMode: .split, cleanupNeeded: true)
         #expect(throws: (any Error).self) {
-            _ = try manager.repairActiveDefaultResolverIsolation(using: session)
+            try manager.repairActiveDefaultResolverIsolation(using: &session, persistPreparedState: persistPreparedState)
         }
     }
-
 
     @Test
     func vpnDNSWithdrawalWaitsForPublicationBeforeReturning() throws {
@@ -1578,7 +1609,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1590,6 +1620,7 @@ struct ResolverAndDNSTests {
         session.appliedScopedDNSDomains = ["case.edu"]
 
         for publicationDelayReads in [Int?.some(2), nil] {
+            var withdrawing = session
             let mockSystem = MockSystem(
                 serviceName: "Wi-Fi",
                 physicalGateway: "192.168.1.1",
@@ -1607,7 +1638,7 @@ struct ResolverAndDNSTests {
                     at: manager.resolverDirectory, withIntermediateDirectories: true)
                 try scopedResolverContents(domain: "case.edu", nameServer: "129.22.4.32").write(
                     to: ResolverPaths.fileURL(for: "case.edu", in: manager.resolverDirectory), atomically: true, encoding: .utf8)
-                let published = try manager.withdrawVPNDNS(using: session)
+                let published = try manager.withdrawVPNDNS(using: &withdrawing, persistPreparedState: persistPreparedState)
                 #expect(!FileManager.default.fileExists(atPath: ResolverPaths.fileURL(for: "case.edu", in: manager.resolverDirectory).path))
                 return published
             }
@@ -1636,7 +1667,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1669,7 +1699,7 @@ struct ResolverAndDNSTests {
             try scopedResolverContents(domain: "case.edu", nameServer: "129.22.4.32").write(
                 to: ResolverPaths.fileURL(for: "case.edu", in: manager.resolverDirectory), atomically: true, encoding: .utf8)
             mockSystem.releaseTunnelInterface(named: "utun7")
-            return try manager.cleanup(using: session)
+            return try manager.cleanup(using: session, persist: persistPreparedState)
         }
         #expect(healthy)
         let commands = mockSystem.recordedCommands
@@ -1690,7 +1720,6 @@ struct ResolverAndDNSTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1706,12 +1735,11 @@ struct ResolverAndDNSTests {
             ipv6Mode: "Automatic",
             tunnelInterfaces: ["utun7"])
         let quietHealthy = try CommandRunner.withCommandHandler(system: quietSystem, quietSystem.handle) {
-            try RouteManager(campusPolicy: configuration).cleanup(using: quietSession)
+            try RouteManager(campusPolicy: configuration).cleanup(using: quietSession, persist: persistPreparedState)
         }
         #expect(quietHealthy)
         #expect(!quietSystem.recordedCommands.contains {
             $0.contains("networksetup -set") || $0.contains("-flushcache") || $0.contains("-HUP")
         })
     }
-
 }

@@ -20,7 +20,8 @@ extension RouteManager {
                         return nil
                     }
                     let scope = entry.isInterfaceScoped ? ", scoped" : ""
-                    return "\(entry.interfaceName)(\(entry.gateway)\(scope))"
+                    let disposition = entry.blocksTraffic ? ", blocked" : ""
+                    return "\(entry.interfaceName)(\(entry.gateway)\(scope)\(disposition))"
                 }
                 return "\(requiredRoute.routeString)=\(interfaces.isEmpty ? "absent" : interfaces.joined(separator: ","))"
             }.joined(separator: ", ")
@@ -79,12 +80,13 @@ extension RouteManager {
                                            serverRouteIsSafe: serverRouteIsSafe,
                                            safeOnLinkHosts: safeOnLinkHosts)
         return entries.compactMap { entry in
-            guard entry.interfaceName != tunnelName,
-                  let route = IPRoute.canonicalIPv4(entry.destination),
-                  !fullTunnelPublicIPv4RouteIsAllowed(route, entry: entry, context: context) else {
+            guard entry.interfaceName != tunnelName else {
                 return nil
             }
-            return route.routeString
+            guard let route = IPRoute.canonicalIPv4(entry.destination) else {
+                return entry.destination == "default" ? nil : entry.destination
+            }
+            return fullTunnelPublicIPv4RouteIsAllowed(route, entry: entry, context: context) ? nil : route.routeString
         }
     }
 
@@ -177,14 +179,15 @@ extension RouteManager {
 
     private func ipv4DefaultHalfRoutesAreCovered(tunnelName: String, in entries: [RouteEntry]) -> Bool {
         let coveredRoutes = entries.compactMap { entry -> CanonicalIPv4Route? in
-            !entry.isInterfaceScoped && entry.interfaceName == tunnelName
+            !entry.isInterfaceScoped && !entry.blocksTraffic && entry.interfaceName == tunnelName
                 ? IPRoute.canonicalIPv4(entry.destination) : nil
         }
         return Self.ipv4DefaultHalfRoutes.allSatisfy(coveredRoutes.contains)
     }
 
     static func ipv4RouteTouchesPublicUnicast(_ route: CanonicalIPv4Route) -> Bool {
-        !nonPublicIPv4Routes.contains { IPRoute.ipv4Route($0, contains: route) }
+        globallyReachableSpecialIPv4Routes.contains { IPRoute.ipv4Route(route, contains: $0) }
+            || !nonPublicIPv4Routes.contains { IPRoute.ipv4Route($0, contains: route) }
     }
 
     static func ipv6RouteTouchesPublicGlobalUnicast(_ route: CanonicalIPv6Route) -> Bool {

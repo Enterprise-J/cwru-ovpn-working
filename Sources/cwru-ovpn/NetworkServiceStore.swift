@@ -76,6 +76,7 @@ struct ServiceMutation: Codable {
 }
 
 protocol NetworkServiceStore {
+    func primaryInterface() throws -> String?
     func activeService(for interface: String) throws -> PhysicalServiceConfiguration?
     func configuration(serviceID: String, kind: ServiceProtocol) throws -> ProtocolConfiguration
     func replace(serviceID: String, kind: ServiceProtocol, expected: ProtocolConfiguration,
@@ -84,6 +85,8 @@ protocol NetworkServiceStore {
 }
 
 struct SystemNetworkServiceStore: NetworkServiceStore {
+    private static let preferencesLockTimeout: Duration = .seconds(2)
+
     private func preferences() throws -> SCPreferences {
         guard let preferences = SCPreferencesCreate(nil, AppIdentity.executableName as CFString, nil) else { throw failure("Open network preferences") }
         return preferences
@@ -98,6 +101,12 @@ struct SystemNetworkServiceStore: NetworkServiceStore {
     private func store() throws -> SCDynamicStore {
         guard let store = SCDynamicStoreCreate(nil, AppIdentity.executableName as CFString, nil, nil) else { throw failure("Open network dynamic store") }
         return store
+    }
+
+    func primaryInterface() throws -> String? {
+        let global = SCDynamicStoreKeyCreateNetworkGlobalEntity(nil, kSCDynamicStoreDomainState, kSCEntNetIPv4)
+        let values = SCDynamicStoreCopyValue(try store(), global) as? [String: Any]
+        return values?[kSCDynamicStorePropNetPrimaryInterface as String] as? String
     }
 
     func activeService(for interface: String) throws -> PhysicalServiceConfiguration? {
@@ -119,13 +128,12 @@ struct SystemNetworkServiceStore: NetworkServiceStore {
         }
         let preferred = candidates.first { SCNetworkServiceGetServiceID($0) as String? == primary }
         guard let service = preferred ?? (candidates.count == 1 ? candidates[0] : nil),
-              let id = SCNetworkServiceGetServiceID(service) as String?,
-              let name = SCNetworkServiceGetName(service) as String? else { return nil }
+              let id = SCNetworkServiceGetServiceID(service) as String? else { return nil }
         let dns = try read(service, .dns)
         let fields = try dns.fields()
         let ipv6 = try read(service, .ipv6)
         let mode = try ipv6.enabled == true ? ipv6.fields()?[kSCPropNetIPv6ConfigMethod as String] as? String : "Off"
-        return PhysicalServiceConfiguration(serviceID: id, serviceName: name,
+        return PhysicalServiceConfiguration(serviceID: id,
                                             dnsServers: fields?[kSCPropNetDNSServerAddresses as String] as? [String] ?? [],
                                             searchDomains: fields?[kSCPropNetDNSSearchDomains as String] as? [String] ?? [],
                                             ipv6Mode: mode)
@@ -142,7 +150,8 @@ struct SystemNetworkServiceStore: NetworkServiceStore {
             }
             var domains: [String] = []
             if let data = DHCPInfoGetOptionData(lease, 119) as Data? { domains = try Self.searchList(in: data) }
-            if let data = DHCPInfoGetOptionData(lease, 15) as Data?, let domain = String(data: data, encoding: .utf8), !domain.isEmpty {
+            if let data = DHCPInfoGetOptionData(lease, 15) as Data?, let domain = String(data: data.prefix { $0 != 0 }, encoding: .utf8),
+               !domain.isEmpty {
                 domains.append(domain)
             }
             return (servers, domains)
@@ -194,7 +203,8 @@ struct SystemNetworkServiceStore: NetworkServiceStore {
 
     private func service(in prefs: SCPreferences, id: String) throws -> SCNetworkService {
         guard let service = SCNetworkServiceCopy(prefs, id as CFString) else {
-            throw RouteManagerError.failedToInspectPhysicalDNS("Network service \(id) is unavailable.")
+            guard SCError() == kSCStatusNoKey else { throw failure("Open network service \(id)") }
+            throw RouteManagerError.networkServiceDeleted(id)
         }
         return service
     }
@@ -215,7 +225,11 @@ struct SystemNetworkServiceStore: NetworkServiceStore {
     func replace(serviceID: String, kind: ServiceProtocol, expected: ProtocolConfiguration,
                  desired: ProtocolConfiguration) throws {
         let prefs = try preferences()
-        guard SCPreferencesLock(prefs, false) else { throw failure("Lock network preferences") }
+        let lockDeadline = ContinuousClock.now + Self.preferencesLockTimeout
+        while !SCPreferencesLock(prefs, false) {
+            guard SCError() == kSCStatusPrefsBusy, ContinuousClock.now < lockDeadline else { throw failure("Lock network preferences") }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
         defer { SCPreferencesUnlock(prefs) }
         SCPreferencesSynchronize(prefs)
         let service = try service(in: prefs, id: serviceID)

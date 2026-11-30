@@ -33,9 +33,21 @@ struct OpenVPNProfile {
 
     private static let connectionBlockName = "connection"
 
+    let content: String
     let options: [Option]
 
+    init(data: Data) throws {
+        guard let content = String(data: data, encoding: .utf8) else {
+            throw OpenVPNProfileError.malformed("the profile is not UTF-8 text.")
+        }
+        try self.init(content: content)
+    }
+
     init(content: String) throws {
+        guard !content.utf8.contains(0) else {
+            throw OpenVPNProfileError.malformed("the profile contains a NUL byte.")
+        }
+        self.content = content
         options = try Self.entries(in: content, enumerator: cwru_ovpn_profile_enumerate_options).map { entry in
             switch entry.kind {
             case CWRU_OVPN_PROFILE_OPTION_ACCESS_SERVER_METADATA:
@@ -53,7 +65,7 @@ struct OpenVPNProfile {
         }
     }
 
-    static func connectContent(_ profileContent: String) throws -> String {
+    func connectContent() throws -> String {
         let filters = [
             "pull-filter ignore \"route ''\"",
             "pull-filter ignore \"route-ipv6 ''\"",
@@ -62,10 +74,14 @@ struct OpenVPNProfile {
             "pull-filter ignore block-ipv4",
             "pull-filter ignore block-ipv6",
         ]
-        try OpenVPNProfilePolicy.validate(OpenVPNProfile(content: profileContent))
-        let content = (filters + [profileContent]).joined(separator: "\n")
-        _ = try Self.entries(in: content, enumerator: cwru_ovpn_profile_enumerate_options)
-        return content
+        try OpenVPNProfilePolicy.validate(self)
+        let filtered = (filters + [content]).joined(separator: "\n")
+        var errorMessage: UnsafeMutablePointer<CChar>?
+        defer { cwru_ovpn_string_free(errorMessage) }
+        guard cwru_ovpn_profile_check_eligibility(filtered, &errorMessage) else {
+            throw OpenVPNProfileError.malformed(errorMessage.map { String(cString: $0) } ?? "OpenVPN 3 rejected the profile.")
+        }
+        return filtered
     }
 
     var firstRemoteHost: String? {

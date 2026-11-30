@@ -3,10 +3,10 @@ import Foundation
 
 enum Diagnostics {
     static func printLogs(tailCount: Int) throws {
-        print("Event log: \(RuntimePaths.eventLogFile.path)")
-
         let owner = try ExecutionIdentity.invokingUser()
-        let lines = try tailLines(from: RuntimePaths.eventLogFile, count: tailCount, userID: owner.userID, groupID: owner.groupID)
+        let eventLogFile = RuntimePaths.homeStateDirectory(of: owner).appendingPathComponent(EventLog.fileName)
+        print("Event log: \(eventLogFile.path)")
+        let lines = try tailLines(from: eventLogFile, count: tailCount, userID: owner.userID, groupID: owner.groupID)
         guard !lines.isEmpty else {
             print("No event log entries found.")
             return
@@ -22,36 +22,34 @@ enum Diagnostics {
             return try AnchoredFileIO.withDirectory(at: file.deletingLastPathComponent(), parentUserID: userID, parentGroupID: groupID,
                                                     userID: userID, groupID: groupID, createIfMissing: false) { directory in
                 guard let data = try AnchoredFileIO.readOwnedRegularFile(in: directory, name: file.lastPathComponent, userID: userID,
-                                                                         groupID: groupID, maximumBytes: EventLog.maximumBytes) else { return [] }
+                                                                         groupID: groupID, maximumBytes: EventLog.maximumBytes,
+                                                                         keepingTail: true) else { return [] }
                 return data.split(separator: 10).suffix(max(1, count)).map { String(decoding: $0, as: UTF8.self) }
             }
-        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return [] }
+        } catch let error as POSIXError where error.code == .ENOENT { return [] }
     }
 
     static func printDoctor() {
         let fileManager = FileManager.default
         let sessionLoadResult = SessionState.statusResult()
         let session = sessionLoadResult.loadedSession
-        let configURL = (try? AppConfig.resolve(explicitConfigPath: session?.configFilePath))?.url
         let sudoersPath = RuntimePaths.sudoersFile.path
-        do {
-            print("Executable: \(try ExecutionIdentity.currentExecutablePath())")
-        } catch {
-            print("Executable: unavailable (\(error.localizedDescription))")
-        }
+        print("Executable: \(describe { try ExecutionIdentity.currentExecutablePath() })")
         print("Version: \(AppIdentity.version)")
-        print("State directory: \(RuntimePaths.homeStateDirectory.path)")
-        print("Session state: \((ExecutionIdentity.isPrivileged ? RuntimePaths.privilegedStateDirectory : RuntimePaths.homeStateDirectory).appendingPathComponent(SessionState.fileName).path)")
-        print("Event log: \(RuntimePaths.eventLogFile.path)")
+        print("State directory: \(describe { try RuntimePaths.homeStateDirectory.path })")
+        print("Session state: \(describe { try (ExecutionIdentity.isPrivileged ? RuntimePaths.privilegedStateDirectory : RuntimePaths.homeStateDirectory).appendingPathComponent(SessionState.fileName).path })")
+        print("Event log: \(describe { try RuntimePaths.eventLogFile.path })")
         print(liveTunnelInterfacesLine())
-        print("Config file: \(configURL?.path ?? "not found")")
-        print("Profile file: \(RuntimePaths.homeProfileFile.path)")
+        print("Config file: \(describe { try AppConfig.resolve(explicitConfigPath: session?.configFilePath).url?.path ?? "not found" })")
+        print("Profile file: \(describe { try RuntimePaths.homeProfileFile.path })")
         print("Sudoers rule: \(fileManager.fileExists(atPath: sudoersPath) ? sudoersPath : "not installed")")
 
         if case .invalid(let message) = sessionLoadResult {
             print("Session status: Recovery Needed")
             print("Saved session error: \(message)")
-            print("Reconnect is blocked. The saved network settings have been retained.")
+            print(ExecutionIdentity.isPrivileged
+                  ? "Reconnect is blocked. The saved network settings have been retained."
+                  : "The status copy could not be read. Run sudo \"$CWRU_OVPN_BIN\" doctor to inspect the saved session.")
         } else if let session {
             let identityAssessment = processIdentityAssessment(
                 session.pid,
@@ -67,7 +65,7 @@ enum Diagnostics {
             print("Session PID: \(session.pid)")
             print(SessionPresentation.readOnlySessionAliveLine(identityAssessment: identityAssessment))
             print(SessionPresentation.readOnlySessionIdentityLine(identityAssessment: identityAssessment))
-            print("Tunnel mode: \(session.tunnelMode.rawValue)")
+            print("Mode: \(session.tunnelMode.displayName)")
             print("Started: \(session.startedAt.formatted(.iso8601))")
             if let configPath = session.configFilePath {
                 print("Session config: \(configPath)")
@@ -93,7 +91,14 @@ enum Diagnostics {
         for domain in scan.unmanaged.sorted() { print("Independent resolver: \(domain)") }
         for (domain, error) in scan.unreadable.sorted(by: { $0.key < $1.key }) { print("Unreadable resolver \(domain): \(error.localizedDescription)") }
         if let error = scan.directoryError { print("Resolver directory unavailable: \(error.localizedDescription)") }
+    }
 
+    private static func describe(_ value: () throws -> String) -> String {
+        do {
+            return try value()
+        } catch {
+            return "unavailable (\(error.localizedDescription))"
+        }
     }
 
     static func liveTunnelInterfacesLine(commandRunner: CommandRunner = CommandRunner()) -> String {

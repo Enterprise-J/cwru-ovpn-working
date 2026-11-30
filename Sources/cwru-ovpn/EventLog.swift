@@ -2,12 +2,12 @@ import Darwin
 import Foundation
 
 private let sensitiveTextRedactionPatterns: [(NSRegularExpression, String)] = {
-    let key = #"(?:[a-z0-9]+[-_])*(?:access[-_]?token|auth[-_]?token|id[-_]?token|refresh[-_]?token|samlresponse|assertion|session|token|password|passwd|pass|otp|secret)"#
+    let key = #"(?:[a-z0-9]+[-_])*(?:access[-_]?token|auth[-_]?token|id[-_]?token|refresh[-_]?token|session[-_]?id|samlresponse|assertion|token|password|passwd|pass|otp|secret)"#
     let patterns = [
         (#"(?is)-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----.*?(?:-----END \1-----|\z)"#, "[redacted]"),
-        (#"(?im)^Session token:[^\n]*"#, "Session token: [redacted]"),
-        (#"(?im)\b(WEB_AUTH|OPEN_URL|CR_TEXT):[^\n]*"#, "$1:[redacted]"),
-        (#"(?im)^((?:Proxy-)?Authorization|Cookie|Set-Cookie):[^\n]*"#, "$1: [redacted]"),
+        (#"(?im)\bSession token:[^\n]*"#, "Session token: [redacted]"),
+        (#"(?im)\b(WEB_AUTH|OPEN_URL|CR_TEXT|CRV1):[^\n]*"#, "$1:[redacted]"),
+        (#"(?im)\b((?:Proxy-)?Authorization|Cookie|Set-Cookie)\s*:[^\n]*"#, "$1: [redacted]"),
         (#"(?i)\[auth-token\]\s+[^\s\n]+"#, "[auth-token] [redacted]"),
         (#"(?i)\bbearer\s+[^\s\n]+"#, "Bearer [redacted]"),
         (#"(?i)(?<![\w-])(["']?"# + key + #"["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|\z)|'(?:\\.|[^'\\])*(?:'|\z)|[^\s&,"']+)"#, "$1[redacted]"),
@@ -50,7 +50,6 @@ private struct EventLogSessionRecord: Encodable {
     let timestamp: String
     let pid: Int32
     let profilePath: String
-    let stateDirectory: String
     let privacyMode: Bool
 }
 
@@ -93,7 +92,6 @@ enum EventLog {
             timestamp: timestampString(),
             pid: getpid(),
             profilePath: privacyMode ? "[redacted]" : profilePath,
-            stateDirectory: privacyMode ? "[redacted]" : (stateDirectory ?? RuntimePaths.homeStateDirectory).path,
             privacyMode: privacyMode
         ), in: stateDirectory)
     }
@@ -155,7 +153,7 @@ enum EventLog {
                 throw FileIO.failure("Failed to inspect the event log", errno)
             }
             if Int(fileInfo.st_size) + line.count > maximumBytes {
-                let existing = try readExistingLog(fileDescriptor: handle.fileDescriptor)
+                let existing = try readExistingLog(fileDescriptor: handle.fileDescriptor, size: Int(fileInfo.st_size))
                 var marker = try encoder.encode(EventLogNoteRecord(
                     timestamp: timestampString(),
                     pid: getpid(),
@@ -198,11 +196,13 @@ enum EventLog {
         }
     }
 
-    private static func readExistingLog(fileDescriptor: Int32) throws -> Data {
-        guard lseek(fileDescriptor, 0, SEEK_SET) == 0 else {
-            throw FileIO.failure("Failed to rewind the event log", errno)
+    private static func readExistingLog(fileDescriptor: Int32, size: Int) throws -> Data {
+        let window = maximumBytes + maxEventRecordBytes
+        let offset = off_t(max(0, size - window))
+        guard lseek(fileDescriptor, offset, SEEK_SET) == offset else {
+            throw FileIO.failure("Failed to position the event log", errno)
         }
-        return try FileIO.readAll(from: fileDescriptor, maximumBytes: maximumBytes + maxEventRecordBytes)
+        return try FileIO.readAll(from: fileDescriptor, maximumBytes: window)
     }
 
     private static func compactedLog(existing: Data, marker: Data) -> Data {
@@ -256,7 +256,7 @@ enum EventLog {
             for line in existing[range].split(separator: 0x0a) where line.count > 2 && line.count <= maxEventRecordBytes {
                 guard var record = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
                       let kind = record["kind"] as? String, ["session_start", "vpn_event", "note"].contains(kind) else { continue }
-                for key in ["profilePath", "stateDirectory", "name", "info", "message"] {
+                for key in ["profilePath", "name", "info", "message"] {
                     if let value = record[key] as? String { record[key] = redactSensitiveText(value) }
                 }
                 if let safe = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys, .withoutEscapingSlashes]),
@@ -317,7 +317,12 @@ enum EventLog {
         isPrivacyModeEnabled() ? "Detail suppressed by privacy mode." : redactSensitiveText(value)
     }
 
+    @TaskLocal static var privacyModeOverride: Bool?
+
     private static func isPrivacyModeEnabled() -> Bool {
+        if let privacyModeOverride {
+            return privacyModeOverride
+        }
         privacyLock.lock()
         let enabled = privacyMode
         privacyLock.unlock()

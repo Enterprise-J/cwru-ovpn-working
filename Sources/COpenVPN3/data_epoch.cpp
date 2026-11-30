@@ -171,11 +171,6 @@ void openvpn::DataChannelEpoch::generate_future_receive_keys()
     if (current_epoch_recv == 0)
         throw epoch_key_exception("Current receive key not initialised");
 
-    /* Either we have not generated any future keys yet or the last
-     * index is the same as our current epoch key */
-    if (future_keys.size() > 0 && future_keys.back().epoch != receive.epoch)
-        throw epoch_key_exception("Epoch key generation and future keys mismatch detected");
-
     /* free the keys that are not used anymore */
     for (auto it = future_keys.begin(); it != future_keys.end();)
     {
@@ -189,6 +184,11 @@ void openvpn::DataChannelEpoch::generate_future_receive_keys()
             it++;
         }
     }
+
+    /* Either we have not generated any future keys yet or the last
+     * index is the same as our current epoch key */
+    if (future_keys.size() > 0 && future_keys.back().epoch != receive.epoch)
+        throw epoch_key_exception("Epoch key generation and future keys mismatch detected");
 
     /* regenerate the array elements at the end */
     while (future_keys.size() < future_keys_count)
@@ -306,6 +306,7 @@ openvpn::DataChannelEpoch::lookup_decrypt_key(uint16_t epoch)
         }
         else
         {
+            /* Key in the range of future keys */
             int index = epoch - (decrypt_ctx.epoch + 1);
             return &future_keys.at(index);
         }

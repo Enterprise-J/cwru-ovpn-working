@@ -21,22 +21,26 @@ enum VPNControllerError: LocalizedError {
     }
 }
 
-struct ManagedReconnectRequest {
-    let configFilePath: String?
-    let tunnelMode: AppTunnelMode
-    let reason: String
-}
-
 enum PhysicalNetworkMigrationOutcome {
     case unchanged
     case migrated(transportAffecting: Bool)
     case deferred
 }
 
-enum TransportRecoveryState: String, Codable {
+enum TransportRecoveryState: String, Codable, CaseIterable {
     case reconnecting
+    case networkSettling
     case hostPathDegraded
     case stabilizing
+
+    var precedence: Int {
+        switch self {
+        case .stabilizing: 0
+        case .hostPathDegraded: 1
+        case .networkSettling: 2
+        case .reconnecting: 3
+        }
+    }
 
     mutating func beginStabilizing() -> Bool {
         guard self != .stabilizing else { return false }
@@ -49,6 +53,10 @@ enum TransportRecoveryState: String, Codable {
         self = .reconnecting
         return true
     }
+}
+
+private struct NativeClientHandle: @unchecked Sendable {
+    let pointer: OpaquePointer
 }
 
 private final class VPNEventRelay: @unchecked Sendable {
@@ -113,6 +121,7 @@ private func vpnEventTrampoline(_ context: UnsafeMutableRawPointer?,
 struct RouteMonitorCoordinator {
     var pathMonitor: NWPathMonitor?
     var physicalObserver: PhysicalNetworkObserver?
+    var routingObserver: RoutingTableObserver?
     var needsPhysicalRouteRefresh = false
     let queue = DispatchQueue(label: "cwru-ovpn.network-path-monitor", qos: .utility)
     var hasSeenInitialPathUpdate = false
@@ -122,6 +131,12 @@ struct RouteMonitorCoordinator {
     var lastLoggedAt: Date?
     var suppressedLogCount = 0
     var controlChannelSettleCount = 0
+    var controlChannelSettleRetryAt: DispatchTime?
+
+    mutating func resetControlChannelSettling() {
+        controlChannelSettleCount = 0
+        controlChannelSettleRetryAt = nil
+    }
     var postConnectSettleCount = 0
     var postConnectGeneration = 0
 }
@@ -136,7 +151,7 @@ struct TransportRecoveryTracker {
     var degradedAt: ContinuousClock.Instant?
     var deadlineGeneration = 0
     var stableGeneration = 0
-    var managedReconnect: ManagedReconnectRequest?
+    var isManagedReconnectRequested = false
     var localFailures = VPNController.LocalTransportFailureWindow(startedAt: nil, count: 0)
 }
 
@@ -157,14 +172,12 @@ struct WebAuthCoordinator {
 
 enum DaemonExecutionMode: Equatable {
     case foreground
-    case detached(reportsStartupStatus: Bool)
+    case detached
 }
 
 @MainActor
 final class VPNController: NSObject {
-    private let profilePath: String
-    let configFilePath: String?
-    private let verbosity: AppVerbosity
+    let intent: PrivilegedConnectIntent
     var tunnelMode: AppTunnelMode
     let routeManager: RouteManager
     var userInterface: InterfaceChannel<InterfaceAction, InterfaceUpdate>?
@@ -175,17 +188,15 @@ final class VPNController: NSObject {
     var sessionState: SessionState
     var client: OpaquePointer?
     private let vpnEventRelay = VPNEventRelay()
+    private let nativeTeardown = DispatchGroup()
     private(set) var vpnEventGeneration = 0
-    private var signalSources: [DispatchSourceSignal] = []
     var menuBarRefreshTimer: Timer?
     private var reconnectLifecycleEventLogWindow = ReconnectLifecycleEventLogWindow(startedAt: nil,
                                                                                     eventNames: [])
     private var lastEventLogLine: (info: String, at: Date)?
     private var sleepAssertionID: PowerManagement.AssertionID?
-    private var controllerLock: ControllerLock?
     var isCleanupComplete = false
     var isStopRequested = false
-    private var dnsWithdrawalFailure: Error?
     private var disconnectCleanupFallbackScheduled = false
     private var isHandlingConnectedEvent = false
     private var powerObserver: OpaquePointer?
@@ -193,16 +204,20 @@ final class VPNController: NSObject {
     var isDisconnectingAfterWake = false
     var pendingDisconnectAlertMessage: String?
     var hasShownSessionCountdownAlert = false
-    private let preventSleep: Bool
-    private let privacyMode: Bool
-    let webAuthSessionMode: WebAuthSessionMode
-    private(set) var executionMode: DaemonExecutionMode
+    let executionMode: DaemonExecutionMode
+    let startupReporter: StartupReporter?
+    let watchdog: CleanupWatchdogLink
     private var exitStatus: Int32 = EXIT_SUCCESS
 
-    init(intent: PrivilegedConnectIntent, executionMode: DaemonExecutionMode, inheritedLock: ControllerLock? = nil) throws {
+    private let onFinish: (VPNController, ControllerOutcome) -> Void
+
+    init(intent: PrivilegedConnectIntent,
+         executionMode: DaemonExecutionMode,
+         startupReporter: StartupReporter?,
+         watchdog: CleanupWatchdogLink,
+         onFinish: @escaping (VPNController, ControllerOutcome) -> Void) throws {
         let configuration = intent.configuration
         let tunnelMode = intent.tunnelMode
-        let startupLock = try inheritedLock ?? ControllerLock()
         let controllerPID = getpid()
         guard let controllerStartTime = processStartTime(controllerPID) else {
             throw VPNControllerError.operationFailed("Could not establish the VPN controller process identity.")
@@ -219,28 +234,24 @@ final class VPNController: NSObject {
             try routeManager.assertFullTunnelSupported(physicalInterface: physicalNetwork.interfaceName,
                                                        ipv6Mode: physicalDNSConfiguration.ipv6Mode)
         }
-        self.profilePath = URL(fileURLWithPath: intent.profilePath).standardized.path
-        self.configFilePath = intent.configFilePath.map { URL(fileURLWithPath: $0).standardized.path }
-        self.verbosity = intent.verbosity
+        self.intent = intent
         self.tunnelMode = tunnelMode
         self.routeManager = routeManager
-        self.preventSleep = configuration.preventSleep
-        self.privacyMode = configuration.privacyMode
-        self.webAuthSessionMode = configuration.webAuthSessionMode
         self.executionMode = executionMode
-        self.controllerLock = startupLock
+        self.onFinish = onFinish
+        self.startupReporter = startupReporter
+        self.watchdog = watchdog
         self.sessionState = SessionState(
             pid: controllerPID,
             executablePath: try ExecutionIdentity.currentExecutablePath(),
             processStartTime: controllerStartTime,
             phase: .connecting,
-            profilePath: self.profilePath,
-            configFilePath: self.configFilePath,
+            profilePath: intent.profilePath,
+            configFilePath: intent.configFilePath,
             startedAt: Date(),
             physicalGateway: physicalNetwork.gateway,
             physicalInterface: physicalNetwork.interfaceName,
             physicalServiceID: physicalDNSConfiguration.serviceID,
-            physicalServiceName: physicalDNSConfiguration.serviceName,
             originalDNSServers: physicalDNSConfiguration.dnsServers,
             originalSearchDomains: physicalDNSConfiguration.searchDomains,
             originalDefaultSearchDomains: originalDefaultSearchDomains,
@@ -256,45 +267,43 @@ final class VPNController: NSObject {
         menuBarRefreshTimer?.invalidate()
         removePowerObserver()
         shutdownOpenVPNClient()
-        releaseControllerLock()
     }
 
     func start(replacing previous: SessionState? = nil) throws {
         emit("Starting VPN in \(tunnelMode.modeDescription) mode.")
         try RuntimePaths.ensureHomeStateDirectory()
-        let profileData = try ProfileManifest.readProfileData(at: URL(fileURLWithPath: profilePath))
+        guard let profileData = try RuntimePaths.readHomeStateFile(name: RuntimePaths.profileFileName,
+                                                                   maximumBytes: ProfileManifest.maxProfileBytes) else {
+            throw CLIError.missingProfile
+        }
         try ProfileManifest.verifyApproved(profileData: profileData)
-        let configContent = String(decoding: profileData, as: UTF8.self)
-        let effectiveConfigContent = try OpenVPNProfile.connectContent(configContent)
-        let profile = try OpenVPNProfile(content: configContent)
-        EventLog.configure(privacyMode: privacyMode)
-        EventLog.startSession(profilePath: profilePath)
-        try startUserInterface()
-        updateMenuBar()
-
-        var startupCleanupArmed = false
+        let profile = try OpenVPNProfile(data: profileData)
+        let effectiveConfigContent = try profile.connectContent()
+        EventLog.startSession(profilePath: intent.profilePath)
+        if let previous {
+            sessionState = try SessionState.saveAtomically { current in
+                guard let current, current.pid == previous.pid, current.processStartTime == previous.processStartTime,
+                      !current.stopRequestedByUser else { throw POSIXError(.ECANCELED) }
+                var next = sessionState
+                next.modeReceipts = current.modeReceipts
+                next.modeRequest = current.modeRequest
+                return next
+            }
+        } else {
+            try sessionState.create()
+        }
+        startupReporter?.onCancel { [weak self] in
+            self?.requestStop(reason: "the launcher cancelled the startup", failure: Self.startupCancelledMessage)
+        }
 
         do {
-            installSignalHandlers()
-            sessionState.cleanupNeeded = true
-            if let previous {
-                sessionState = try SessionState.saveAtomically { current in
-                    guard let current, current.pid == previous.pid, current.processStartTime == previous.processStartTime,
-                          !current.stopRequestedByUser else { throw POSIXError(.ECANCELED) }
-                    var next = sessionState
-                    next.modeReceipts = current.modeReceipts
-                    next.modeRequest = current.modeRequest
-                    return next
-                }
-                startupCleanupArmed = true
-            } else {
-                try sessionState.create()
-                startupCleanupArmed = true
-                try startCleanupWatchdog()
-            }
-
+            try startCleanupWatchdog()
+            try saveState { $0.cleanupNeeded = true }
+            try startUserInterface()
+            updateMenuBar()
             EventLog.append(note: "Starting VPN client.", phase: sessionState.phase)
-            emit("Event log: \(RuntimePaths.eventLogFile.path)", level: .debug)
+            let eventLogPath = try RuntimePaths.eventLogFile.path
+            emit("Event log: \(eventLogPath)", level: .debug)
             removeStaleWebAuthDNSOverride()
             try installPowerObserver()
             webAuth.profileContent = effectiveConfigContent
@@ -302,10 +311,7 @@ final class VPNController: NSObject {
             armConnectingDeadline()
             try prepareOpenVPNClient(profileContent: effectiveConfigContent)
         } catch {
-            if startupCleanupArmed {
-                cleanupAfterStartupFailure(error)
-            }
-            throw error
+            requestStop(reason: "startup failed", failure: error.localizedDescription)
         }
     }
 
@@ -342,17 +348,30 @@ final class VPNController: NSObject {
         armConnectingDeadline()
     }
 
-    func shutdownOpenVPNClient() {
-        guard let activeClient = client else {
-            return
+    @discardableResult
+    func shutdownOpenVPNClient() -> Bool {
+        if let activeClient = client {
+            client = nil
+            webAuth.pendingRequest = nil
+            vpnEventGeneration += 1
+            vpnEventRelay.clear(generation: vpnEventGeneration)
+            cwru_ovpn_client_stop(activeClient)
+            let worker = NativeClientHandle(pointer: activeClient)
+            let relay = vpnEventRelay
+            let teardown = nativeTeardown
+            teardown.enter()
+            Thread.detachNewThread {
+                cwru_ovpn_client_destroy(worker.pointer)
+                withExtendedLifetime(relay) {}
+                teardown.leave()
+            }
         }
-
-        client = nil
-        webAuth.pendingRequest = nil
-        vpnEventGeneration += 1
-        vpnEventRelay.clear(generation: vpnEventGeneration)
-        cwru_ovpn_client_shutdown(activeClient)
-        cwru_ovpn_client_destroy(activeClient)
+        guard nativeTeardown.wait(timeout: .now() + .seconds(Self.nativeShutdownSeconds)) == .success else {
+            EventLog.append(note: "The OpenVPN worker did not stop within \(Self.nativeShutdownSeconds) seconds. Continuing cleanup while it finishes.",
+                            phase: sessionState.phase)
+            return false
+        }
+        return true
     }
 
     func handleEvent(name: String, info: String, isError: Bool, isFatal: Bool) {
@@ -425,6 +444,7 @@ final class VPNController: NSObject {
             sessionState.phase = .authPending
             EventLog.append(note: "Authentication entered AUTH_PENDING.", phase: sessionState.phase)
             saveStatusState()
+            startupReporter?.report(.authenticationPending)
             armAuthPendingDeadline(info: info)
             updateMenuBar()
         case "INFO":
@@ -445,10 +465,10 @@ final class VPNController: NSObject {
             EventLog.append(note: "Authentication completed. Finalizing tunnel setup.", phase: sessionState.phase)
             closeAuthenticationUI()
         case "DISCONNECTED":
-            sessionState.phase = .disconnected
+            sessionState.phase = .disconnecting
             saveStatusState()
             updateMenuBar()
-            completeCleanupAndExit()
+            completeCleanup()
         case "CORE_STATUS":
             if !info.isEmpty {
                 emit(redactForDisplay(info), level: isFatal ? .error : .debug)
@@ -479,6 +499,7 @@ final class VPNController: NSObject {
                 return
             }
             routeMonitor.postConnectSettleCount = 0
+            routeMonitor.resetControlChannelSettling()
             markTransportRecoveredAfterConnectedEvent()
             handlePendingModeSwitch(trigger: "transport ready")
         } catch {
@@ -503,11 +524,10 @@ final class VPNController: NSObject {
         connectedState.vpnIPv6 = snapshot.vpnIPv6.isEmpty ? nil : snapshot.vpnIPv6
         connectedState.serverHost = snapshot.serverHost
         connectedState.connectedServerAddress = snapshot.serverIP
-        connectedState.pushedDNS = snapshot.dns
+        connectedState.pushedDNS = snapshot.dns.withRelativeDomainNames
         connectedState.pendingTransportEndpoint = nil
         let connectedAt = connectedState.connectedAt ?? Date()
 
-        connectedState.cleanupNeeded = true
         sessionState = connectedState
         try saveState()
         updateMenuBar()
@@ -524,13 +544,13 @@ final class VPNController: NSObject {
         guard !isCleanupComplete, !isStopRequested else {
             return false
         }
-        try startRouteMonitorIfNeeded()
         connectedState.lastEventName = "CONNECTED"
         connectedState.diagnosticDetail = nil
         connectedState.modeRequest = sessionState.modeRequest
         connectedState.phase = .connected
         connectedState.connectedAt = connectedAt
         sessionState = connectedState
+        try startRouteMonitorIfNeeded()
         webAuth.recovery.finish()
 
         do {
@@ -556,6 +576,7 @@ final class VPNController: NSObject {
                         : "VPN tunnel connected in full-tunnel mode.",
                         phase: sessionState.phase)
         emit("Connected.")
+        startupReporter?.report(.connected)
         updateMenuBar()
         return true
     }
@@ -593,10 +614,13 @@ final class VPNController: NSObject {
                     message: "Could not complete the \(tunnelMode.modeDescription) configuration: \(error.localizedDescription)")
     }
 
-    func requestStop(reason: String, failed: Bool = false, reconnect: ManagedReconnectRequest? = nil) {
-        transport.managedReconnect = reconnect
-        if failed {
-            exitStatus = EXIT_FAILURE
+    func requestStop(reason: String, failure: String? = nil, reconnect: Bool = false) {
+        guard !isCleanupComplete else {
+            return
+        }
+        transport.isManagedReconnectRequested = reconnect
+        if let failure {
+            recordFailure(failure)
         }
         guard !isStopRequested else {
             return
@@ -608,7 +632,7 @@ final class VPNController: NSObject {
         saveStatusState()
         updateMenuBar()
         guard let client else {
-            completeCleanupAndExit()
+            completeCleanup()
             return
         }
         withdrawVPNDNSBeforeTunnelTeardown()
@@ -618,18 +642,14 @@ final class VPNController: NSObject {
 
     private func withdrawVPNDNSBeforeTunnelTeardown() {
         do {
-            let withdrawn = try routeManager.withdrawVPNDNS(using: sessionState) { change in
-                var next = sessionState
-                next.retire(change)
-                try persistPreparedNetworkState(next)
-            }
+            var state = sessionState
+            let withdrawn = try routeManager.withdrawVPNDNS(using: &state, persistPreparedState: persistPreparedNetworkState)
             guard withdrawn else {
                 throw VPNControllerError.cleanupFailed("VPN DNS withdrawal was not published before tunnel shutdown.")
             }
         } catch {
-            dnsWithdrawalFailure = dnsWithdrawalFailure ?? error
             exitStatus = EXIT_FAILURE
-            transport.managedReconnect = nil
+            transport.isManagedReconnectRequested = false
             EventLog.append(eventName: "DNS_WITHDRAWAL_FAILED",
                             info: "Could not confirm that VPN DNS was withdrawn before stopping the tunnel: \(error.localizedDescription)",
                             isError: true, isFatal: false, phase: sessionState.phase)
@@ -657,14 +677,18 @@ final class VPNController: NSObject {
     func failSession(event: String, message: String) {
         sessionState.lastEventName = event
         sessionState.diagnosticDetail = message
-        if executionMode == .detached(reportsStartupStatus: true) {
-            DetachedStartupStatus.report(message)
-        }
         saveStatusState()
         updateMenuBar()
-        EventLog.append(note: message, phase: sessionState.phase)
+        requestStop(reason: event, failure: message)
+    }
+
+    private func recordFailure(_ message: String) {
+        exitStatus = EXIT_FAILURE
         emit(message, level: .error)
-        requestStop(reason: message, failed: true)
+        EventLog.append(note: message, phase: sessionState.phase)
+        if executionMode == .detached, startupReporter?.report(.failed(message)) != true {
+            pendingDisconnectAlertMessage = pendingDisconnectAlertMessage ?? message
+        }
     }
 
     func scheduleDeadline(at deadline: ContinuousClock.Instant,
@@ -676,30 +700,7 @@ final class VPNController: NSObject {
         }
     }
 
-    private func cleanupAfterStartupFailure(_ startupError: Error) {
-        guard !isCleanupComplete else {
-            return
-        }
-
-        isCleanupComplete = true
-        stopRouteMonitor()
-        stopSleepAssertion()
-        EventLog.append(note: "Restoring network configuration because startup failed before the VPN client started: \(startupError.localizedDescription)",
-                        phase: sessionState.phase)
-        withdrawVPNDNSBeforeTunnelTeardown()
-        shutdownOpenVPNClient()
-
-        let cleanupFailureAlert = restoreNetworkConfiguration()
-
-        closeAuthenticationUI()
-        removePowerObserver()
-        releaseControllerLock()
-        if let cleanupFailureAlert {
-            UserAlert.present(cleanupFailureAlert)
-        }
-    }
-
-    private func completeCleanupAndExit() {
+    private func completeCleanup() {
         guard !isCleanupComplete else {
             return
         }
@@ -710,59 +711,68 @@ final class VPNController: NSObject {
         if !isStopRequested {
             withdrawVPNDNSBeforeTunnelTeardown()
         }
-        shutdownOpenVPNClient()
-        let restart = transport.managedReconnect
-        let cleanupFailureAlert = restoreNetworkConfiguration(keepLedger: restart != nil)
+        if !shutdownOpenVPNClient(), transport.isManagedReconnectRequested {
+            transport.isManagedReconnectRequested = false
+            recordFailure("The previous OpenVPN worker did not stop, so the VPN could not reconnect.")
+        }
+        if startupReporter?.report(.failed(pendingDisconnectAlertMessage ?? sessionState.diagnosticDetail ?? Self.endedBeforeConnecting)) == true {
+            pendingDisconnectAlertMessage = nil
+        }
+        let reconnecting = transport.isManagedReconnectRequested
+        let restoration = restoreNetworkConfiguration(keepingRecord: reconnecting)
         closeAuthenticationUI()
         menuBarRefreshTimer?.invalidate()
         menuBarRefreshTimer = nil
         userInterface?.close()
         userInterface = nil
         removePowerObserver()
-        if let cleanupFailureAlert {
-            UserAlert.present(cleanupFailureAlert)
-        } else if let restart, let controllerLock {
-            do {
-                let intent = try PrivilegedConnectIntent.resolve(configFilePath: restart.configFilePath, verbosityOverride: verbosity,
-                                                                 tunnelModeOverride: restart.tunnelMode)
-                try CWRUOVPNMain.replaceController(intent: intent, mode: executionMode, lock: controllerLock, previous: sessionState)
-                releaseControllerLock()
-                return
-            } catch {
-                if let remaining = SessionState.load(), !remaining.cleanupNeeded {
-                    do { try SessionState.remove() } catch { exitStatus = EXIT_FAILURE }
-                } else {
-                    exitStatus = EXIT_FAILURE
-                    UserAlert.present("Could not restart the VPN: \(error.localizedDescription)")
-                }
+        switch restoration {
+        case .recoveryRequired(let alert):
+            UserAlert.present(alert)
+        case .restored where reconnecting:
+            onFinish(self, .reconnect(mode: sessionState.requestedTunnelMode ?? tunnelMode, previous: sessionState))
+            return
+        case .retirementFailed(let detail) where reconnecting:
+            UserAlert.present("Could not restart the VPN: \(detail)")
+        case .restored, .retirementFailed:
+            if let pendingDisconnectAlertMessage {
+                UserAlert.present(pendingDisconnectAlertMessage)
             }
-        } else if let pendingDisconnectAlertMessage {
-            UserAlert.present(pendingDisconnectAlertMessage)
         }
-        releaseControllerLock()
-        DispatchQueue.main.async { exit(self.exitStatus) }
+        onFinish(self, .finished(exitStatus: exitStatus))
     }
 
-    private func restoreNetworkConfiguration(keepLedger: Bool = false) -> String? {
-        do {
-            try Self.restoreNetworkConfiguration(using: sessionState,
-                                                 routeManager: routeManager,
-                                                 dnsWithdrawalFailure: dnsWithdrawalFailure,
-                                                 isDisconnectingAfterWake: isDisconnectingAfterWake, keepLedger: keepLedger,
-                                                 persist: persistPreparedNetworkState)
-            sessionState.cleanupNeeded = false
-            if keepLedger { try saveState() }
-            EventLog.append(note: "Restored pre-connection network configuration.", phase: sessionState.phase)
-            return nil
-        } catch {
+    private enum Restoration {
+        case restored
+        case retirementFailed(String)
+        case recoveryRequired(String)
+    }
+
+    private func restoreNetworkConfiguration(keepingRecord: Bool) -> Restoration {
+        var restoring = sessionState
+        if let failure = NetworkRecovery.restore(&restoring, routeManager: routeManager, renewDHCP: false, checkpoint: { next in
+            try self.persistPreparedNetworkState(next)
+        }) {
             exitStatus = EXIT_FAILURE
-            let message = "Cleanup failed: \(error.localizedDescription)"
-            sessionState.markRecoveryRequired(message: message)
+            sessionState.markRecoveryRequired(message: failure)
             saveStatusState()
             updateMenuBar()
-            EventLog.append(eventName: "CLEANUP_FAILED", info: message,
-                            isError: true, isFatal: false, phase: sessionState.phase)
-            return "\(message) Run \"$CWRU_OVPN_BIN\" doctor for recovery guidance."
+            EventLog.append(eventName: "CLEANUP_FAILED", info: failure, isError: true, isFatal: false, phase: sessionState.phase)
+            return .recoveryRequired(SessionPresentation.recoveryMessage(failure))
+        }
+        EventLog.append(note: "Restored pre-connection network configuration.", phase: sessionState.phase)
+        do {
+            if keepingRecord {
+                try saveState { $0.cleanupNeeded = false }
+            } else {
+                try SessionState.retire()
+            }
+            return .restored
+        } catch {
+            exitStatus = EXIT_FAILURE
+            let detail = "Could not retire the session record: \(error.localizedDescription)"
+            EventLog.append(eventName: "CLEANUP_FAILED", info: detail, isError: true, isFatal: false, phase: sessionState.phase)
+            return .retirementFailed(detail)
         }
     }
 
@@ -778,50 +788,21 @@ final class VPNController: NSObject {
             }
             EventLog.append(note: "Completing cleanup after \(reason) without a DISCONNECTED event.",
                             phase: self.sessionState.phase)
-            self.completeCleanupAndExit()
+            self.completeCleanup()
         }
     }
 
-    private func installSignalHandlers() {
-        signal(SIGINT, SIG_IGN)
-        signal(SIGTERM, SIG_IGN)
-        signal(SIGUSR1, SIG_IGN)
-        signal(SIGHUP, SIG_IGN)
-
-        var handledSignals = [SIGINT, SIGTERM, SIGUSR1]
-        if executionMode == .foreground {
-            handledSignals.append(SIGHUP)
-        }
-
-        for signalNumber in handledSignals {
-            let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .main)
-            source.setEventHandler { [weak self] in
-                guard let self else {
-                    return
-                }
-
-                if signalNumber == SIGUSR1 {
-                    self.handlePendingModeSwitch(trigger: "signal")
-                } else {
-                    self.requestStop(reason: "signal \(Self.signalName(signalNumber))")
-                }
-            }
-            source.resume()
-            signalSources.append(source)
-        }
-    }
-
-    func saveState(finishing request: ModeRequest? = nil, outcome: ModeReceipt.Outcome = .applied, detail: String? = nil) throws {
+    func saveState(_ transform: (inout SessionState) -> Void = { _ in }) throws {
         let preparedState = try SessionState.saveAtomically { persistedState in
             var result = Self.sessionStateForSave(currentState: sessionState, persistedState: persistedState)
-            if let request { result.finish(request, outcome: outcome, detail: detail) }
+            transform(&result)
             return result
         }
         sessionState = preparedState
-        if sessionState.phase == .connected, executionMode == .detached(reportsStartupStatus: true) {
-            executionMode = .detached(reportsStartupStatus: false)
-            let null = open("/dev/null", O_WRONLY | O_CLOEXEC)
-            if null >= 0 { _ = dup2(null, STDOUT_FILENO); close(null) }
+        if sessionState.stopRequestedByUser, !isStopRequested {
+            DispatchQueue.main.async { [weak self] in
+                self?.requestStop(reason: "disconnect requested")
+            }
         }
     }
 
@@ -838,26 +819,25 @@ final class VPNController: NSObject {
         try saveState()
     }
 
-    private func releaseControllerLock() {
-        controllerLock = nil
-    }
-
     private func startCleanupWatchdog() throws {
-        let startTime = sessionState.processStartTime
         do {
-            _ = try ChildProcess.launch(arguments: ["cleanup-watchdog",
-                                                    "--parent-pid", String(getpid()),
-                                                    "--parent-start-seconds", String(startTime.seconds),
-                                                    "--parent-start-microseconds", String(startTime.microseconds)])
+            try watchdog.ensureRunning(for: sessionState, privacyMode: intent.configuration.privacyMode) { [weak self] in
+                self?.handleWatchdogLoss()
+            }
         } catch {
-            EventLog.append(note: "Failed to start cleanup watchdog: \(error.localizedDescription)",
-                            phase: sessionState.phase)
             throw VPNControllerError.operationFailed("Failed to start cleanup watchdog: \(error.localizedDescription)")
         }
     }
 
+    private func handleWatchdogLoss() {
+        guard !isStopRequested, !isCleanupComplete else {
+            return
+        }
+        failSession(event: "WATCHDOG_EXITED", message: Self.watchdogLossFailure)
+    }
+
     private func installPowerObserver() throws {
-        powerObserver = cwru_power_observe({ pointer, awake in
+        powerObserver = cwru_power_observe_on_main_run_loop({ pointer, awake in
             guard let pointer else { return }
             let owner = Unmanaged<VPNController>.fromOpaque(pointer).takeUnretainedValue()
             MainActor.assumeIsolated {
@@ -971,11 +951,7 @@ final class VPNController: NSObject {
             return
         }
 
-        exitStatus = EXIT_FAILURE
-        if executionMode == .detached(reportsStartupStatus: true) {
-            DetachedStartupStatus.report(record.alertMessage)
-        }
-        pendingDisconnectAlertMessage = pendingDisconnectAlertMessage ?? record.alertMessage
+        recordFailure(record.alertMessage)
         sessionState.lastEventName = record.event
         sessionState.diagnosticDetail = record.alertMessage
     }
@@ -1006,7 +982,7 @@ final class VPNController: NSObject {
     }
 
     func emit(_ message: @autoclosure () -> String, level: ConsoleMessageLevel = .info) {
-        guard verbosity.includes(level), executionMode == .foreground else {
+        guard intent.verbosity.includes(level), executionMode == .foreground else {
             return
         }
 
@@ -1018,7 +994,7 @@ final class VPNController: NSObject {
     }
 
     private func startSleepAssertionIfNeeded() {
-        guard preventSleep else {
+        guard intent.configuration.preventSleep else {
             EventLog.append(note: "System sleep is allowed. Skipping the system-sleep assertion.", phase: sessionState.phase)
             return
         }
@@ -1047,7 +1023,7 @@ final class VPNController: NSObject {
     }
 
     private func redactForDisplay(_ value: String) -> String {
-        if ["WEB_AUTH:", "OPEN_URL:", "CR_TEXT:"].contains(where: value.contains) {
+        if ["WEB_AUTH:", "OPEN_URL:", "CR_TEXT:", "CRV1:"].contains(where: value.contains) {
             return "Browser sign-in required."
         }
 

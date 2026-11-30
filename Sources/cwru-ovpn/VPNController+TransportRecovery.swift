@@ -4,10 +4,7 @@ import Foundation
 extension VPNController {
     func prepareTransportEndpoint(_ info: String) {
         let fields = info.split(separator: " ", omittingEmptySubsequences: false)
-        guard let client,
-              !isStopRequested, !isCleanupComplete,
-              fields.count == 2, let requestID = UInt64(fields[0]),
-              NetworkValidation.isValidIPv4Address(String(fields[1])),
+        guard let client, fields.count == 2, let requestID = UInt64(fields[0]),
               cwru_ovpn_client_transport_endpoint_pending(client, requestID) else {
             return
         }
@@ -36,9 +33,12 @@ extension VPNController {
                 }
             }
         }
+        guard !isStopRequested, !isCleanupComplete, NetworkValidation.isValidIPv4Address(endpoint.address) else {
+            return
+        }
         do {
             let migration: PhysicalNetworkMigrationOutcome
-            if sessionState.phase == .connected {
+            if sessionState.connectedAt != nil {
                 migration = try repairPhysicalNetworkChangeIfNeeded(reason: "transport endpoint preparation",
                                                                     reconnectTransport: false)
             } else {
@@ -54,10 +54,10 @@ extension VPNController {
             try saveState()
             accepted = cwru_ovpn_client_complete_transport_endpoint(client, requestID, true)
             guard accepted else { return }
-            EventLog.append(note: "Prepared VPN transport endpoint \(fields[1]) via \(prepared.physicalInterface).",
+            EventLog.append(note: "Prepared VPN transport endpoint \(endpoint.address) via \(prepared.physicalInterface).",
                             phase: sessionState.phase)
         } catch {
-            EventLog.append(note: "Could not prepare VPN transport endpoint \(fields[1]): \(error.localizedDescription)",
+            EventLog.append(note: "Could not prepare VPN transport endpoint \(endpoint.address): \(error.localizedDescription)",
                             phase: sessionState.phase)
             scheduleRouteHealthCheck(reason: "transport endpoint preparation failed")
         }
@@ -92,7 +92,7 @@ extension VPNController {
     func requestOpenVPNTransportReconnect(reason: String) {
         guard let client,
               sessionState.phase == .connected,
-              transport.managedReconnect == nil,
+              !transport.isManagedReconnectRequested,
               !isStopRequested,
               !isCleanupComplete else {
             return
@@ -107,13 +107,13 @@ extension VPNController {
         transport.lastReconnectAt = now
         EventLog.append(note: "Requesting OpenVPN reconnect after \(reason).", phase: sessionState.phase)
         cwru_ovpn_client_reconnect(client, 1)
-        scheduleRouteHealthCheck(reason: "OpenVPN reconnect requested after \(reason)")
+        scheduleRouteHealthCheck(reason: "OpenVPN reconnect requested after \(reason)", delay: Self.transportReconnectSettleSeconds)
     }
 
     private func resetLocalTransportFailureTracking() {
         transport.localFailures = LocalTransportFailureWindow(startedAt: nil, count: 0)
         transport.lastReconnectAt = nil
-        routeMonitor.controlChannelSettleCount = 0
+        routeMonitor.resetControlChannelSettling()
     }
 
     func markTransportDegraded(_ state: TransportRecoveryState, detail: String) {
@@ -129,7 +129,7 @@ extension VPNController {
             transport.degradedAt = .now
         }
         let previousHealth = sessionState.transportHealth
-        if sessionState.transportHealth != .reconnecting || state == .reconnecting {
+        if (sessionState.transportHealth?.precedence ?? -1) <= state.precedence {
             sessionState.transportHealth = state
         }
 
@@ -172,18 +172,19 @@ extension VPNController {
         updateMenuBar()
     }
 
-    private func markReachabilityRecoveredIfNeeded() {
-        guard sessionState.transportHealth == .hostPathDegraded else {
+    func markVerifiedPathRecoveredIfNeeded() {
+        guard sessionState.transportHealth == .hostPathDegraded || sessionState.transportHealth == .networkSettling else {
             return
         }
         sessionState.transportHealth = .stabilizing
         sessionState.lastEventName = "TRANSPORT_RECOVERY_STABILIZING"
-        sessionState.diagnosticDetail = "The split-tunnel host path recovered. Verifying that it remains stable."
+        sessionState.diagnosticDetail = "The VPN path was verified again. Checking that it remains stable."
         saveStatusState()
-        EventLog.append(note: "The split-tunnel host path recovered. Waiting for it to remain stable before clearing the outage deadline.",
+        EventLog.append(note: "The VPN path was verified again. Waiting for it to remain stable before clearing the outage deadline.",
                         phase: sessionState.phase)
         armStableTransportReset()
         updateMenuBar()
+        continuePendingModeSwitchIfNeeded()
     }
 
     private func armTransportRecoveryDeadline() {
@@ -205,11 +206,9 @@ extension VPNController {
             let message = "VPN recovery did not complete within 10 minutes. Disconnecting to restore normal network settings. Reconnect when the network is stable."
             self.sessionState.lastEventName = "TRANSPORT_RECOVERY_TIMED_OUT"
             self.sessionState.diagnosticDetail = message
-            self.pendingDisconnectAlertMessage = self.pendingDisconnectAlertMessage ?? message
             self.saveStatusState()
             self.updateMenuBar()
-            EventLog.append(note: message, phase: self.sessionState.phase)
-            self.requestStop(reason: "transport recovery deadline expired", failed: true)
+            self.requestStop(reason: "transport recovery deadline expired", failure: message)
         }
     }
 
@@ -252,16 +251,15 @@ extension VPNController {
 
     private func scheduleManagedReconnect(reason: String) {
         guard sessionState.phase == .connected,
-              transport.managedReconnect == nil,
+              !transport.isManagedReconnectRequested,
               !isStopRequested,
               !isCleanupComplete else {
             return
         }
 
         guard case .detached = executionMode else {
-            let message = "VPN transport recovery failed. Disconnecting to restore normal network settings. Reconnect when the network is stable."
-            pendingDisconnectAlertMessage = pendingDisconnectAlertMessage ?? message
-            requestStop(reason: "persistent transport failure", failed: true)
+            requestStop(reason: "persistent transport failure",
+                        failure: "VPN transport recovery failed. Disconnecting to restore normal network settings. Reconnect when the network is stable.")
             return
         }
 
@@ -269,34 +267,21 @@ extension VPNController {
         do {
             budgetAvailable = try ManagedReconnectBudget.reserveAttempt()
         } catch {
-            let message = "Automatic reconnect could not record a retry attempt. Disconnecting to avoid a reconnect loop."
-            pendingDisconnectAlertMessage = pendingDisconnectAlertMessage ?? message
-            EventLog.append(note: "Could not record an automatic reconnect attempt: \(error.localizedDescription)",
-                            phase: sessionState.phase)
-            requestStop(reason: "managed reconnect budget unavailable", failed: true)
+            requestStop(reason: "managed reconnect budget unavailable: \(error.localizedDescription)",
+                        failure: "Automatic reconnect could not record a retry attempt. Disconnecting to avoid a reconnect loop.")
             return
         }
         guard budgetAvailable else {
-            let message = "VPN recovery failed repeatedly. Automatic reconnect stopped to restore normal network settings. Reconnect when the network is stable."
-            pendingDisconnectAlertMessage = pendingDisconnectAlertMessage ?? message
-            EventLog.append(note: "Automatic reconnect limit reached.", phase: sessionState.phase)
-            requestStop(reason: "managed reconnect budget exhausted", failed: true)
+            requestStop(reason: "managed reconnect budget exhausted",
+                        failure: "VPN recovery failed repeatedly. Automatic reconnect stopped to restore normal network settings. Reconnect when the network is stable.")
             return
         }
 
-        let reconnectTunnelMode = Self.managedReconnectTunnelMode(persistedState: SessionState.load(),
-                                                                  controllerPID: sessionState.pid,
-                                                                  controllerExecutablePath: sessionState.executablePath,
-                                                                  controllerStartTime: sessionState.processStartTime,
-                                                                  currentMode: tunnelMode)
-        let request = ManagedReconnectRequest(configFilePath: configFilePath,
-                                              tunnelMode: reconnectTunnelMode,
-                                              reason: reason)
         EventLog.append(note: "Scheduling automatic reconnect after \(reason).", phase: sessionState.phase)
-        requestStop(reason: "managed reconnect after \(reason)", reconnect: request)
+        requestStop(reason: "managed reconnect after \(reason)", reconnect: true)
     }
 
-    func scheduleReachabilityProbeIfNeeded(reason: String, afterRepair: Bool = false) {
+    func scheduleReachabilityProbeIfNeeded(reason: String, confirming: Bool = false) {
         guard tunnelMode == .split,
               sessionState.phase == .connected,
               !transport.isProbeInFlight else {
@@ -314,7 +299,7 @@ extension VPNController {
             Task { @MainActor [weak self] in
                 self?.handleReachabilityProbeResult(result,
                                                     reason: reason,
-                                                    afterRepair: afterRepair,
+                                                    confirming: confirming,
                                                     generation: generation)
             }
         }
@@ -322,7 +307,7 @@ extension VPNController {
 
     private func handleReachabilityProbeResult(_ result: ReachabilityProbeResult,
                                                reason: String,
-                                               afterRepair: Bool,
+                                               confirming: Bool,
                                                generation: Int) {
         guard Self.completeReachabilityProbe(payloadGeneration: generation,
                                              currentGeneration: transport.probeGeneration,
@@ -339,7 +324,7 @@ extension VPNController {
             }
             transport.wasLastProbeHealthy = true
             transport.lastAlertAt = nil
-            markReachabilityRecoveredIfNeeded()
+            markVerifiedPathRecoveredIfNeeded()
             return
         }
 
@@ -350,9 +335,8 @@ extension VPNController {
         }
         transport.wasLastProbeHealthy = false
 
-        guard afterRepair else {
-            restorePhysicalDNSAfterFailedProbe()
-            scheduleReachabilityProbeIfNeeded(reason: "health check repair", afterRepair: true)
+        guard confirming else {
+            scheduleReachabilityProbeIfNeeded(reason: "confirming a failed data-path check", confirming: true)
             return
         }
 
@@ -389,34 +373,4 @@ extension VPNController {
             self.scheduleReachabilityProbeIfNeeded(reason: "degraded host path retry")
         }
     }
-
-    private func restorePhysicalDNSAfterFailedProbe() {
-        guard tunnelMode == .split,
-              !isStopRequested,
-              (sessionState.phase == .authPending || sessionState.phase == .connected) else {
-            return
-        }
-
-        do {
-            let changed = try routeManager.restoreService(.dns, using: sessionState)
-            guard changed else {
-                return
-            }
-            try routeManager.flushDNS()
-            EventLog.append(note: "Repaired split-tunnel DNS settings after a health check failure.",
-                            phase: sessionState.phase)
-        } catch {
-            if Self.splitDNSRepairFailureRequiresFlush(error) {
-                do {
-                    try routeManager.flushDNS()
-                } catch {
-                    EventLog.append(note: "Could not flush DNS after a partial split-tunnel DNS repair: \(error.localizedDescription)",
-                                    phase: sessionState.phase)
-                }
-            }
-            EventLog.append(note: "Could not repair split-tunnel DNS settings after a health check failure: \(error.localizedDescription)",
-                            phase: sessionState.phase)
-        }
-    }
-
 }

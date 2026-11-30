@@ -33,10 +33,8 @@ extension RouteManager {
                 case .matching: break
                 }
             } catch {
-                let failure = error as NSError
                 let detail = "\(domain) (\(error.localizedDescription))"
-                if failure.domain == NSPOSIXErrorDomain,
-                   [EPERM, ELOOP, EMLINK, EFTYPE, EFBIG].contains(Int32(failure.code)) {
+                if let code = (error as? POSIXError)?.code, [.EPERM, .ELOOP, .EMLINK, .EFTYPE, .EFBIG].contains(code) {
                     invalid.append(detail)
                 } else {
                     unavailable.append(detail)
@@ -118,8 +116,8 @@ extension RouteManager {
         var addresses: [String] = []
     }
 
-    static func resolveAddresses(host: String, server: String?, dualStack: Bool, timeout: Int) -> [String]? {
-        guard NetworkValidation.isValidDomainName(host), (1...30).contains(timeout) else { return nil }
+    static func resolveAddresses(host: String, server: String?, dualStack: Bool, timeout: Int) -> [String] {
+        guard NetworkValidation.isValidDomainName(host) else { return [] }
         let answers = DNSAnswers()
         let context = Unmanaged.passUnretained(answers).toOpaque()
         let callback: cwru_address_callback_t = { context, address in
@@ -127,22 +125,20 @@ extension RouteManager {
             let answers = Unmanaged<DNSAnswers>.fromOpaque(context).takeUnretainedValue()
             if answers.addresses.count < 256 { answers.addresses.append(String(cString: address)) }
         }
-        let complete: Bool
         if let server {
-            complete = cwru_resolve_gateway(host, server, Int32(timeout), callback, context)
-        } else {
-            complete = cwru_resolve_addresses(host, dualStack, Int32(timeout), callback, context)
+            cwru_resolve_gateway(host, server, Int32(timeout), callback, context)
+            return answers.addresses
         }
-        return complete ? answers.addresses : nil
+        return cwru_resolve_addresses(host, dualStack, Int32(timeout), callback, context) ? answers.addresses : []
     }
 
-    typealias AddressLookup = (String, String?, Bool, Int) -> [String]?
+    typealias AddressLookup = (String, String?, Bool, Int) -> [String]
 
     static func resolveHostUsingBootstrap(host: String, servers: [String], timeoutSeconds: Int,
                                          lookup: AddressLookup = resolveAddresses) -> String? {
         guard !NetworkValidation.isValidIPAddress(host), NetworkValidation.isValidDomainName(host) else { return nil }
         for server in servers where NetworkValidation.isValidIPAddress(server) {
-            if let address = lookup(host, server, false, timeoutSeconds)?.first(where: {
+            if let address = lookup(host, server, false, timeoutSeconds).first(where: {
                 NetworkValidation.isValidIPv4Address($0) && !isUnusableRemoteIPv4Address($0)
             }) { return address }
         }
@@ -151,8 +147,8 @@ extension RouteManager {
 
     static func systemResolverSinkholes(host: String, timeoutSeconds: Int, dualStack: Bool,
                                         lookup: AddressLookup = resolveAddresses) -> Bool {
-        guard NetworkValidation.isValidDomainName(host),
-              let addresses = lookup(host, nil, dualStack, timeoutSeconds), !addresses.isEmpty else { return false }
+        let addresses = NetworkValidation.isValidDomainName(host) ? lookup(host, nil, dualStack, timeoutSeconds) : []
+        guard !addresses.isEmpty else { return false }
         return addresses.allSatisfy { address in
             isUnusableRemoteIPv4Address(address) || address == "::1" || address == "::"
         }
@@ -270,8 +266,6 @@ extension RouteManager {
     }
 
     private static func isMissingFileError(_ error: Error) -> Bool {
-        let failure = error as NSError
-        return (failure.domain == NSPOSIXErrorDomain && failure.code == Int(ENOENT))
-            || (failure.domain == NSCocoaErrorDomain && failure.code == NSFileReadNoSuchFileError)
+        (error as? POSIXError)?.code == .ENOENT
     }
 }

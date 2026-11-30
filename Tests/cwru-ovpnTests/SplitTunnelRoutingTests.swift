@@ -12,7 +12,7 @@ struct SplitTunnelRoutingTests {
         let policy = CampusNetworkPolicy(ipv4Routes: [], dnsDomains: [], dnsServers: [])
         let session = makeSessionState(
             pid: 75, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: ["1.1.1.1"], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true, vpnIPv6: nil)
         let mock = MockSystem(
@@ -33,7 +33,7 @@ struct SplitTunnelRoutingTests {
                                        dnsDomains: ["case.edu"], dnsServers: ["129.22.4.32"])
         var session = makeSessionState(
             pid: 73, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: ["1.1.1.1"], originalSearchDomains: [], originalIPv6Mode: "Automatic",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         let mock = MockSystem(
@@ -58,9 +58,9 @@ struct SplitTunnelRoutingTests {
     @Test
     func splitMonitorRejectsATunnelDefaultRoute() throws {
         let policy = CampusNetworkPolicy(ipv4Routes: [], dnsDomains: [], dnsServers: [])
-        let session = makeSessionState(
+        var session = makeSessionState(
             pid: 74, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: ["1.1.1.1"], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         let mock = MockSystem(
@@ -70,7 +70,7 @@ struct SplitTunnelRoutingTests {
         try CommandRunner.withCommandHandler(system: mock, mock.handle) {
             let manager = RouteManager(campusPolicy: policy)
             #expect(throws: RouteManagerError.self) {
-                try manager.monitorSplitTunnel(using: session)
+                try manager.monitorTunnel(using: &session, persistPreparedState: persistPreparedState)
             }
             #expect(manager.splitTunnelHealthChecks(using: session).first { $0.name == "routes" }?.status == .fail)
         }
@@ -81,7 +81,7 @@ struct SplitTunnelRoutingTests {
         let policy = CampusNetworkPolicy(ipv4Routes: ["129.22.0.0/16"], dnsDomains: [], dnsServers: [])
         var session = makeSessionState(
             pid: 72, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: ["1.1.1.1"], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         session.appliedSplitIPv4Routes = ["129.22.0.0/16"]
@@ -118,11 +118,11 @@ struct SplitTunnelRoutingTests {
                 initialIPv6Routes: scenario == "ipv6-default" ? ["default": "utun7"] : [:])
             try CommandRunner.withCommandHandler(system: mock, mock.handle) {
                 let manager = RouteManager(campusPolicy: policy)
-                if ["safe", "unowned", "host-flag"].contains(scenario) {
-                    try manager.validateNetworkSafetyWhileSettling(using: state)
+                if ["safe", "unowned", "host-flag", "scoped"].contains(scenario) {
+                    try manager.validateSettlingNetworkSafety(using: state)
                 } else {
                     #expect(throws: RouteManagerError.self) {
-                        try manager.validateNetworkSafetyWhileSettling(using: state)
+                        try manager.validateSettlingNetworkSafety(using: state)
                     }
                 }
             }
@@ -135,7 +135,7 @@ struct SplitTunnelRoutingTests {
         let policy = CampusNetworkPolicy(ipv4Routes: ["129.22.0.0/16"], dnsDomains: [], dnsServers: [])
         var state = makeSessionState(
             pid: 76, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
-            physicalGateway: "192.168.1.1", physicalInterface: "en0", physicalServiceName: "Wi-Fi",
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
             originalDNSServers: ["1.1.1.1"], originalSearchDomains: [], originalIPv6Mode: "Off",
             tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         state.connectedServerAddress = "129.22.9.9"
@@ -156,8 +156,8 @@ struct SplitTunnelRoutingTests {
             #expect(manager.splitTunnelRoutingIsSafe(tunnelName: "utun7", using: state,
                                                       ipv4Entries: try manager.ipv4RoutingTableEntries(),
                                                       ipv6Entries: try manager.ipv6RoutingTableEntries()))
-            try manager.validateNetworkSafetyWhileSettling(using: state)
-            #expect(try manager.cleanup(using: state))
+            try manager.validateSettlingNetworkSafety(using: state)
+            #expect(try manager.cleanup(using: state, persist: persistPreparedState))
             #expect(try manager.ipv4RoutingTableEntries().contains {
                 $0.destination == controlRoute.destination && $0.gateway == controlRoute.gateway
                     && $0.interfaceName == controlRoute.interfaceName && $0.flags == flags
@@ -182,7 +182,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -317,7 +316,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Automatic",
@@ -384,7 +382,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: nil,
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: [],
             originalIPv6Mode: "Automatic",
@@ -420,7 +417,7 @@ struct SplitTunnelRoutingTests {
             #expect(ipv4Overrides == ["129.22.4.0/24"])
             #expect(ipv6Overrides == ["2606:ea00:4::/48"])
             #expect(throws: RouteManagerError.self) {
-                _ = try manager.monitorSplitTunnel(using: session)
+                _ = try manager.monitorTunnel(using: &session, persistPreparedState: persistPreparedState)
             }
         }
     }
@@ -439,7 +436,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -483,7 +479,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -515,7 +510,6 @@ struct SplitTunnelRoutingTests {
                 mockSystem.recordedCommands.isEmpty,
                 "Split tunnel should reject missing tunnel IPv4 before mutating network state.")
         }
-
     }
 
     @Test
@@ -531,7 +525,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -581,55 +574,30 @@ struct SplitTunnelRoutingTests {
     }
 
     @Test
-    func splitTunnelSkipsIPv6WithoutTunnelIPv6Address() throws {
+    func campusResolversWaitForTunnelRoutesToTheirServers() throws {
         let configuration = CampusNetworkPolicy(
-            ipv4Routes: [],
-            ipv6Routes: ["2606:ea00::/32"],
+            ipv4Routes: ["129.22.0.0/16"],
             dnsDomains: ["case.edu"],
             dnsServers: ["129.22.4.32"],
         )
         var session = makeSessionState(
-            pid: 1014,
-            profilePath: "/tmp/profile.ovpn",
-            configFilePath: "/tmp/config.json",
-            physicalGateway: "192.168.1.1",
-            physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
-            originalDNSServers: ["1.1.1.1"],
-            originalSearchDomains: ["home"],
-            originalIPv6Mode: "Automatic",
-            tunnelName: "utun7",
-            tunnelMode: .split,
-            cleanupNeeded: true
-        )
-        session.vpnIPv6 = nil
-        session.pushedDNS = makeTunnelDNS(servers: ["129.22.4.32"])
-
+            pid: 1015, profilePath: "/tmp/profile.ovpn", configFilePath: nil,
+            physicalGateway: "192.168.1.1", physicalInterface: "en0",
+            originalDNSServers: ["1.1.1.1"], originalSearchDomains: [], originalIPv6Mode: "Automatic",
+            tunnelName: "utun7", tunnelMode: .split, cleanupNeeded: true)
         let mockSystem = MockSystem(
-            serviceName: "Wi-Fi",
-            physicalGateway: "192.168.1.1",
-            physicalInterface: "en0",
-            physicalDNSServers: ["1.1.1.1"],
-            physicalSearchDomains: ["home"],
-            ipv6Mode: "Automatic",
-            tunnelInterfaces: ["utun7"])
-
-        try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
-            try RouteManager(campusPolicy: configuration).applySplitTunnel(
-                using: &session, persistPreparedState: persistPreparedState)
+            serviceName: "Wi-Fi", physicalGateway: "192.168.1.1", physicalInterface: "en0",
+            physicalDNSServers: ["1.1.1.1"], physicalSearchDomains: [], ipv6Mode: "Automatic",
+            tunnelInterfaces: ["utun7"],
+            initialRoutes: [MockSystem.RouteRecord(destination: "129.22.4.0/24", gateway: "192.168.1.1", interfaceName: "en0")])
+        try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) { () throws -> Void in
+            let manager = RouteManager(campusPolicy: configuration)
+            #expect(throws: RouteManagerError.self) {
+                try manager.applySplitTunnel(using: &session, persistPreparedState: persistPreparedState)
+            }
+            #expect(!FileManager.default.fileExists(atPath: ResolverPaths.fileURL(for: "case.edu", in: manager.resolverDirectory).path),
+                    "Campus queries must not be steered to a DNS server that a physical route still reaches.")
         }
-        #expect(
-            session.appliedSplitIPv6Routes == [],
-            "Split tunnel should persist no IPv6 routes when the tunnel has no IPv6 address.")
-        #expect(
-            !mockSystem.recordedCommands.contains(
-                "/sbin/route -n add -inet6 2606:ea00::/32 -interface utun7"),
-            "Split tunnel should not install the fixed IPv6 route when the tunnel has no IPv6 address."
-        )
-        #expect(
-            session.appliedScopedDNSDomains?.contains("0.0.a.e.6.0.6.2.ip6.arpa") != true,
-            "Split tunnel should not install an IPv6 reverse resolver zone when the IPv6 route is inactive."
-        )
     }
 
     @Test
@@ -650,7 +618,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -753,7 +720,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -827,7 +793,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -890,7 +855,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -957,7 +921,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1039,7 +1002,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Manual",
@@ -1083,7 +1045,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["10.8.0.2"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Off",
@@ -1111,8 +1072,7 @@ struct SplitTunnelRoutingTests {
 
         try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
             let stillConnected = try RouteManager(campusPolicy: configuration)
-                .monitorSplitTunnel(
-                    using: session)
+                .monitorTunnel(using: &session, persistPreparedState: persistPreparedState)
             #expect(
                 stillConnected,
                 "Route monitor should keep the session connected when physical IPv6 changes outside split ownership."
@@ -1134,13 +1094,12 @@ struct SplitTunnelRoutingTests {
             dnsDomains: [],
             dnsServers: [],
         )
-        let session = makeSessionState(
+        var session = makeSessionState(
             pid: 1015,
             profilePath: "/tmp/profile.ovpn",
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1169,7 +1128,7 @@ struct SplitTunnelRoutingTests {
 
         let stillConnected = try withResolverDirectory(resolverDirectory) {
             try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
-                try RouteManager(campusPolicy: configuration).monitorSplitTunnel(using: session)
+                try RouteManager(campusPolicy: configuration).monitorTunnel(using: &session, persistPreparedState: persistPreparedState)
             }
         }
 
@@ -1207,7 +1166,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1230,7 +1188,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1259,7 +1216,6 @@ struct SplitTunnelRoutingTests {
                 configFilePath: "/tmp/config.json",
                 physicalGateway: "192.168.1.1",
                 physicalInterface: "en0",
-                physicalServiceName: "Wi-Fi",
                 originalDNSServers: ["1.1.1.1"],
                 originalSearchDomains: ["home"],
                 originalIPv6Mode: "Automatic",
@@ -1365,7 +1321,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1414,7 +1369,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",
@@ -1456,7 +1410,7 @@ struct SplitTunnelRoutingTests {
                 mockSystem.releaseTunnelInterface(named: "utun7")
                 let healthy = try CommandRunner.withCommandHandler(system: mockSystem, mockSystem.handle) {
                     let manager = RouteManager(campusPolicy: configuration)
-                    let healthy = try manager.cleanup(using: session)
+                    let healthy = try manager.cleanup(using: session, persist: persistPreparedState)
                     #expect(try !manager.ipv4RoutingTableEntries().contains { $0.interfaceName == "utun7" })
                     return healthy
                 }
@@ -1486,7 +1440,6 @@ struct SplitTunnelRoutingTests {
             configFilePath: "/tmp/config.json",
             physicalGateway: "192.168.1.1",
             physicalInterface: "en0",
-            physicalServiceName: "Wi-Fi",
             originalDNSServers: ["1.1.1.1"],
             originalSearchDomains: ["home"],
             originalIPv6Mode: "Automatic",

@@ -208,9 +208,9 @@ struct ConfigurationTests {
                 "Default config discovery should prefer the home config over current-directory config."
             )
 
-            let homeLoaded = try AppConfig.load(
+            let homeLoaded = try AppConfig.resolve(
                 explicitConfigPath: nil,
-                homeConfigFile: homeConfig)
+                homeConfigFile: homeConfig).configuration
             #expect(
                 homeLoaded.tunnelMode == .full,
                 "Default config discovery should load the home config when both candidates exist.")
@@ -221,9 +221,9 @@ struct ConfigurationTests {
                     explicitConfigPath: nil,
                     homeConfigFile: homeConfig).url == nil,
                 "Default config discovery should ignore current-directory config files.")
-            let defaulted = try AppConfig.load(
+            let defaulted = try AppConfig.resolve(
                 explicitConfigPath: nil,
-                homeConfigFile: homeConfig)
+                homeConfigFile: homeConfig).configuration
             #expect(
                 defaulted.tunnelMode == AppConfig.defaults.tunnelMode,
                 "Missing home config should use built-in defaults.")
@@ -239,7 +239,7 @@ struct ConfigurationTests {
         let link = directory.appendingPathComponent("config-link.json")
         try #"{"privacyMode":false}"#.write(to: target, atomically: true, encoding: .utf8)
 
-        let loaded = try AppConfig.load(explicitConfigPath: target.path)
+        let loaded = try AppConfig.resolve(explicitConfigPath: target.path).configuration
         #expect(
             !loaded.privacyMode,
             "Config loading should accept regular config files.")
@@ -248,7 +248,7 @@ struct ConfigurationTests {
             symlink(target.path, link.path) == 0,
             "Failed to create config symlink fixture.")
         #expect(throws: (any Error).self, "Config loading should reject symlinked config files.") {
-            _ = try AppConfig.load(explicitConfigPath: link.path)
+            _ = try AppConfig.resolve(explicitConfigPath: link.path)
         }
     }
 
@@ -272,47 +272,24 @@ struct ConfigurationTests {
             atomically: true,
             encoding: .utf8)
 
-        let intent = try PrivilegedConnectIntent.resolve(
-            configFilePath: configURL.path,
-            verbosityOverride: .debug,
-            tunnelModeOverride: .full,
-            homeConfigFile: configURL,
-            homeProfileFile: profileURL)
+        let resolved = try AppConfig.resolve(explicitConfigPath: configURL.path, homeConfigFile: configURL)
+        let intent = try PrivilegedConnectIntent(configFileURL: resolved.url,
+                                                 configuration: resolved.configuration,
+                                                 verbosity: .debug,
+                                                 tunnelMode: .full,
+                                                 homeProfileFile: profileURL)
+        #expect(intent.profilePath == profileURL.standardized.path)
+        #expect(intent.configFilePath == configURL.standardized.path)
+        #expect(intent.verbosity == .debug && intent.tunnelMode == .full && intent.configuration.preventSleep)
         #expect(
-            intent.profilePath == profileURL.standardized.path,
-            "Privileged connect intent should always use the setup-installed profile path.")
-        #expect(
-            intent.configFilePath == configURL.standardized.path,
-            "Privileged connect intent should standardize the resolved config path.")
-        #expect(
-            intent.verbosity == .debug,
-            "Privileged connect intent should honor explicit verbosity.")
-        #expect(
-            intent.tunnelMode == .full,
-            "Privileged connect intent should honor explicit tunnel mode.")
-        #expect(
-            intent.configuration.preventSleep,
-            "Privileged connect intent should use preventSleep from config.")
-        #expect(
-            intent.configuration.privacyMode,
-            "Privileged connect intent should carry the validated configuration into the controller."
-        )
+            try JSONDecoder().decode(PrivilegedConnectIntent.self, from: JSONEncoder().encode(intent)) == intent,
+            "The launchd controller must receive exactly the intent the launcher resolved.")
 
-        let defaultIntent = try PrivilegedConnectIntent.resolve(
-            configFilePath: nil,
-            verbosityOverride: nil,
-            tunnelModeOverride: nil,
-            homeConfigFile: configURL,
-            homeProfileFile: profileURL)
-        #expect(
-            defaultIntent.configFilePath == configURL.standardized.path,
-            "Passwordless privileged connect should discover the home config file.")
-        #expect(
-            defaultIntent.tunnelMode == .split,
-            "Passwordless privileged connect should take the tunnel mode from config.")
-        #expect(
-            defaultIntent.verbosity == .daily,
-            "Passwordless privileged connect should use the default verbosity.")
+        try FileManager.default.removeItem(at: profileURL)
+        #expect(throws: CLIError.self) {
+            _ = try PrivilegedConnectIntent(configFileURL: nil, configuration: .defaults, verbosity: .daily,
+                                            tunnelMode: .split, homeProfileFile: profileURL)
+        }
     }
 
     @Test

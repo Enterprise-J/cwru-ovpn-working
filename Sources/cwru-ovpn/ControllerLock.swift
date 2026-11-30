@@ -10,31 +10,33 @@ enum ControllerLockError: LocalizedError {
 }
 
 final class ControllerLock {
-    static let fileName = "controller.lock"
+    let fileDescriptor: Int32
 
-    private let fileDescriptor: Int32
-
-    init(in store: StateDirectory = StateDirectory(),
-         fileName: String = ControllerLock.fileName,
-         createDirectoryIfMissing: Bool = true) throws {
-        fileDescriptor = try store.withAnchor(createIfMissing: createDirectoryIfMissing) { directoryFD, userID, groupID in
+    init(in store: StateDirectory = StateDirectory()) throws {
+        fileDescriptor = try store.withLifecycleLockDirectory { directoryFD, name, userID, groupID in
             let descriptor = try AnchoredFileIO.openOwnedRegularFileForLock(in: directoryFD,
-                                                                            name: fileName,
+                                                                            name: name,
                                                                             userID: userID,
                                                                             groupID: groupID)
             do {
-                try AnchoredFileIO.lock(descriptor, in: directoryFD, name: fileName, nonblocking: true)
+                try AnchoredFileIO.lock(descriptor, in: directoryFD, name: name, nonblocking: true)
                 return descriptor
             } catch {
-                _ = flock(descriptor, LOCK_UN)
                 close(descriptor)
                 throw error
             }
         }
     }
 
+    init(adopting descriptor: Int32) throws {
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            close(descriptor)
+            throw ControllerLockError.busy
+        }
+        fileDescriptor = descriptor
+    }
+
     deinit {
-        _ = flock(fileDescriptor, LOCK_UN)
         close(fileDescriptor)
     }
 }

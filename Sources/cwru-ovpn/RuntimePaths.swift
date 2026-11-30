@@ -2,27 +2,26 @@ import Foundation
 import Darwin
 
 enum RuntimePaths {
-    static var userHomeDirectory: URL {
-        if let sudoIdentity = try? ExecutionIdentity.validatedSudoUserIfAvailable() {
-            return sudoIdentity.homeDirectory
-        }
-        return FileManager.default.homeDirectoryForCurrentUser
-    }
-
     static var homeStateDirectory: URL {
-        userHomeDirectory.appendingPathComponent(AppIdentity.stateDirectoryName, isDirectory: true)
+        get throws { homeStateDirectory(of: try ExecutionIdentity.invokingUser()) }
     }
 
     static var homeConfigFile: URL {
-        homeStateDirectory.appendingPathComponent("config.json")
+        get throws { try homeStateDirectory.appendingPathComponent("config.json") }
     }
 
+    static let profileFileName = "profile.ovpn"
+
     static var homeProfileFile: URL {
-        homeStateDirectory.appendingPathComponent("profile.ovpn")
+        get throws { try homeStateDirectory.appendingPathComponent(profileFileName) }
     }
 
     static var eventLogFile: URL {
-        homeStateDirectory.appendingPathComponent(EventLog.fileName)
+        get throws { try homeStateDirectory.appendingPathComponent(EventLog.fileName) }
+    }
+
+    static func homeStateDirectory(of owner: ResolvedUserIdentity) -> URL {
+        owner.homeDirectory.appendingPathComponent(AppIdentity.stateDirectoryName, isDirectory: true)
     }
 
     static let sudoersFile = URL(fileURLWithPath: "/private/etc/sudoers.d/\(AppIdentity.executableName)")
@@ -52,7 +51,7 @@ enum RuntimePaths {
     static func withHomeStateDirectoryAnchor<T>(createIfMissing: Bool = true,
                                                 body: (Int32, uid_t, gid_t) throws -> T) throws -> T {
         let owner = try ExecutionIdentity.invokingUser()
-        return try AnchoredFileIO.withDirectory(at: homeStateDirectory,
+        return try AnchoredFileIO.withDirectory(at: homeStateDirectory(of: owner),
                                                 parentUserID: owner.userID,
                                                 parentGroupID: owner.groupID,
                                                 userID: owner.userID,
@@ -107,7 +106,7 @@ enum RuntimePaths {
 
     static func removeHomeStateDirectory() throws -> Bool {
         let owner = try ExecutionIdentity.invokingUser()
-        return try AnchoredFileIO.removeDirectoryTree(at: homeStateDirectory,
+        return try AnchoredFileIO.removeDirectoryTree(at: homeStateDirectory(of: owner),
                                                       parentUserID: owner.userID,
                                                       parentGroupID: owner.groupID)
     }

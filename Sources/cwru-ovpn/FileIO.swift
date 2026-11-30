@@ -2,6 +2,29 @@ import Darwin
 import Foundation
 
 enum FileIO {
+    static func assertNoModifyingACL(_ acl: acl_t?, path: String) throws {
+        guard let acl else {
+            guard errno == ENOENT else { throw failure("Failed to inspect the access control list of \(path)", errno) }
+            return
+        }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        let modifying = [ACL_WRITE_DATA, ACL_APPEND_DATA, ACL_DELETE, ACL_DELETE_CHILD, ACL_WRITE_ATTRIBUTES,
+                         ACL_WRITE_EXTATTRIBUTES, ACL_WRITE_SECURITY, ACL_CHANGE_OWNER]
+        var entry: acl_entry_t?
+        var position = ACL_FIRST_ENTRY.rawValue
+        while acl_get_entry(acl, position, &entry) == 0 {
+            position = ACL_NEXT_ENTRY.rawValue
+            var tag = ACL_UNDEFINED_TAG
+            var permissions: acl_permset_t?
+            guard acl_get_tag_type(entry, &tag) == 0, acl_get_permset(entry, &permissions) == 0 else {
+                throw failure("Failed to read the access control list of \(path)", errno)
+            }
+            if tag == ACL_EXTENDED_ALLOW, modifying.contains(where: { acl_get_perm_np(permissions, $0) == 1 }) {
+                throw posixError(EPERM, "Refusing \(path): an access control entry grants modification rights.")
+            }
+        }
+    }
+
     static func readAll(from fileDescriptor: Int32, maximumBytes: Int) throws -> Data {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
