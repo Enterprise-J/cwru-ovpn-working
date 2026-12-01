@@ -39,7 +39,7 @@ pinned_checkout() {
   if [[ -n $override ]]; then set -- "$override"; fi
   for candidate in "$@"; do
     if git -C "$candidate" cat-file -e "$pin^{commit}" 2>/dev/null; then
-      (cd "$candidate" && pwd)
+      (cd -P "$candidate" && pwd)
       return
     fi
   done

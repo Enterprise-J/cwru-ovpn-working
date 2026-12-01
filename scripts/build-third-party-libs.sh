@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 script=${BASH_SOURCE[0]}
-root=$(cd "$(dirname "$script")/.." && pwd)
+root=$(cd -P "$(dirname "$script")/.." && pwd)
 source "$root/scripts/common.sh"
 source "$root/scripts/dependency-pins.env"
 if [[ $script == "$0" ]]; then
@@ -97,7 +97,7 @@ META
   tar -xzf "$work/$lz4_file" --strip-components 1 -C "$stage/lz4"
   flags="-mmacosx-version-min=$major.0 -isysroot $sdk"
   (
-    cd "$stage/openssl"
+    cd -P "$stage/openssl"
     env "${tools[@]}" CFLAGS="$flags" CXXFLAGS="$flags" LDFLAGS="$flags" \
       ./Configure darwin64-arm64-cc no-apps no-autoload-config no-docs no-dso no-module no-shared no-tests \
       --prefix=/usr --libdir=lib --openssldir=/var/empty
