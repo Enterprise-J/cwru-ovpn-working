@@ -66,10 +66,23 @@ verify_dependency_trees() {
   require_value "Asio tree digest" "$digest" "$ASIO_TREE_SHA256"
 }
 
-third_party_build_root() {
-  local directory=${CWRU_OVPN_THIRD_PARTY_BUILD_ROOT:-$root/.build/third-party}
+third_party_path() {
+  local directory=$1
   [[ $directory == /* ]] || directory=$PWD/$directory
+  if [[ $directory == *$'\n'* || $directory == *$'\r'* ]]; then
+    echo "${0##*/}: the third-party build root and source cache must not contain a line break." >&2
+    return 1
+  fi
   printf '%s\n' "$directory"
+}
+
+third_party_build_root() {
+  third_party_path "${CWRU_OVPN_THIRD_PARTY_BUILD_ROOT:-$root/.build/third-party}"
+}
+
+set_third_party_paths() {
+  build_root=$(third_party_build_root)
+  archive_cache=$(third_party_path "${CWRU_OVPN_THIRD_PARTY_SOURCE_CACHE:-$build_root/sources}")
 }
 
 with_third_party_lock() {
@@ -79,7 +92,7 @@ with_third_party_lock() {
 
 copy_third_party_prefix() {
   local target="$build_root/macos$1" destination=$2 digest expected
-  if [[ ! -f $target/build-metadata.txt || ! -d $target/prefix || ! -f $target/prefix-sha256.txt ]]; then
+  if [[ ! -d $target/prefix || ! -f $target/prefix-sha256.txt ]]; then
     echo "Run ./scripts/test.sh t1 without sudo first." >&2
     return 1
   fi

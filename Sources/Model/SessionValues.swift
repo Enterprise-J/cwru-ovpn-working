@@ -48,23 +48,32 @@ package struct TunnelDNS: Codable, Equatable, Sendable {
 
     package var addresses: [String] { servers.sorted { $0.priority < $1.priority }.flatMap(\.addresses).uniqued() }
 
-    private struct InvalidDNS: LocalizedError {
-        let reason: String
-        var errorDescription: String? { "Could not inspect the physical DNS configuration: \(reason)" }
+    private enum InvalidDNS: MessageError {
+        case searchDomain, domainSpecificUpstream, securityOrTransport, endpoint
+
+        var message: Message {
+            let reason: Message = switch self {
+            case .searchDomain: "The pushed search domain is invalid."
+            case .domainSpecificUpstream: "A domain-specific upstream cannot serve as a default resolver."
+            case .securityOrTransport: "The pushed DNS transport or security requirement is unsupported."
+            case .endpoint: "The pushed DNS endpoint requires an unsupported address or port."
+            }
+            return "Could not inspect the physical DNS configuration: \(reason)"
+        }
     }
 
     package func validateForSystemDNS() throws {
         guard searchDomains.allSatisfy(NetworkValidation.isValidDomainName) else {
-            throw InvalidDNS(reason: "The pushed search domain is invalid.")
+            throw InvalidDNS.searchDomain
         }
         for server in servers {
-            guard server.domains.isEmpty else { throw InvalidDNS(reason: "A domain-specific upstream cannot serve as a default resolver.") }
+            guard server.domains.isEmpty else { throw InvalidDNS.domainSpecificUpstream }
             guard ["Plain", "Unset"].contains(server.transport), ["No", "Optional", "Unset"].contains(server.security), server.sni.isEmpty else {
-                throw InvalidDNS(reason: "The pushed DNS transport or security requirement is unsupported.")
+                throw InvalidDNS.securityOrTransport
             }
             guard !server.addresses.isEmpty, server.addresses.count == server.ports.count,
                   server.addresses.allSatisfy(NetworkValidation.isValidIPAddress), server.ports.allSatisfy({ $0 == 0 || $0 == 53 }) else {
-                throw InvalidDNS(reason: "The pushed DNS endpoint requires an unsupported address or port.")
+                throw InvalidDNS.endpoint
             }
         }
     }
@@ -85,8 +94,8 @@ package struct TunnelSnapshot: Equatable, Sendable {
 
 package struct Alert: Codable, Equatable, Sendable {
     package enum Style: String, Codable, Sendable { case critical, warning, informational }
-    package let style: Style, message: String
-    package init(style: Style, message: String) {
+    package let style: Style, message: Message
+    package init(style: Style, message: Message) {
         self.style = style
         self.message = message
     }
@@ -121,62 +130,35 @@ package struct HealthInputs: Codable, Equatable, Sendable {
 
 package struct StatusProjection: Codable, Equatable, Sendable {
     package let session: UUID, controller: ProcessStamp?, phase: SessionPhase, mode: AppTunnelMode?
-    package let pendingMode: AppTunnelMode?, pendingDetail: String?, transportHealth: TransportHealth?
+    package let pendingMode: AppTunnelMode?, pendingDetail: Message?, transportHealth: TransportHealth?
     package let startedAt: Date?, connectedAt: Date?, gatewayHost: String?, configFilePath: String?, profilePath: String?
-    package let detail: String?, recoveryMessage: String?, health: HealthInputs?
+    package let detail: Message?, recoveryMessage: Message?, health: HealthInputs?
     package init(session: UUID, controller: ProcessStamp? = nil, phase: SessionPhase, mode: AppTunnelMode? = nil,
-                 pendingMode: AppTunnelMode? = nil, pendingDetail: String? = nil, transportHealth: TransportHealth? = nil,
+                 pendingMode: AppTunnelMode? = nil, pendingDetail: Message? = nil, transportHealth: TransportHealth? = nil,
                  startedAt: Date? = nil, connectedAt: Date? = nil, gatewayHost: String? = nil, configFilePath: String? = nil,
-                 profilePath: String? = nil, detail: String? = nil, recoveryMessage: String? = nil, health: HealthInputs? = nil) {
+                 profilePath: String? = nil, detail: Message? = nil, recoveryMessage: Message? = nil, health: HealthInputs? = nil) {
         self.session = session
         self.controller = controller
         self.phase = phase
         self.mode = mode
         self.pendingMode = pendingMode
-        self.pendingDetail = pendingDetail.map(Redaction.detail)
+        self.pendingDetail = pendingDetail
         self.transportHealth = transportHealth
         self.startedAt = startedAt
         self.connectedAt = connectedAt
         self.gatewayHost = gatewayHost
         self.configFilePath = configFilePath
         self.profilePath = profilePath
-        self.detail = detail.map(Redaction.detail)
-        self.recoveryMessage = recoveryMessage.map(Redaction.detail)
+        self.detail = detail
+        self.recoveryMessage = recoveryMessage
         self.health = health
-    }
-
-    package init(from decoder: any Decoder) throws {
-        let fields = try decoder.container(keyedBy: CodingKeys.self)
-        func storedText(_ key: CodingKeys) throws -> String? {
-            guard let value = try fields.decodeIfPresent(String.self, forKey: key) else { return nil }
-            guard value.utf8.count <= Redaction.maximumDetailBytes,
-                  value.unicodeScalars.allSatisfy({ $0.properties.generalCategory != .control }) else {
-                throw DecodingError.dataCorruptedError(forKey: key, in: fields, debugDescription: "Invalid projection text.")
-            }
-            return value
-        }
-        session = try fields.decode(UUID.self, forKey: .session)
-        controller = try fields.decodeIfPresent(ProcessStamp.self, forKey: .controller)
-        phase = try fields.decode(SessionPhase.self, forKey: .phase)
-        mode = try fields.decodeIfPresent(AppTunnelMode.self, forKey: .mode)
-        pendingMode = try fields.decodeIfPresent(AppTunnelMode.self, forKey: .pendingMode)
-        pendingDetail = try storedText(.pendingDetail)
-        transportHealth = try fields.decodeIfPresent(TransportHealth.self, forKey: .transportHealth)
-        startedAt = try fields.decodeIfPresent(Date.self, forKey: .startedAt)
-        connectedAt = try fields.decodeIfPresent(Date.self, forKey: .connectedAt)
-        gatewayHost = try fields.decodeIfPresent(String.self, forKey: .gatewayHost)
-        configFilePath = try fields.decodeIfPresent(String.self, forKey: .configFilePath)
-        profilePath = try fields.decodeIfPresent(String.self, forKey: .profilePath)
-        detail = try storedText(.detail)
-        recoveryMessage = try storedText(.recoveryMessage)
-        health = try fields.decodeIfPresent(HealthInputs.self, forKey: .health)
     }
 }
 
 package struct StatusView: Codable, Equatable, Sendable {
-    package let phase: SessionPhase, mode: AppTunnelMode, pendingMode: AppTunnelMode?, detail: String?, transportHealth: TransportHealth?
+    package let phase: SessionPhase, mode: AppTunnelMode, pendingMode: AppTunnelMode?, detail: Message?, transportHealth: TransportHealth?
     package let connectedAt: Date?, gatewayHost: String?, canRetrySignIn: Bool
-    package init(phase: SessionPhase, mode: AppTunnelMode, pendingMode: AppTunnelMode?, detail: String?, transportHealth: TransportHealth?,
+    package init(phase: SessionPhase, mode: AppTunnelMode, pendingMode: AppTunnelMode?, detail: Message?, transportHealth: TransportHealth?,
                  connectedAt: Date?, gatewayHost: String?, canRetrySignIn: Bool) {
         self.phase = phase
         self.mode = mode

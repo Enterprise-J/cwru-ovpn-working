@@ -4,7 +4,7 @@ script=${BASH_SOURCE[0]}
 root=$(cd "$(dirname "$script")/.." && pwd)
 source "$root/scripts/common.sh"
 source "$root/scripts/dependency-pins.env"
-build_root=$(third_party_build_root)
+set_third_party_paths
 if [[ $script == "$0" ]]; then
   with_third_party_lock /bin/bash -c 'file=$1; shift; source "$file"' "${script##*/}" "$root/scripts/build-third-party-libs.sh" "$@"
   exit
@@ -17,9 +17,7 @@ version=$(app_identity_value version "$root/Sources/Model/AppIdentity.swift")
 validate_macos_versions "$version" "$@"
 force=${CWRU_OVPN_FORCE_THIRD_PARTY_REBUILD:-0}
 case $force in 0|1) ;; *) echo "CWRU_OVPN_FORCE_THIRD_PARTY_REBUILD must be 0 or 1." >&2; exit 1 ;; esac
-archive_cache=${CWRU_OVPN_THIRD_PARTY_SOURCE_CACHE:-$build_root/sources}
 mkdir -p "$archive_cache"
-archive_cache=$(cd "$archive_cache" && pwd)
 openssl_file="openssl-$OPENSSL_VERSION.tar.gz"
 lz4_file="lz4-$LZ4_VERSION.tar.gz"
 openssl_url="https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/$openssl_file"

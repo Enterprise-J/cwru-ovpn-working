@@ -11,6 +11,7 @@ if [[ $tier == t3 && $EUID != 0 ]]; then
   echo "Run the privileged tests with sudo -E." >&2
   exit 1
 fi
+set_third_party_paths
 host=$(sw_vers -productVersion)
 export CWRU_OVPN_MACOS_DEPLOYMENT_TARGET=${CWRU_OVPN_MACOS_DEPLOYMENT_TARGET:-${host%%.*}.0}
 major=${CWRU_OVPN_MACOS_DEPLOYMENT_TARGET%%.*}
@@ -40,7 +41,6 @@ build_and_copy_prefix() {
   ' build-third-party-libs.sh "$root/scripts/build-third-party-libs.sh" "$major" "$prefix"
 }
 
-build_root=$(third_party_build_root)
 prefix="$work/prefix"
 export CWRU_OVPN_THIRD_PARTY_PREFIX="$prefix" CWRU_OVPN_STATIC_THIRD_PARTY=1
 if [[ $tier != t3 ]]; then locate_dependencies; fi

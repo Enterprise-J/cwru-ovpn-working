@@ -28,9 +28,8 @@ func appIdentityVersion() -> String {
 guard let major = deploymentTarget.split(separator: ".").first.flatMap({ Int($0) }) else {
     fatalError("Invalid CWRU_OVPN_MACOS_DEPLOYMENT_TARGET: \(deploymentTarget)")
 }
-let version = appIdentityVersion()
 guard major >= minimumSupportedMacOSMajor else {
-    fatalError("cwru-ovpn \(version) supports macOS \(minimumSupportedMacOSMajor) or later.")
+    fatalError("cwru-ovpn \(appIdentityVersion()) supports macOS \(minimumSupportedMacOSMajor) or later.")
 }
 
 let package = Package(

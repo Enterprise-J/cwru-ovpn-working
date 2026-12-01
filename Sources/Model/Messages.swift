@@ -12,26 +12,26 @@ package struct ConnectIntent: Codable, Equatable, Sendable {
     }
 }
 
-package enum StartupOutcome: Codable, Equatable, Sendable { case connected, cancelled, stopped, failed(String) }
+package enum StartupOutcome: Codable, Equatable, Sendable { case connected, cancelled, stopped, failed(Message) }
 package enum LaunchRequest: Codable, Sendable { case handoff(ConnectIntent), cancel }
 package enum LaunchReply: Codable, Equatable, Sendable { case adopted, authenticationPending, outcome(StartupOutcome) }
 package enum ControlRequest: Codable, Sendable { case stop, connect(mode: AppTunnelMode, configPath: String?), watchdogHello(session: UUID) }
 package enum ControlReply: Codable, Equatable, Sendable {
-    case stopping, stopped(recovery: String?)
+    case stopping, stopped(recovery: Message?)
     case alreadyConnected(AppTunnelMode), alreadyConnecting(AppTunnelMode), queuedUntilConnected(AppTunnelMode)
     case pendingCancelled(current: AppTunnelMode, connected: Bool), configMismatch
-    case applied(AppTunnelMode), deferred(String), rolledBack(String), superseded, failed(String), armed, retired
+    case applied(AppTunnelMode), deferred(Message), rolledBack(Message), superseded, failed(Message), armed, retired
 }
 package enum UIUpdate: Codable, Equatable, Sendable {
     case status(StatusView), authenticate(url: URL, ephemeral: Bool, generation: UInt64), closeAuthentication, alert(Alert), terminal(Alert?)
 }
 package enum UIAction: Codable, Equatable, Sendable {
-    case disconnect, selectMode(AppTunnelMode), retrySignIn, signInCancelled(generation: UInt64), signInFailed(generation: UInt64, reason: String)
+    case disconnect, selectMode(AppTunnelMode), retrySignIn, signInCancelled(generation: UInt64), signInFailed(generation: UInt64)
 }
 
-package enum SignInURLError: LocalizedError {
+package enum SignInURLError: MessageError {
     case invalidRequest
-    package var errorDescription: String? { "The VPN server sent an invalid WebAuth request." }
+    package var message: Message { "The VPN server sent an invalid WebAuth request." }
 }
 
 package enum SignInURL {

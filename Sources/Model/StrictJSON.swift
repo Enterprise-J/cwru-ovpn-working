@@ -1,5 +1,18 @@
 import Foundation
 
+package enum JSONFault: MessageError, Equatable {
+    case encoding, duplicateKey, unsupportedKey, invalid
+
+    package var message: Message {
+        switch self {
+        case .encoding: "The text is not UTF-8 JSON."
+        case .duplicateKey: "A key appears twice in one JSON object."
+        case .unsupportedKey: "The JSON text has a key or a case that is not supported."
+        case .invalid: "The JSON text is malformed, or a value in it is missing or not valid."
+        }
+    }
+}
+
 private struct JSONKey: CodingKey {
     let stringValue: String
     var intValue: Int? { nil }
@@ -7,20 +20,15 @@ private struct JSONKey: CodingKey {
     init?(intValue: Int) { return nil }
 }
 
-private func checkedKeys<K: CodingKey>(_ decoder: any Decoder, _ type: K.Type, context: String) throws -> KeyedDecodingContainer<K> {
+private func checkedKeys<K: CodingKey>(_ decoder: any Decoder, _ type: K.Type) throws -> KeyedDecodingContainer<K> {
     let keys = try decoder.container(keyedBy: JSONKey.self).allKeys
-    let unknown = keys.map(\.stringValue).filter { K(stringValue: $0) == nil }.sorted()
-    guard unknown.isEmpty else {
-        let suffix = unknown.count == 1 ? "" : "s"
-        throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
-            debugDescription: "\(context) contains unsupported key\(suffix): \(unknown.joined(separator: ", "))"))
-    }
+    guard keys.allSatisfy({ K(stringValue: $0.stringValue) != nil }) else { throw JSONFault.unsupportedKey }
     return try KeyedDecodingContainer(CheckedObject(base: decoder.container(keyedBy: type)))
 }
 
-package func strictContainer<K: CodingKey & CaseIterable>(_ decoder: any Decoder, keyedBy: K.Type, context: String) throws
+package func strictContainer<K: CodingKey & CaseIterable>(_ decoder: any Decoder, keyedBy: K.Type) throws
     -> KeyedDecodingContainer<K> where K.AllCases.Element == K {
-    try checkedKeys((decoder as? CheckedDecoder)?.base ?? decoder, keyedBy, context: context)
+    try checkedKeys((decoder as? CheckedDecoder)?.base ?? decoder, keyedBy)
 }
 
 private struct CheckedValue<T: Decodable>: Decodable {
@@ -39,7 +47,7 @@ private struct CheckedDecoder: Decoder {
     var codingPath: [any CodingKey] { base.codingPath }
     var userInfo: [CodingUserInfoKey: Any] { base.userInfo }
     func container<K: CodingKey>(keyedBy type: K.Type) throws -> KeyedDecodingContainer<K> {
-        try checkedKeys(base, type, context: codingPath.last?.stringValue ?? "JSON object")
+        try checkedKeys(base, type)
     }
     func singleValueContainer() throws -> any SingleValueDecodingContainer { try CheckedScalar(base: base.singleValueContainer()) }
     func unkeyedContainer() throws -> any UnkeyedDecodingContainer { try CheckedArray(base: base.unkeyedContainer()) }
@@ -110,37 +118,21 @@ package enum StrictJSON {
     }
 
     package static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
-        let bytes = try utf8(data)
-        guard !bytes.contains(0) else {
-            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Unexpected NUL in JSON text."))
-        }
+        guard !data.contains(0) else { throw JSONFault.encoding }
         let decoder = JSONDecoder()
-        try rejectDuplicateKeys(in: bytes, using: decoder)
-        return try decoder.decode(CheckedValue<T>.self, from: bytes).value
-    }
-
-    private static func utf8(_ data: Data) throws -> Data {
-        let signature = Array(data.prefix(4))
-        let (encoding, unitBytes): (String.Encoding, Int)
-        switch signature {
-        case [0, 0, 0xfe, 0xff], [0xff, 0xfe, 0, 0]: (encoding, unitBytes) = (.utf32, 4)
-        case _ where signature.starts(with: [0xfe, 0xff]) || signature.starts(with: [0xff, 0xfe]): (encoding, unitBytes) = (.utf16, 2)
-        case _ where signature.starts(with: [0, 0, 0]): (encoding, unitBytes) = (.utf32BigEndian, 4)
-        case _ where signature.suffix(3).elementsEqual([0, 0, 0]): (encoding, unitBytes) = (.utf32LittleEndian, 4)
-        case _ where signature.first == 0: (encoding, unitBytes) = (.utf16BigEndian, 2)
-        case _ where signature.dropFirst().first == 0: (encoding, unitBytes) = (.utf16LittleEndian, 2)
-        default: return data
+        do {
+            try rejectDuplicateKeys(in: data, using: decoder)
+            return try decoder.decode(CheckedValue<T>.self, from: data).value
+        } catch let fault as any MessageError {
+            throw fault
+        } catch {
+            throw JSONFault.invalid
         }
-        guard data.count.isMultiple(of: unitBytes), let json = String(data: data, encoding: encoding) else {
-            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid JSON text encoding."))
-        }
-        return Data(json.utf8)
     }
 
     private static func rejectDuplicateKeys(in bytes: Data, using decoder: JSONDecoder) throws {
         var objects = [Set<String>]()
         var index = bytes.startIndex
-        let invalid = DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid JSON object or string."))
         while index < bytes.endIndex {
             let start = index
             let byte = bytes[index]
@@ -148,21 +140,21 @@ package enum StrictJSON {
             switch byte {
             case UInt8(ascii: "{"): objects.append([])
             case UInt8(ascii: "}"):
-                guard objects.popLast() != nil else { throw invalid }
+                guard objects.popLast() != nil else { throw JSONFault.invalid }
             case UInt8(ascii: "\""):
                 while index < bytes.endIndex, bytes[index] != UInt8(ascii: "\"") {
                     if bytes[index] == UInt8(ascii: "\\") { bytes.formIndex(after: &index) }
                     if index < bytes.endIndex { bytes.formIndex(after: &index) }
                 }
-                guard index < bytes.endIndex else { throw invalid }
+                guard index < bytes.endIndex else { throw JSONFault.invalid }
                 bytes.formIndex(after: &index)
                 let literal = bytes[start..<index]
                 while index < bytes.endIndex && [9, 10, 13, 32].contains(bytes[index]) { bytes.formIndex(after: &index) }
                 if index < bytes.endIndex, bytes[index] == UInt8(ascii: ":") {
-                    guard !objects.isEmpty else { throw invalid }
+                    guard !objects.isEmpty else { throw JSONFault.invalid }
                     let key = try decoder.decode(String.self, from: Data(literal))
                     guard objects[objects.count - 1].insert(key).inserted else {
-                        throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Duplicate JSON key: \(key)"))
+                        throw JSONFault.duplicateKey
                     }
                 }
             default: break

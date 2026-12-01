@@ -2,8 +2,8 @@ import Foundation
 
 package enum AppTunnelMode: String, Codable, CaseIterable, Sendable {
     case split, full
-    package var displayName: String { self == .split ? "Split Tunnel" : "Full Tunnel" }
-    package var modeDescription: String { "\(rawValue)-tunnel" }
+    package var displayName: Message { self == .split ? "Split Tunnel" : "Full Tunnel" }
+    package var modeDescription: Message { self == .split ? "split-tunnel" : "full-tunnel" }
     package var opposite: Self { self == .full ? .split : .full }
 }
 
@@ -20,9 +20,17 @@ package enum WebAuthSessionMode: String, Codable, Sendable {
     case ephemeral = "system", shared = "systemShared"
 }
 
-private struct ConfigError: LocalizedError {
-    let reason: String
-    var errorDescription: String? { "Invalid configuration: \(reason)" }
+private enum ConfigError: MessageError {
+    case tooLarge, tooManyServers(Int), invalidServer(Int)
+
+    var message: Message {
+        let fault: Message = switch self {
+        case .tooLarge: "Configuration exceeds 64 KiB."
+        case .tooManyServers(let count): "dnsBootstrapServers contains \(count) entries. The maximum is \(AppConfig.maximumBootstrapServers)."
+        case .invalidServer(let position): "dnsBootstrapServers entry \(position) is not an IP address."
+        }
+        return "Invalid configuration: \(fault)"
+    }
 }
 
 package struct AppConfig: Codable, Equatable, Sendable {
@@ -37,35 +45,35 @@ package struct AppConfig: Codable, Equatable, Sendable {
     }
 
     """.utf8)
-    package static let defaults = AppConfig(tunnelMode: .split, preventSleep: true, privacyMode: true,
+    package static let defaults = AppConfig(tunnelMode: .split, preventSleep: true,
                                             webAuthSessionMode: .shared, dnsBootstrapServers: [])
-    package let tunnelMode: AppTunnelMode, preventSleep: Bool, privacyMode: Bool
+    package let tunnelMode: AppTunnelMode, preventSleep: Bool
     package let webAuthSessionMode: WebAuthSessionMode, dnsBootstrapServers: [String]
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
-        case tunnelMode, preventSleep, privacyMode, dnsBootstrapServers, webAuthSessionMode = "webAuthSession"
+        case tunnelMode, preventSleep, dnsBootstrapServers, webAuthSessionMode = "webAuthSession"
     }
 }
 
 extension AppConfig {
     package init(data: Data) throws {
-        guard data.count <= Self.maximumFileBytes else { throw ConfigError(reason: "Configuration exceeds 64 KiB.") }
+        guard data.count <= Self.maximumFileBytes else { throw ConfigError.tooLarge }
         self = try StrictJSON.decode(Self.self, from: data)
     }
 
     package init(from decoder: any Decoder) throws {
-        let keys = try strictContainer(decoder, keyedBy: CodingKeys.self, context: "config")
+        let keys = try strictContainer(decoder, keyedBy: CodingKeys.self)
         tunnelMode = try keys.decodeIfPresent(AppTunnelMode.self, forKey: .tunnelMode) ?? Self.defaults.tunnelMode
         preventSleep = try keys.decodeIfPresent(Bool.self, forKey: .preventSleep) ?? Self.defaults.preventSleep
-        privacyMode = try keys.decodeIfPresent(Bool.self, forKey: .privacyMode) ?? Self.defaults.privacyMode
         webAuthSessionMode = try keys.decodeIfPresent(WebAuthSessionMode.self, forKey: .webAuthSessionMode) ?? Self.defaults.webAuthSessionMode
         let servers = try keys.decodeIfPresent([String].self, forKey: .dnsBootstrapServers) ?? []
-        dnsBootstrapServers = servers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.uniqued()
+        let trimmed = servers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        dnsBootstrapServers = trimmed.uniqued()
         guard dnsBootstrapServers.count <= Self.maximumBootstrapServers else {
-            throw ConfigError(reason: "dnsBootstrapServers contains \(dnsBootstrapServers.count) entries. The maximum is \(Self.maximumBootstrapServers).")
+            throw ConfigError.tooManyServers(dnsBootstrapServers.count)
         }
-        for address in dnsBootstrapServers where !NetworkValidation.isValidIPAddress(address) {
-            throw ConfigError(reason: "Invalid dnsBootstrapServer '\(address)'. Expected an IP address.")
+        for (index, address) in trimmed.enumerated() where !NetworkValidation.isValidIPAddress(address) {
+            throw ConfigError.invalidServer(index + 1)
         }
     }
 }
