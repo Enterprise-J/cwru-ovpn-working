@@ -1,0 +1,64 @@
+app_identity_value() {
+  awk -F'"' -v key="static let $1 =" 'index($0, key) { print $2; exit }' "$2"
+}
+
+require_value() {
+  if [[ $2 != "$3" ]]; then
+    echo "${0##*/}: $1 is $2, expected $3." >&2
+    return 1
+  fi
+}
+
+validate_macos_versions() {
+  local version=$1 major seen=" "
+  shift
+  for major in "$@"; do
+    if [[ ! $major =~ ^[1-9][0-9]*$ ]]; then
+      echo "${0##*/}: invalid macOS major version '$major'." >&2
+      return 1
+    fi
+    if [[ $major =~ ^([1-9]|1[0-9]|2[0-5])$ ]]; then
+      echo "${0##*/}: cwru-ovpn $version supports macOS 26 or later." >&2
+      return 1
+    fi
+    if [[ $seen == *" $major "* ]]; then
+      echo "${0##*/}: duplicate macOS deployment target $major." >&2
+      return 1
+    fi
+    seen+="$major "
+  done
+}
+
+sha256_of() {
+  shasum -a 256 < "$1" | awk '{print $1}'
+}
+
+locate_dependencies() {
+  source "$root/scripts/dependency-pins.env"
+  export OPENVPN3_DIR="${OPENVPN3_DIR:-$root/../openvpn3}" ASIO_DIR="${ASIO_DIR:-$root/../asio}"
+  local checkout digest
+  checkout=$(git -C "$OPENVPN3_DIR" rev-parse HEAD)
+  require_value "OpenVPN 3 commit" "$checkout" "$OPENVPN3_PINNED_COMMIT"
+  checkout=$(git -C "$ASIO_DIR" rev-parse HEAD)
+  require_value "Asio commit" "$checkout" "$ASIO_PINNED_COMMIT"
+  digest=$(python3 "$root/scripts/tree-sha256.py" "$OPENVPN3_DIR" .git)
+  require_value "patched OpenVPN 3 tree digest" "$digest" "$OPENVPN3_TREE_SHA256"
+  digest=$(python3 "$root/scripts/tree-sha256.py" "$ASIO_DIR" .git)
+  require_value "Asio tree digest" "$digest" "$ASIO_TREE_SHA256"
+}
+
+swiftpm_environment() {
+  local work=$1 toolchain
+  mkdir -p "$work"/{home,modules,clang,cache,config,security}
+  swift_env=(env "HOME=$work/home" "SWIFTPM_MODULECACHE_OVERRIDE=$work/modules" "CLANG_MODULE_CACHE_PATH=$work/clang")
+  swift_options=(--disable-sandbox --package-path "$root" --cache-path "$work/cache" --config-path "$work/config"
+                 --security-path "$work/security" --scratch-path "$work/build" --manifest-cache local)
+  toolchain=${DEVELOPER_DIR:-$(xcode-select -p)}
+  local macros="$toolchain/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib"
+  local frameworks="$toolchain/Library/Developer/Frameworks" interop="$toolchain/Library/Developer/usr/lib"
+  testing_options=()
+  if [[ -f $macros && -d $frameworks && -d $interop ]]; then
+    testing_options=(-Xswiftc -load-plugin-library -Xswiftc "$macros" -Xlinker -rpath -Xlinker "$frameworks"
+                     -Xlinker -rpath -Xlinker "$interop")
+  fi
+}

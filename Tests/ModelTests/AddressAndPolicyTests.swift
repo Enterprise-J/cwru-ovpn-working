@@ -1,0 +1,71 @@
+import Model
+import Testing
+
+struct AddressAndPolicyTests {
+    @Test func ipv4Prefixes() throws {
+        let campus = try #require(IPRoute.canonicalIPv4(" 129.22 "))
+        #expect(campus.routeString == "129.22.0.0/16")
+        let subnet = try #require(IPRoute.canonicalIPv4("129.22.4.99/24"))
+        #expect(subnet.routeString == "129.22.4.0/24")
+        #expect(IPRoute.ipv4Route(campus, contains: subnet))
+        #expect(!IPRoute.ipv4Route(subnet, contains: campus))
+        let adjacent = try #require(IPRoute.canonicalIPv4("129.23/16"))
+        #expect(!IPRoute.ipv4Route(campus, contains: adjacent))
+        #expect(IPRoute.canonicalIPv4("255.255.255.255/0")?.routeString == "0.0.0.0/0")
+        #expect(IPRoute.reverseResolverZone(forIPv4Address: subnet.networkAddress, prefixLength: 24) == "4.22.129.in-addr.arpa")
+        #expect(IPRoute.reverseResolverZone(forIPv4Address: subnet.networkAddress, prefixLength: 23) == nil)
+        for value in ["", "/0", "1.02", "1.2.3.256", "a.b", "1.2.3.4/33", "1.2.3.4\0/8"] {
+            #expect(IPRoute.canonicalIPv4(value) == nil)
+        }
+    }
+
+    @Test func ipv6Prefixes() throws {
+        let subnet = try #require(IPRoute.canonicalIPv6("2001:db8:ffff::abcd%utun3/33"))
+        #expect(subnet.routeString == "2001:db8:8000::/33")
+        #expect(IPRoute.ipv6Address("2001:db8:a000::15", isIn: subnet))
+        #expect(!IPRoute.ipv6Address("2001:db8:7fff::", isIn: subnet))
+        let parent = try #require(IPRoute.canonicalIPv6("default"))
+        #expect(parent.routeString == "::/0")
+        #expect(IPRoute.ipv6Route(parent, contains: subnet))
+        #expect(!IPRoute.ipv6Route(subnet, contains: parent))
+        #expect(IPRoute.reverseResolverZone(forIPv6AddressBytes: subnet.networkBytes, prefixLength: 33) == nil)
+        for value in ["2001::/129", "2001:::1", "::1\0%en0", "::/"] { #expect(IPRoute.canonicalIPv6(value) == nil) }
+    }
+
+    @Test func validationBounds() {
+        #expect(NetworkValidation.isValidIPv4CIDR("255.255.255.255/32"))
+        #expect(NetworkValidation.isValidIPv6CIDR("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128"))
+        for value in ["127.1", "192.0.2.1\0", "192.0.2.1/32", " 192.0.2.1"] { #expect(!NetworkValidation.isValidIPAddress(value)) }
+        #expect(NetworkValidation.isValidIPv6Address("fe80::1%en0"))
+        for value in ["::1\0junk", "2001:::abcd", String(repeating: "a", count: 46)] { #expect(!NetworkValidation.isValidIPv6Address(value)) }
+        #expect(!NetworkValidation.isValidIPv4CIDR("1.2/16"))
+        #expect(!NetworkValidation.isValidIPv6CIDR("::/129"))
+        let label = String(repeating: "a", count: 63)
+        let longest = [label, label, label, String(label.dropLast(2))].joined(separator: ".")
+        #expect(NetworkValidation.isValidDomainName(longest))
+        for name in ["", ".a", "a.", "a..b", "-a", "a-", "a_b", "a\0b", "é", label + "x", longest + "x"] {
+            #expect(!NetworkValidation.isValidDomainName(name))
+        }
+        #expect(NetworkValidation.normalizedDomain(" EXAMPLE.COM.\n") == "example.com")
+        #expect(NetworkValidation.isSafeInterfaceName("en0.20"))
+        #expect(!NetworkValidation.isSafeInterfaceName("-en0"))
+        #expect(!NetworkValidation.isSafeInterfaceName(String(repeating: "e", count: 33)))
+        #expect(NetworkValidation.isNonPhysicalUplinkInterface("utun10"))
+        #expect(!NetworkValidation.isNonPhysicalUplinkInterface("utun"))
+        #expect(!NetworkValidation.isPrintable("host\u{85}"))
+    }
+
+    @Test func campusPolicy() {
+        let policy = CampusNetworkPolicy.fixed
+        #expect(policy.ipv4Routes == ["129.22.0.0/16", "192.5.109.0/24", "192.5.110.0/24", "192.5.111.0/24", "192.5.112.0/24", "192.5.113.0/24"])
+        #expect(policy.ipv6Routes == ["2606:ea00::/32"])
+        #expect(policy.dnsServers == ["129.22.4.32", "129.22.104.132", "129.22.4.31", "129.22.104.25"])
+        #expect(CampusNetworkPolicy.fixedHealthCheckHosts == ["129.22.4.32", "129.22.104.132"])
+        #expect(CampusNetworkPolicy.bootstrapDomains == ["openvpn.com", "openvpn.net"])
+        let domains = ["case.edu", "cwru.edu"] + (109...113).map { "\($0).5.192.in-addr.arpa" } + ["22.129.in-addr.arpa"]
+        #expect(policy.resolverDomains(forIPv4Routes: policy.ipv4Routes, ipv6Routes: []) == domains)
+        #expect(CampusNetworkPolicy.fixedResolverDomains == domains + ["0.0.a.e.6.0.6.2.ip6.arpa"])
+        #expect(CampusNetworkPolicy.isCWRUDomain(" VPN.CASE.EDU "))
+        #expect(!CampusNetworkPolicy.isCWRUDomain("notcase.edu"))
+    }
+}

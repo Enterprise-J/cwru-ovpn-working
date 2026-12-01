@@ -1,0 +1,43 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  validation:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            target: "26.0"
+          - runner: xcode-27
+            target: "27.0"
+    env:
+      CWRU_OVPN_MACOS_DEPLOYMENT_TARGET: ${{ matrix.target }}
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          fetch-depth: 0
+      - name: Prepare pinned sources
+        run: |
+          source scripts/dependency-pins.env
+          git clone --filter=blob:none https://github.com/OpenVPN/openvpn3.git ../openvpn3
+          git -C ../openvpn3 checkout --detach "$OPENVPN3_PINNED_COMMIT"
+          git -C ../openvpn3 apply "$PWD/scripts/patches/openvpn3-cwru-policy.patch"
+          git clone --filter=blob:none https://github.com/chriskohlhoff/asio.git ../asio
+          git -C ../asio checkout --detach "$ASIO_PINNED_COMMIT"
+      - name: Validate shell syntax
+        run: |
+          for file in scripts/*.sh scripts/dependency-pins.env; do bash -n "$file"; done
+      - name: Check source comments
+        run: |
+          if git grep -nE '(^|[^:])//|/\*' -- Sources ':!Sources/COpenVPN3'; then exit 1; fi
+      - run: ./scripts/test.sh t1
+      - name: Check whitespace
+        run: git diff --check "$(git hash-object -t tree /dev/null)" HEAD -- . ':(exclude)scripts/patches'

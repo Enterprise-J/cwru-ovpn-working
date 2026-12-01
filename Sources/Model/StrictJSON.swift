@@ -1,0 +1,150 @@
+import Foundation
+
+private struct JSONKey: CodingKey {
+    let stringValue: String
+    var intValue: Int? { nil }
+    init(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
+}
+
+private func checkedKeys<K: CodingKey>(_ decoder: any Decoder, _ type: K.Type, context: String) throws -> KeyedDecodingContainer<K> {
+    let keys = try decoder.container(keyedBy: JSONKey.self).allKeys
+    let unknown = keys.map(\.stringValue).filter { K(stringValue: $0) == nil }.sorted()
+    guard unknown.isEmpty else {
+        let suffix = unknown.count == 1 ? "" : "s"
+        throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+            debugDescription: "\(context) contains unsupported key\(suffix): \(unknown.joined(separator: ", "))"))
+    }
+    return try decoder.container(keyedBy: type)
+}
+
+package func strictContainer<K: CodingKey & CaseIterable>(_ decoder: any Decoder, keyedBy: K.Type, context: String) throws
+    -> KeyedDecodingContainer<K> where K.AllCases.Element == K {
+    try checkedKeys((decoder as? CheckedDecoder)?.base ?? decoder, keyedBy, context: context)
+}
+
+private struct CheckedValue<T: Decodable>: Decodable {
+    let value: T
+    init(from decoder: any Decoder) throws {
+        if T.self == URL.self || T.self == Data.self {
+            value = try decoder.singleValueContainer().decode(T.self)
+        } else {
+            value = try T(from: CheckedDecoder(base: decoder))
+        }
+    }
+}
+
+private struct CheckedDecoder: Decoder {
+    let base: any Decoder
+    var codingPath: [any CodingKey] { base.codingPath }
+    var userInfo: [CodingUserInfoKey: Any] { base.userInfo }
+    func container<K: CodingKey>(keyedBy type: K.Type) throws -> KeyedDecodingContainer<K> {
+        let keys = try checkedKeys(base, type, context: codingPath.last?.stringValue ?? "JSON object")
+        return KeyedDecodingContainer(CheckedObject(base: keys))
+    }
+    func singleValueContainer() throws -> any SingleValueDecodingContainer { try base.singleValueContainer() }
+    func unkeyedContainer() throws -> any UnkeyedDecodingContainer { try CheckedArray(base: base.unkeyedContainer()) }
+}
+
+private struct CheckedObject<Key: CodingKey>: KeyedDecodingContainerProtocol {
+    let base: KeyedDecodingContainer<Key>
+    var allKeys: [Key] { base.allKeys }
+    var codingPath: [any CodingKey] { base.codingPath }
+    func contains(_ key: Key) -> Bool { base.contains(key) }
+    func decodeNil(forKey key: Key) throws -> Bool { try base.decodeNil(forKey: key) }
+    func decode<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T {
+        try base.decode(CheckedValue<T>.self, forKey: key).value
+    }
+    func superDecoder(forKey key: Key) throws -> any Decoder { try CheckedDecoder(base: base.superDecoder(forKey: key)) }
+    func superDecoder() throws -> any Decoder { try CheckedDecoder(base: base.superDecoder()) }
+    func nestedContainer<K: CodingKey>(keyedBy type: K.Type, forKey key: Key) throws -> KeyedDecodingContainer<K> {
+        try superDecoder(forKey: key).container(keyedBy: type)
+    }
+    func nestedUnkeyedContainer(forKey key: Key) throws -> any UnkeyedDecodingContainer {
+        try superDecoder(forKey: key).unkeyedContainer()
+    }
+}
+
+private struct CheckedArray: UnkeyedDecodingContainer {
+    var base: any UnkeyedDecodingContainer
+    var codingPath: [any CodingKey] { base.codingPath }
+    var isAtEnd: Bool { base.isAtEnd }
+    var count: Int? { base.count }
+    var currentIndex: Int { base.currentIndex }
+    mutating func decodeNil() throws -> Bool { try base.decodeNil() }
+    mutating func decode<T: Decodable>(_ type: T.Type) throws -> T { try base.decode(CheckedValue<T>.self).value }
+    mutating func superDecoder() throws -> any Decoder { try CheckedDecoder(base: base.superDecoder()) }
+    mutating func nestedContainer<K: CodingKey>(keyedBy type: K.Type) throws -> KeyedDecodingContainer<K> {
+        try superDecoder().container(keyedBy: type)
+    }
+    mutating func nestedUnkeyedContainer() throws -> any UnkeyedDecodingContainer { try superDecoder().unkeyedContainer() }
+}
+
+package enum StrictJSON {
+    package static func encode<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(value)
+    }
+
+    package static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        let bytes = try utf8(data)
+        let value = try JSONDecoder().decode(CheckedValue<T>.self, from: bytes).value
+        try rejectDuplicateKeys(in: bytes)
+        return value
+    }
+
+    private static func utf8(_ data: Data) throws -> Data {
+        let signature = Array(data.prefix(4))
+        let encoding: String.Encoding
+        switch signature {
+        case [0, 0, 0xfe, 0xff], [0xff, 0xfe, 0, 0]: encoding = .utf32
+        case _ where signature.starts(with: [0xfe, 0xff]) || signature.starts(with: [0xff, 0xfe]): encoding = .utf16
+        case _ where signature.starts(with: [0, 0, 0]): encoding = .utf32BigEndian
+        case _ where signature.suffix(3).elementsEqual([0, 0, 0]): encoding = .utf32LittleEndian
+        case _ where signature.first == 0: encoding = .utf16BigEndian
+        case _ where signature.dropFirst().first == 0: encoding = .utf16LittleEndian
+        default: return data
+        }
+        guard let json = String(data: data, encoding: encoding) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid JSON text encoding."))
+        }
+        return Data(json.utf8)
+    }
+
+    private static func rejectDuplicateKeys(in bytes: Data) throws {
+        var objects = [Set<String>]()
+        var index = bytes.startIndex
+        while index < bytes.endIndex {
+            let start = index
+            let byte = bytes[index]
+            bytes.formIndex(after: &index)
+            switch byte {
+            case UInt8(ascii: "{"): objects.append([])
+            case UInt8(ascii: "}"): objects.removeLast()
+            case UInt8(ascii: "\""):
+                while bytes[index] != UInt8(ascii: "\"") {
+                    if bytes[index] == UInt8(ascii: "\\") { bytes.formIndex(after: &index) }
+                    bytes.formIndex(after: &index)
+                }
+                bytes.formIndex(after: &index)
+                let literal = bytes[start..<index]
+                while index < bytes.endIndex && [9, 10, 13, 32].contains(bytes[index]) { bytes.formIndex(after: &index) }
+                if index < bytes.endIndex, bytes[index] == UInt8(ascii: ":") {
+                    let key = try JSONDecoder().decode(String.self, from: Data(literal))
+                    guard objects[objects.count - 1].insert(key).inserted else {
+                        throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Duplicate JSON key: \(key)"))
+                    }
+                }
+            default: break
+            }
+        }
+    }
+}
+
+extension Sequence where Element: Hashable {
+    package func uniqued() -> [Element] {
+        var seen = Set<Element>()
+        return filter { seen.insert($0).inserted }
+    }
+}
