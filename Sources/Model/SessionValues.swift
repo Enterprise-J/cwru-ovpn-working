@@ -147,21 +147,29 @@ package struct StatusProjection: Codable, Equatable, Sendable {
 
     package init(from decoder: any Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
-        try self.init(session: fields.decode(UUID.self, forKey: .session),
-                      controller: fields.decodeIfPresent(ProcessStamp.self, forKey: .controller),
-                      phase: fields.decode(SessionPhase.self, forKey: .phase),
-                      mode: fields.decodeIfPresent(AppTunnelMode.self, forKey: .mode),
-                      pendingMode: fields.decodeIfPresent(AppTunnelMode.self, forKey: .pendingMode),
-                      pendingDetail: fields.decodeIfPresent(String.self, forKey: .pendingDetail),
-                      transportHealth: fields.decodeIfPresent(TransportHealth.self, forKey: .transportHealth),
-                      startedAt: fields.decodeIfPresent(Date.self, forKey: .startedAt),
-                      connectedAt: fields.decodeIfPresent(Date.self, forKey: .connectedAt),
-                      gatewayHost: fields.decodeIfPresent(String.self, forKey: .gatewayHost),
-                      configFilePath: fields.decodeIfPresent(String.self, forKey: .configFilePath),
-                      profilePath: fields.decodeIfPresent(String.self, forKey: .profilePath),
-                      detail: fields.decodeIfPresent(String.self, forKey: .detail),
-                      recoveryMessage: fields.decodeIfPresent(String.self, forKey: .recoveryMessage),
-                      health: fields.decodeIfPresent(HealthInputs.self, forKey: .health))
+        func storedText(_ key: CodingKeys) throws -> String? {
+            guard let value = try fields.decodeIfPresent(String.self, forKey: key) else { return nil }
+            guard value.utf8.count <= Redaction.maximumDetailBytes,
+                  value.unicodeScalars.allSatisfy({ $0.properties.generalCategory != .control }) else {
+                throw DecodingError.dataCorruptedError(forKey: key, in: fields, debugDescription: "Invalid projection text.")
+            }
+            return value
+        }
+        session = try fields.decode(UUID.self, forKey: .session)
+        controller = try fields.decodeIfPresent(ProcessStamp.self, forKey: .controller)
+        phase = try fields.decode(SessionPhase.self, forKey: .phase)
+        mode = try fields.decodeIfPresent(AppTunnelMode.self, forKey: .mode)
+        pendingMode = try fields.decodeIfPresent(AppTunnelMode.self, forKey: .pendingMode)
+        pendingDetail = try storedText(.pendingDetail)
+        transportHealth = try fields.decodeIfPresent(TransportHealth.self, forKey: .transportHealth)
+        startedAt = try fields.decodeIfPresent(Date.self, forKey: .startedAt)
+        connectedAt = try fields.decodeIfPresent(Date.self, forKey: .connectedAt)
+        gatewayHost = try fields.decodeIfPresent(String.self, forKey: .gatewayHost)
+        configFilePath = try fields.decodeIfPresent(String.self, forKey: .configFilePath)
+        profilePath = try fields.decodeIfPresent(String.self, forKey: .profilePath)
+        detail = try storedText(.detail)
+        recoveryMessage = try storedText(.recoveryMessage)
+        health = try fields.decodeIfPresent(HealthInputs.self, forKey: .health)
     }
 }
 

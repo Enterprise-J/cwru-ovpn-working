@@ -121,17 +121,17 @@ package enum StrictJSON {
 
     private static func utf8(_ data: Data) throws -> Data {
         let signature = Array(data.prefix(4))
-        let encoding: String.Encoding
+        let (encoding, unitBytes): (String.Encoding, Int)
         switch signature {
-        case [0, 0, 0xfe, 0xff], [0xff, 0xfe, 0, 0]: encoding = .utf32
-        case _ where signature.starts(with: [0xfe, 0xff]) || signature.starts(with: [0xff, 0xfe]): encoding = .utf16
-        case _ where signature.starts(with: [0, 0, 0]): encoding = .utf32BigEndian
-        case _ where signature.suffix(3).elementsEqual([0, 0, 0]): encoding = .utf32LittleEndian
-        case _ where signature.first == 0: encoding = .utf16BigEndian
-        case _ where signature.dropFirst().first == 0: encoding = .utf16LittleEndian
+        case [0, 0, 0xfe, 0xff], [0xff, 0xfe, 0, 0]: (encoding, unitBytes) = (.utf32, 4)
+        case _ where signature.starts(with: [0xfe, 0xff]) || signature.starts(with: [0xff, 0xfe]): (encoding, unitBytes) = (.utf16, 2)
+        case _ where signature.starts(with: [0, 0, 0]): (encoding, unitBytes) = (.utf32BigEndian, 4)
+        case _ where signature.suffix(3).elementsEqual([0, 0, 0]): (encoding, unitBytes) = (.utf32LittleEndian, 4)
+        case _ where signature.first == 0: (encoding, unitBytes) = (.utf16BigEndian, 2)
+        case _ where signature.dropFirst().first == 0: (encoding, unitBytes) = (.utf16LittleEndian, 2)
         default: return data
         }
-        guard let json = String(data: data, encoding: encoding) else {
+        guard data.count.isMultiple(of: unitBytes), let json = String(data: data, encoding: encoding) else {
             throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid JSON text encoding."))
         }
         return Data(json.utf8)

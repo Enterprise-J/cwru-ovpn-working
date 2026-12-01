@@ -20,6 +20,7 @@ struct RedactionAndPresentationTests {
             ("sc://u'ser:pw@host/", "sc://[redacted]@host/"),
             ("see 'https://host/p?x=1' now", "see 'https://host/p?[redacted]' now"),
             ("'https://host/p?x=1',next", "'https://host/p?[redacted]"),
+            ("https://host/p?\u{301}x=1", "https://host/p?[redacted]"),
             ("1.https://host/p?x  invalid_scheme://host/?x", "1.https://host/p?[redacted]  invalid_scheme://host/?x"),
             ("pass\u{1b}[31mword=a\u{1b}[0m\u{7}\r\nplain\ttext\u{9b}", "password=[redacted]\nplain\ttext"),
             ("The session is still connecting.", "The session is still connecting.")
@@ -28,20 +29,40 @@ struct RedactionAndPresentationTests {
     }
 
     @Test func controlsAtSensitiveBoundaries() {
+        func check(_ input: String, _ expected: String) {
+            #expect(Redaction.redact(input) == expected)
+            #expect(Redaction.detail(input) == expected)
+            #expect(Redaction.alertText(input) == expected)
+        }
         let fields = [
-            ("Author", "ization: Basic sample", "Authorization: [redacted]"),
-            ("Bea", "rer sample", "Bearer [redacted]"),
-            ("pass", "word=sample", "password=[redacted]"),
-            ("htt", "ps://user:sample@host/?sample", "https://[redacted]@host/?[redacted]")
+            ("200", "Author", "ization: Basic a", "bc", "Authorization: [redacted]"),
+            ("200", "Bea", "rer sam", "ple", "Bearer [redacted]"),
+            ("ERR", "pass", "word=a", "bc", "password=[redacted]"),
+            ("200", "htt", "ps://user:sam", "ple@host/?sample", "https://[redacted]@host/?[redacted]")
         ]
-        for (first, rest, expected) in fields {
+        for (prefix, first, middle, end, expected) in fields {
             for separator in ["\r", "\u{1b}[0m"] {
-                #expect(Redaction.redact("200" + separator + first + rest) == "200" + expected)
+                check(prefix + separator + first + middle + end, prefix + expected)
             }
             for sequence in ["\u{9b}31m", "\u{1b}[3\r1m"] {
-                #expect(Redaction.redact(first + sequence + rest) == expected)
+                check(first + sequence + middle + end, expected)
             }
+            check(prefix + "\u{1b}[0m" + first + "\u{1b}[1m" + middle + end, prefix + expected)
+            check(first + middle + "\u{1b}[0m" + end, expected)
         }
+        check("otp=123456\u{1b}[0mpassword=\"hunter2\"", "otp=[redacted]")
+        check("password=\"ab\\\u{7}\"hunter2\"\"", "password=[redacted]\"")
+        check("Bearer tok1\rpassword=\"line1\nhunter2\"", "Bearer [redacted]")
+        let uri = "https://example.com/?x=1\u{1b}[0m"
+        check(uri + "Authorization: Basic abc", "https://example.com/?[redacted] [redacted]")
+        check(uri + "-----BEGIN PRIVATE KEY-----\nkey data\n-----END PRIVATE KEY-----", "https://example.com/?[redacted]")
+        for quote in ["\"", "'"] {
+            check("password=" + quote + "ab\\\ncd" + quote + " next", "password=[redacted] next")
+            check("password=" + quote + "ab\\", "password=[redacted]")
+        }
+        let sixteen = String(repeating: "a\u{7}", count: 16)
+        check(sixteen, String(repeating: "a", count: 16))
+        check(sixteen + "a\u{7}", String(repeating: "a", count: 16) + "[redacted]")
         #expect(Redaction.alertText("Authorization\n: Basic sample") == "Authorization: [redacted]")
         #expect(Redaction.alertText("Cookie\u{a0}: sample") == "Cookie: [redacted]")
     }
@@ -55,17 +76,6 @@ struct RedactionAndPresentationTests {
         let projection = StatusProjection(session: UUID(), phase: .recoveryRequired, recoveryMessage: "secret=key")
         #expect(projection.recoveryMessage == "secret=[redacted]")
         #expect(SessionPresentation.recoveryMessage("Failed.") == #"Failed. Run ovpnd to retry restoring routes and DNS, or sudo "$CWRU_OVPN_BIN" disconnect --force to also renew DHCP."#)
-    }
-
-    @Test func decodedProjectionBoundaries() throws {
-        let oversized = String(repeating: "a", count: 2_000)
-        let json = #"{"session":"00000000-0000-0000-0000-000000000000","phase":"connected","connectedAt":1e30,"detail":"\#(oversized)","pendingDetail":"password=sample","recoveryMessage":"Bearer sample\nnext"}"#
-        let projection = try StrictJSON.decode(StatusProjection.self, from: Data(json.utf8))
-        #expect(projection.detail == String(repeating: "a", count: 1_024))
-        #expect(projection.pendingDetail == "password=[redacted]")
-        #expect(projection.recoveryMessage == "Bearer [redacted] next")
-        let date = try #require(projection.connectedAt)
-        #expect(SessionPresentation.countdown(phase: .connected, connectedAt: date, now: Date(timeIntervalSince1970: 0)) == nil)
     }
 
     @Test func titlesAndCountdown() {

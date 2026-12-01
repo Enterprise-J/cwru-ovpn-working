@@ -4,11 +4,11 @@ script=${BASH_SOURCE[0]}
 root=$(cd "$(dirname "$script")/.." && pwd)
 source "$root/scripts/common.sh"
 source "$root/scripts/dependency-pins.env"
+build_root=$(third_party_build_root)
 if [[ $script == "$0" ]]; then
   with_third_party_lock /bin/bash -c 'file=$1; shift; source "$file"' "${script##*/}" "$root/scripts/build-third-party-libs.sh" "$@"
   exit
 fi
-build_root=$(cd "${CWRU_OVPN_THIRD_PARTY_BUILD_ROOT:-$root/.build/third-party}" && pwd)
 require_value architecture "$(uname -m)" arm64
 if (( $# == 0 )); then
   set -- "$(sw_vers -productVersion | cut -d. -f1)"

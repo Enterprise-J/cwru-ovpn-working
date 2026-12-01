@@ -33,18 +33,22 @@ build_step() {
   "$@" 2>&1 | tee -a "$work/build.log"
 }
 
+build_and_copy_prefix() {
+  with_third_party_lock /bin/bash -ec '
+    source "$1" "$2"
+    copy_third_party_prefix "$2" "$3"
+  ' build-third-party-libs.sh "$root/scripts/build-third-party-libs.sh" "$major" "$prefix"
+}
+
+build_root=$(third_party_build_root)
+prefix="$work/prefix"
+export CWRU_OVPN_THIRD_PARTY_PREFIX="$prefix" CWRU_OVPN_STATIC_THIRD_PARTY=1
+if [[ $tier != t3 ]]; then locate_dependencies; fi
 case $tier in
   t1)
-    locate_dependencies
     verify_dependency_trees
     cmp "$OPENVPN3_DIR/openvpn/crypto/data_epoch.cpp" "$root/Sources/COpenVPN3/data_epoch.cpp"
-    export CWRU_OVPN_THIRD_PARTY_BUILD_ROOT=${CWRU_OVPN_THIRD_PARTY_BUILD_ROOT:-$root/.build/third-party}
-    prefix="$work/prefix"
-    export CWRU_OVPN_THIRD_PARTY_PREFIX="$prefix" CWRU_OVPN_STATIC_THIRD_PARTY=1
-    build_step with_third_party_lock /bin/bash -ec '
-      (source "$1" "$2")
-      cp -R "$3" "$4"
-    ' bash "$root/scripts/build-third-party-libs.sh" "$major" "$CWRU_OVPN_THIRD_PARTY_BUILD_ROOT/macos$major/prefix" "$prefix"
+    build_step build_and_copy_prefix
 
     native=(-std=c++20 -DASIO_STANDALONE -DUSE_ASIO -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST -isystem "$OPENVPN3_DIR")
     includes=(-isystem "$ASIO_DIR/include" -isystem "$prefix/include")
@@ -65,12 +69,14 @@ case $tier in
     END { if (count) { print count " build warning(s) outside Sources/COpenVPN3/." > "/dev/stderr"; exit 1 } }' "$work/build.log"
     ;;
   t2)
+    build_and_copy_prefix
     swift_run build --product SessionHarness
     bin=$(swift_run build --show-bin-path)
     export CWRU_OVPN_HARNESS="$bin/SessionHarness"
     swift_run test --filter HarnessTests ${testing_options[@]+"${testing_options[@]}"}
     ;;
   t3)
+    copy_third_party_prefix "$major" "$prefix"
     export CWRU_OVPN_ROUTE_PROBE="$work/route_probe"
     xcrun clang -Wall -Wextra -Werror "$root/Tests/Gates/route_probe.c" -o "$CWRU_OVPN_ROUTE_PROBE"
     swift_run test --filter PrivilegedTests ${testing_options[@]+"${testing_options[@]}"}

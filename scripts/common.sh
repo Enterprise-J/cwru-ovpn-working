@@ -38,7 +38,7 @@ pinned_checkout() {
   shift 2
   if [[ -n $override ]]; then set -- "$override"; fi
   for candidate in "$@"; do
-    if [[ -d $candidate ]] && git -C "$candidate" cat-file -e "$pin^{commit}" 2>/dev/null; then
+    if git -C "$candidate" cat-file -e "$pin^{commit}" 2>/dev/null; then
       (cd "$candidate" && pwd)
       return
     fi
@@ -66,10 +66,27 @@ verify_dependency_trees() {
   require_value "Asio tree digest" "$digest" "$ASIO_TREE_SHA256"
 }
 
-with_third_party_lock() {
+third_party_build_root() {
   local directory=${CWRU_OVPN_THIRD_PARTY_BUILD_ROOT:-$root/.build/third-party}
-  mkdir -p "$directory"
-  /usr/bin/lockf -k "$directory/.lock" "$@"
+  [[ $directory == /* ]] || directory=$PWD/$directory
+  printf '%s\n' "$directory"
+}
+
+with_third_party_lock() {
+  mkdir -p "$build_root"
+  /usr/bin/lockf -k "$build_root/.lock" "$@"
+}
+
+copy_third_party_prefix() {
+  local target="$build_root/macos$1" destination=$2 digest expected
+  if [[ ! -f $target/build-metadata.txt || ! -d $target/prefix || ! -f $target/prefix-sha256.txt ]]; then
+    echo "Run ./scripts/test.sh t1 without sudo first." >&2
+    return 1
+  fi
+  cp -R "$target/prefix" "$destination"
+  digest=$(python3 "$root/scripts/tree-sha256.py" "$destination")
+  expected=$(cat "$target/prefix-sha256.txt")
+  require_value "third-party prefix digest" "$digest" "$expected"
 }
 
 swiftpm_environment() {

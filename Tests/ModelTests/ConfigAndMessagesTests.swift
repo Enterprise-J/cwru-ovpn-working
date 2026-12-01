@@ -23,13 +23,28 @@ struct ConfigAndMessagesTests {
         #expect(throws: (any Error).self) { try AppConfig(data: Data(repeating: 32, count: 65_535) + Data("{}".utf8)) }
     }
 
+    @Test func jsonTextEncodings() throws {
+        let text = #"{"preventSleep":false} "#
+        for encoding in [String.Encoding.utf8, .utf16, .utf32, .utf16BigEndian, .utf16LittleEndian, .utf32BigEndian, .utf32LittleEndian] {
+            let bytes = try #require(text.data(using: encoding))
+            #expect(try !AppConfig(data: bytes).preventSleep)
+            if encoding != .utf8 {
+                #expect(throws: (any Error).self) { try AppConfig(data: bytes.dropLast()) }
+            }
+        }
+    }
+
+    @Test func malformedJSON() {
+        for text in ["{ \0}", "}", "\"unterminated", "\"trailing\\", "\"orphan\":1"] {
+            reject(AppConfig.self, text)
+        }
+    }
+
     @Test func refusedConfiguration() throws {
         let duplicate = #"{"preventSleep":false,"preventSleep":true}"#
         for encoding in [String.Encoding.utf16, .utf16LittleEndian, .utf32BigEndian] {
             let bytes = try #require(duplicate.data(using: encoding))
             #expect(throws: (any Error).self) { try AppConfig(data: bytes) }
-            let valid = try #require(#"{"preventSleep":false}"#.data(using: encoding))
-            #expect(try !AppConfig(data: valid).preventSleep)
         }
         let scoped = try StrictJSON.encode(["dnsBootstrapServers": ["fe80::1%en0"]])
         #expect(try AppConfig(data: scoped).dnsBootstrapServers == ["fe80::1%en0"])
@@ -176,7 +191,22 @@ extension ConfigAndMessagesTests {
                                   baselineServers: [], baselineSearchDomains: [], baselineDefaultSearchDomains: [],
                                   pushedServers: [], pushedSearchDomains: [], fullServers: [], transportAddresses: ["203.0.113.10"])
         let projection = StatusProjection(session: UUID(), controller: ProcessStamp(pid: 10, startSeconds: 42, startMicroseconds: 200),
-                                          phase: .connected, mode: .full, health: inputs)
+                                          phase: .connected, mode: .full, detail: "Authorization: Basic abc\nNetwork ready.", health: inputs)
+        #expect(projection.detail == "Authorization: [redacted] Network ready.")
         #expect(try StrictJSON.decode(StatusProjection.self, from: StrictJSON.encode(projection)) == projection)
+    }
+
+    @Test func decodedProjectionBoundaries() throws {
+        let full = String(repeating: "é", count: 512)
+        let session = "00000000-0000-0000-0000-000000000000"
+        let json = #"{"session":"\#(session)","phase":"connected","connectedAt":1e30,"detail":"\#(full)","pendingDetail":"password=sample","recoveryMessage":"Bearer sample"}"#
+        let projection = try StrictJSON.decode(StatusProjection.self, from: Data(json.utf8))
+        #expect(projection.detail == full && projection.pendingDetail == "password=sample" && projection.recoveryMessage == "Bearer sample")
+        let date = try #require(projection.connectedAt)
+        #expect(SessionPresentation.countdown(phase: .connected, connectedAt: date, now: Date(timeIntervalSince1970: 0)) == nil)
+        for (field, value) in [("detail", full + "a"), ("recoveryMessage", "one\ntwo"), ("pendingDetail", "\u{1b}[0m")] {
+            let data = try StrictJSON.encode(["session": session, "phase": "connected", field: value])
+            #expect(throws: DecodingError.self) { try StrictJSON.decode(StatusProjection.self, from: data) }
+        }
     }
 }

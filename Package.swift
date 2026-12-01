@@ -12,13 +12,17 @@ let minimumSupportedMacOSMajor = 26
 func appIdentityVersion() -> String {
     let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .appendingPathComponent("Sources/Model/AppIdentity.swift")
-    guard let contents = try? String(contentsOf: source, encoding: .utf8),
-          let version = contents.split(separator: "\n").compactMap({ line -> Substring? in
-              guard line.contains("static let version") else { return nil }
-              let fields = line.split(separator: "\"", maxSplits: 2, omittingEmptySubsequences: false)
-              return fields.count == 3 ? fields[1] : nil
-          }).first else { return "unknown" }
-    return String(version)
+    guard let contents = try? String(contentsOf: source, encoding: .utf8) else { return "unknown" }
+    var version = "unknown"
+    contents.enumerateLines { line, stop in
+        guard line.contains("static let version") else { return }
+        let fields = line.split(separator: "\"", maxSplits: 2, omittingEmptySubsequences: false)
+        if fields.count == 3 {
+            version = String(fields[1])
+            stop = true
+        }
+    }
+    return version
 }
 
 guard let major = deploymentTarget.split(separator: ".").first.flatMap({ Int($0) }) else {
