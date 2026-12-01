@@ -121,11 +121,13 @@ struct AnchoredFileTests {
         try Fixtures.withRoot { root, _ in
             try root.withStateDirectory(create: true) { dir in
                 let data = Data("journal".utf8)
+                var atHook: stat?
                 try AnchoredFileIO.replace(data, in: dir, name: "journal.json", owner: root.systemOwner, mode: 0o640) { fd in
-                    let value = try FileIO.info(fd)
-                    #expect(value.st_uid == root.systemOwner.uid && value.st_gid == root.systemOwner.gid && value.st_mode & 0o7777 == 0o640)
+                    atHook = try FileIO.info(fd)
                     try FileIO.checked(fcntl(fd, F_FULLFSYNC))
                 }
+                let value = try #require(atHook)
+                #expect(value.st_uid == root.systemOwner.uid && value.st_gid == root.systemOwner.gid && value.st_mode & 0o7777 == 0o640)
                 let updated = Data("updated".utf8)
                 try AnchoredFileIO.writeOwnedRegularFileAtomically(updated, in: dir, name: "journal.json", owner: root.systemOwner,
                                                                    mode: 0o640, durable: true)
@@ -190,11 +192,12 @@ struct AnchoredFileTests {
         try Fixtures.withRoot { root, _ in
             try root.withStateDirectory(create: true) { dir in
                 let owner = root.systemOwner, attribute = "com.example.cwru-test"
-                try AnchoredFileIO.writeOwnedRegularFileAtomically(Data(), in: dir, name: "rc", owner: owner, mode: 0o640)
+                try AnchoredFileIO.writeOwnedRegularFileAtomically(Data([2]), in: dir, name: "rc", owner: owner, mode: 0o640)
                 var value: UInt8 = 42
                 try FileIO.checked(setxattr(root.stateDirectory.appending(path: "rc").path, attribute, &value, 1, 0, 0))
                 let data = Data([3])
                 let staged = try AnchoredFileIO.stageReplacement(data, in: dir, of: "rc", owner: owner)
+                #expect(try SecureFile.readRegularFile(in: dir, name: "rc", owner: owner, mode: 0o640, maximumBytes: 1) == Data([2]))
                 #expect(try SecureFile.readRegularFile(in: dir, name: staged, owner: owner, mode: 0o640, maximumBytes: 1) == data)
                 var copied: UInt8 = 0
                 #expect(getxattr(root.stateDirectory.appending(path: staged).path, attribute, &copied, 1, 0, 0) == 1 && copied == value)

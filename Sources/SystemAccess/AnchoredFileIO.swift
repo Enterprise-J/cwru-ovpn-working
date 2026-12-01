@@ -158,7 +158,7 @@ package enum AnchoredFileIO {
         var published = false
         do {
             try FileIO.withCleanup {
-                if let source { try FileIO.checked(fcopyfile(source, descriptor, nil, copyfile_flags_t(COPYFILE_METADATA))) }
+                if let source, fcopyfile(source, descriptor, nil, copyfile_flags_t(COPYFILE_METADATA)) != 0 { throw SystemFailure() }
                 try setOwner(owner, mode: mode, on: descriptor)
                 try SecureFile.regularFileInfo(descriptor, owner: owner, mode: mode)
                 try FileIO.writeAll(data, to: descriptor)
