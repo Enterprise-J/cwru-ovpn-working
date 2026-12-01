@@ -37,7 +37,8 @@ package enum SessionPresentation {
         guard phase == .connected, let connectedAt else { return nil }
         let seconds = estimatedSessionCountdownInterval - now.timeIntervalSince(connectedAt)
         guard seconds > 0 else { return "Estimated session: limit reached" }
-        let minutes = Int(seconds.rounded(.up)) / 60
+        guard let wholeSeconds = Int(exactly: seconds.rounded(.up)) else { return nil }
+        let minutes = wholeSeconds / 60
         let remaining = minutes == 0 ? "<1m" : (minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h\(minutes % 60)m")
         return "Estimated session: \(remaining) left"
     }
@@ -54,7 +55,7 @@ package enum SessionPresentation {
         let actionable = connected || view.phase == .connecting || view.phase == .authPending
         let gateway = connected ? view.gatewayHost.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : "Gateway: \($0)" } : nil
         let estimated = countdown(phase: view.phase, connectedAt: view.connectedAt, now: now)
-        let selection = (view.pendingMode ?? view.mode).opposite
+        let selection = view.pendingMode == nil ? view.mode.opposite : view.mode
         let switchTitle = view.pendingMode.map { "Cancel Switch to \($0.displayName)" } ?? "Switch to \(selection.displayName)"
         let symbol = connected && view.transportHealth == nil ? (view.mode == .full ? "circle.fill" : "circle.lefthalf.filled") : "circle"
         let tip = (["\(AppIdentity.bundleName): \(title)"] + [view.detail, gateway, estimated].compactMap { $0 }.filter { !$0.isEmpty })

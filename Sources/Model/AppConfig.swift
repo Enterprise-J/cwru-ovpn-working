@@ -60,11 +60,11 @@ extension AppConfig {
         privacyMode = try keys.decodeIfPresent(Bool.self, forKey: .privacyMode) ?? Self.defaults.privacyMode
         webAuthSessionMode = try keys.decodeIfPresent(WebAuthSessionMode.self, forKey: .webAuthSessionMode) ?? Self.defaults.webAuthSessionMode
         let servers = try keys.decodeIfPresent([String].self, forKey: .dnsBootstrapServers) ?? []
-        guard servers.count <= Self.maximumBootstrapServers else {
-            throw ConfigError(reason: "dnsBootstrapServers contains \(servers.count) entries. The maximum is \(Self.maximumBootstrapServers).")
-        }
         dnsBootstrapServers = servers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.uniqued()
-        for address in dnsBootstrapServers where !NetworkValidation.isValidDNSServer(address) {
+        guard dnsBootstrapServers.count <= Self.maximumBootstrapServers else {
+            throw ConfigError(reason: "dnsBootstrapServers contains \(dnsBootstrapServers.count) entries. The maximum is \(Self.maximumBootstrapServers).")
+        }
+        for address in dnsBootstrapServers where !NetworkValidation.isValidIPAddress(address) {
             throw ConfigError(reason: "Invalid dnsBootstrapServer '\(address)'. Expected an IP address.")
         }
     }

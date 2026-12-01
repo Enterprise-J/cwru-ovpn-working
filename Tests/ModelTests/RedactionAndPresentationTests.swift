@@ -16,10 +16,34 @@ struct RedactionAndPresentationTests {
             ("otp='ab\\'cd' refresh_token=x", "otp=[redacted] refresh_token=[redacted]"),
             ("Open sc://user:pass@host:42/path?session=abc#xyz now", "Open sc://[redacted]@host:42/path?[redacted]#[redacted] now"),
             ("https://host/path#token?query", "https://host/path#[redacted]"),
+            ("https://host/a'b?state=x", "https://host/a'b?[redacted]"),
+            ("sc://u'ser:pw@host/", "sc://[redacted]@host/"),
+            ("see 'https://host/p?x=1' now", "see 'https://host/p?[redacted]' now"),
+            ("'https://host/p?x=1',next", "'https://host/p?[redacted]"),
+            ("1.https://host/p?x  invalid_scheme://host/?x", "1.https://host/p?[redacted]  invalid_scheme://host/?x"),
             ("pass\u{1b}[31mword=a\u{1b}[0m\u{7}\r\nplain\ttext\u{9b}", "password=[redacted]\nplain\ttext"),
             ("The session is still connecting.", "The session is still connecting.")
         ]
         for (input, expected) in examples { #expect(Redaction.redact(input) == expected) }
+    }
+
+    @Test func controlsAtSensitiveBoundaries() {
+        let fields = [
+            ("Author", "ization: Basic sample", "Authorization: [redacted]"),
+            ("Bea", "rer sample", "Bearer [redacted]"),
+            ("pass", "word=sample", "password=[redacted]"),
+            ("htt", "ps://user:sample@host/?sample", "https://[redacted]@host/?[redacted]")
+        ]
+        for (first, rest, expected) in fields {
+            for separator in ["\r", "\u{1b}[0m"] {
+                #expect(Redaction.redact("200" + separator + first + rest) == "200" + expected)
+            }
+            for sequence in ["\u{9b}31m", "\u{1b}[3\r1m"] {
+                #expect(Redaction.redact(first + sequence + rest) == expected)
+            }
+        }
+        #expect(Redaction.alertText("Authorization\n: Basic sample") == "Authorization: [redacted]")
+        #expect(Redaction.alertText("Cookie\u{a0}: sample") == "Cookie: [redacted]")
     }
 
     @Test func storedAndDisplayedDetails() {
@@ -31,6 +55,17 @@ struct RedactionAndPresentationTests {
         let projection = StatusProjection(session: UUID(), phase: .recoveryRequired, recoveryMessage: "secret=key")
         #expect(projection.recoveryMessage == "secret=[redacted]")
         #expect(SessionPresentation.recoveryMessage("Failed.") == #"Failed. Run ovpnd to retry restoring routes and DNS, or sudo "$CWRU_OVPN_BIN" disconnect --force to also renew DHCP."#)
+    }
+
+    @Test func decodedProjectionBoundaries() throws {
+        let oversized = String(repeating: "a", count: 2_000)
+        let json = #"{"session":"00000000-0000-0000-0000-000000000000","phase":"connected","connectedAt":1e30,"detail":"\#(oversized)","pendingDetail":"password=sample","recoveryMessage":"Bearer sample\nnext"}"#
+        let projection = try StrictJSON.decode(StatusProjection.self, from: Data(json.utf8))
+        #expect(projection.detail == String(repeating: "a", count: 1_024))
+        #expect(projection.pendingDetail == "password=[redacted]")
+        #expect(projection.recoveryMessage == "Bearer [redacted] next")
+        let date = try #require(projection.connectedAt)
+        #expect(SessionPresentation.countdown(phase: .connected, connectedAt: date, now: Date(timeIntervalSince1970: 0)) == nil)
     }
 
     @Test func titlesAndCountdown() {
@@ -51,26 +86,46 @@ struct RedactionAndPresentationTests {
 
     @Test func menu() {
         let now = Date(timeIntervalSince1970: 0)
-        for mode in AppTunnelMode.allCases {
-            for requested in [nil, mode.opposite, mode] {
-                let status = StatusView(phase: .connected, mode: mode, pendingMode: requested, detail: "detail", transportHealth: nil,
-                                        connectedAt: now, gatewayHost: "gateway", canRetrySignIn: false)
-                let menu = SessionPresentation.menu(for: status, now: now)
-                #expect(menu.switchTitle == (requested.map { "Cancel Switch to \($0.displayName)" } ?? "Switch to \(mode.opposite.displayName)"))
-                #expect(menu.selectableMode == (requested ?? mode).opposite)
-                #expect(menu.mode == "Mode: " + mode.displayName)
+        let rows: [(SessionPhase, AppTunnelMode, AppTunnelMode?, String?, AppTunnelMode?)] = [
+            (.connecting, .split, nil, "Switch to Full Tunnel", .full),
+            (.connecting, .split, .full, "Cancel Switch to Full Tunnel", .split),
+            (.connecting, .full, nil, "Switch to Split Tunnel", .split),
+            (.connecting, .full, .split, "Cancel Switch to Split Tunnel", .full),
+            (.authPending, .split, nil, "Switch to Full Tunnel", .full),
+            (.authPending, .split, .full, "Cancel Switch to Full Tunnel", .split),
+            (.authPending, .full, nil, "Switch to Split Tunnel", .split),
+            (.authPending, .full, .split, "Cancel Switch to Split Tunnel", .full),
+            (.connected, .split, nil, "Switch to Full Tunnel", .full),
+            (.connected, .split, .full, "Cancel Switch to Full Tunnel", .split),
+            (.connected, .full, nil, "Switch to Split Tunnel", .split),
+            (.connected, .full, .split, "Cancel Switch to Split Tunnel", .full),
+            (.disconnecting, .split, nil, nil, nil),
+            (.disconnecting, .split, .full, nil, nil),
+            (.disconnecting, .full, nil, nil, nil),
+            (.disconnecting, .full, .split, nil, nil),
+            (.recoveryRequired, .split, nil, nil, nil),
+            (.recoveryRequired, .split, .full, nil, nil),
+            (.recoveryRequired, .full, nil, nil, nil),
+            (.recoveryRequired, .full, .split, nil, nil),
+        ]
+        for (phase, mode, pending, title, selection) in rows {
+            let status = StatusView(phase: phase, mode: mode, pendingMode: pending, detail: "detail", transportHealth: nil,
+                                    connectedAt: now, gatewayHost: "gateway", canRetrySignIn: phase == .authPending)
+            let menu = SessionPresentation.menu(for: status, now: now)
+            #expect(menu.switchTitle == title)
+            #expect(menu.selectableMode == selection)
+            #expect(menu.canRetrySignIn == (phase == .authPending))
+            switch phase {
+            case .connected:
+                #expect(menu.mode == (mode == .split ? "Mode: Split Tunnel" : "Mode: Full Tunnel"))
                 #expect(menu.disconnectTitle == "Disconnect")
                 #expect(menu.symbolName == (mode == .split ? "circle.lefthalf.filled" : "circle.fill"))
                 #expect(menu.toolTip == "CWRU OpenVPN: Connected - detail - Gateway: gateway - Estimated session: 11h59m left")
+            case .authPending, .connecting:
+                #expect(menu.symbolName == "circle" && menu.mode == nil && menu.disconnectTitle == "Cancel")
+            case .disconnecting, .recoveryRequired:
+                #expect(menu.symbolName == "circle" && menu.mode == nil && menu.disconnectTitle == nil)
             }
-        }
-        for phase in [SessionPhase.connecting, .authPending, .disconnecting, .recoveryRequired] {
-            let status = StatusView(phase: phase, mode: .split, pendingMode: nil, detail: nil, transportHealth: nil,
-                                    connectedAt: nil, gatewayHost: nil, canRetrySignIn: phase == .authPending)
-            let menu = SessionPresentation.menu(for: status, now: now)
-            #expect(menu.symbolName == "circle" && menu.mode == nil)
-            #expect(menu.canRetrySignIn == (phase == .authPending))
-            #expect(menu.disconnectTitle == ([.connecting, .authPending].contains(phase) ? "Cancel" : nil))
         }
     }
 }

@@ -1,5 +1,5 @@
 app_identity_value() {
-  awk -F'"' -v key="static let $1 =" 'index($0, key) { print $2; exit }' "$2"
+  awk -F'"' -v key="static let $1" 'index($0, key) { print $2; exit }' "$2"
 }
 
 require_value() {
@@ -33,9 +33,28 @@ sha256_of() {
   shasum -a 256 < "$1" | awk '{print $1}'
 }
 
+pinned_checkout() {
+  local pin=$1 override=$2 candidate
+  shift 2
+  if [[ -n $override ]]; then set -- "$override"; fi
+  for candidate in "$@"; do
+    if [[ -d $candidate ]] && git -C "$candidate" cat-file -e "$pin^{commit}" 2>/dev/null; then
+      (cd "$candidate" && pwd)
+      return
+    fi
+  done
+  echo "Could not find pinned commit $pin in $*." >&2
+  return 1
+}
+
 locate_dependencies() {
   source "$root/scripts/dependency-pins.env"
-  export OPENVPN3_DIR="${OPENVPN3_DIR:-$root/../openvpn3}" ASIO_DIR="${ASIO_DIR:-$root/../asio}"
+  OPENVPN3_DIR=$(pinned_checkout "$OPENVPN3_PINNED_COMMIT" "${OPENVPN3_DIR:-}" "$root/openvpn3" "$root/../openvpn3")
+  ASIO_DIR=$(pinned_checkout "$ASIO_PINNED_COMMIT" "${ASIO_DIR:-}" "$root/../asio" "$root/asio")
+  export OPENVPN3_DIR ASIO_DIR
+}
+
+verify_dependency_trees() {
   local checkout digest
   checkout=$(git -C "$OPENVPN3_DIR" rev-parse HEAD)
   require_value "OpenVPN 3 commit" "$checkout" "$OPENVPN3_PINNED_COMMIT"
@@ -45,6 +64,12 @@ locate_dependencies() {
   require_value "patched OpenVPN 3 tree digest" "$digest" "$OPENVPN3_TREE_SHA256"
   digest=$(python3 "$root/scripts/tree-sha256.py" "$ASIO_DIR" .git)
   require_value "Asio tree digest" "$digest" "$ASIO_TREE_SHA256"
+}
+
+with_third_party_lock() {
+  local directory=${CWRU_OVPN_THIRD_PARTY_BUILD_ROOT:-$root/.build/third-party}
+  mkdir -p "$directory"
+  /usr/bin/lockf -k "$directory/.lock" "$@"
 }
 
 swiftpm_environment() {

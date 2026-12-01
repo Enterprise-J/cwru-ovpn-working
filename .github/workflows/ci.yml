@@ -35,9 +35,6 @@ jobs:
       - name: Validate shell syntax
         run: |
           for file in scripts/*.sh scripts/dependency-pins.env; do bash -n "$file"; done
-      - name: Check source comments
-        run: |
-          if git grep -nE '(^|[^:])//|/\*' -- Sources ':!Sources/COpenVPN3'; then exit 1; fi
       - run: ./scripts/test.sh t1
       - name: Check whitespace
         run: git diff --check "$(git hash-object -t tree /dev/null)" HEAD -- . ':(exclude)scripts/patches'

@@ -50,7 +50,7 @@ package enum SignInURL {
         let text = url.absoluteString
         guard url.scheme == "https", url.host(percentEncoded: true) == host, text.hasPrefix(prefix) else { return nil }
         let authority = text.dropFirst(prefix.count).prefix { !"/?#".contains($0) }
-        return authority == host || authority == "\(host):443" ? url : nil
+        return authority == host || authority == "\(host):443" ? url.absoluteURL : nil
     }
 
     package static func presentation(_ url: URL) -> URL {

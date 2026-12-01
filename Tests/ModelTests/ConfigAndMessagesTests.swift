@@ -4,9 +4,13 @@ import Testing
 
 struct ConfigAndMessagesTests {
     @Test func configuration() throws {
-        #expect(try AppConfig(data: Data("{}".utf8)) == .defaults)
         let nulls = #"{"tunnelMode":null,"privacyMode":null,"preventSleep":null,"webAuthSession":null,"dnsBootstrapServers":null}"#
-        #expect(try AppConfig(data: Data(nulls.utf8)) == .defaults)
+        for json in ["{}", nulls] {
+            let config = try AppConfig(data: Data(json.utf8))
+            #expect(config.tunnelMode == .split && config.preventSleep && config.privacyMode)
+            #expect(config.webAuthSessionMode == .shared && config.dnsBootstrapServers.isEmpty)
+        }
+        #expect(AppIdentity.reportedClientVersion == "cwru-ovpn 2.0.0")
         let json = #"{"tunnelMode":"full","privacyMode":false,"preventSleep":false,"webAuthSession":"system","dnsBootstrapServers":[" ::1 ","1.2.3.4","::1"]}"#
         let config = try AppConfig(data: Data(json.utf8))
         #expect(config.tunnelMode == .full && !config.privacyMode && !config.preventSleep)
@@ -29,31 +33,57 @@ struct ConfigAndMessagesTests {
         }
         let scoped = try StrictJSON.encode(["dnsBootstrapServers": ["fe80::1%en0"]])
         #expect(try AppConfig(data: scoped).dnsBootstrapServers == ["fe80::1%en0"])
-        for malformed in ["::1%en0\ntext", "::1%"] {
+        for malformed in ["::1%en0\ntext", "::1%", "::1%\u{301}bad"] {
             let input = try StrictJSON.encode(["dnsBootstrapServers": [malformed]])
             #expect(throws: (any Error).self) { try AppConfig(data: input) }
         }
-        let servers = try StrictJSON.encode(["dnsBootstrapServers": Array(repeating: "1.1.1.1", count: 17)])
-        #expect(throws: (any Error).self) { try AppConfig(data: servers) }
+        let distinct = (1...16).map { "192.0.2.\($0)" }
+        for addresses in [distinct, distinct + [" 192.0.2.1 "]] {
+            let bytes = try StrictJSON.encode(["dnsBootstrapServers": addresses])
+            #expect(try AppConfig(data: bytes).dnsBootstrapServers == distinct)
+        }
+        let overflow = try StrictJSON.encode(["dnsBootstrapServers": distinct + ["192.0.2.17"]])
+        #expect(throws: (any Error).self) { try AppConfig(data: overflow) }
+        let inner = try #require(duplicate.data(using: .utf16LittleEndian))
+        let outer = try #require(String(decoding: inner, as: UTF8.self).data(using: .utf16))
+        #expect(throws: (any Error).self) { try AppConfig(data: outer) }
         for json in [#"{"dnsBootstrapServers":["example.edu"]}"#, #"{"extra":null}"#, #"{"privacyMode":0}"#,
                      #"{"tunnelMode":"other"}"#, #"{"privacyMode":true,"priv\u0061cyMode":false}"#] {
             #expect(throws: (any Error).self) { try AppConfig(data: Data(json.utf8)) }
         }
     }
 
-    private func roundTrip<T: Codable>(_ cases: [T]) throws {
-        for value in cases {
-            let bytes = try StrictJSON.encode(value)
-            #expect(try StrictJSON.encode(StrictJSON.decode(T.self, from: bytes)) == bytes)
-        }
+    private func decodedFrame<T: Codable>(_ value: T) throws -> T {
+        let bytes = try StrictJSON.encode(value)
+        let decoded = try StrictJSON.decode(T.self, from: bytes)
+        #expect(try StrictJSON.encode(decoded) == bytes)
+        return decoded
+    }
+
+    private func roundTrip<T: Codable & Equatable>(_ cases: [T]) throws {
+        for value in cases { #expect(try decodedFrame(value) == value) }
     }
 
     @Test func frames() throws {
         let intent = ConnectIntent(owner: 501, profilePath: "/profile", configFilePath: nil, configuration: .defaults, verbosity: .daily, tunnelMode: .split)
-        try roundTrip([LaunchRequest.handoff(intent), .cancel])
+        for request in [LaunchRequest.handoff(intent), .cancel] {
+            switch (request, try decodedFrame(request)) {
+            case let (.handoff(expected), .handoff(actual)): #expect(actual == expected)
+            case (.cancel, .cancel): break
+            default: Issue.record("Launch request changed case")
+            }
+        }
         try roundTrip([LaunchReply.adopted, .authenticationPending, .outcome(.connected), .outcome(.failed("detail")),
                        .outcome(.stopped), .outcome(.cancelled)])
-        try roundTrip([ControlRequest.watchdogHello(session: UUID()), .connect(mode: .split, configPath: nil), .stop])
+        for request in [ControlRequest.watchdogHello(session: UUID()), .connect(mode: .split, configPath: nil),
+                        .connect(mode: .full, configPath: "/config"), .stop] {
+            switch (request, try decodedFrame(request)) {
+            case let (.watchdogHello(expected), .watchdogHello(actual)): #expect(actual == expected)
+            case let (.connect(mode, path), .connect(decodedMode, decodedPath)): #expect(mode == decodedMode && path == decodedPath)
+            case (.stop, .stop): break
+            default: Issue.record("Control request changed case")
+            }
+        }
         try roundTrip([ControlReply.stopping, .stopped(recovery: nil), .stopped(recovery: "reason"), .alreadyConnected(.full),
                        .alreadyConnecting(.split), .queuedUntilConnected(.full), .pendingCancelled(current: .split, connected: false),
                        .configMismatch, .applied(.full), .deferred("wait"), .rolledBack("detail"), .superseded, .failed("detail"), .armed, .retired])
@@ -75,7 +105,7 @@ struct ConfigAndMessagesTests {
         reject(ControlRequest.self, #"{"unknown":{}}"#)
         reject(ControlRequest.self, #"{"stop":{},"other":{}}"#)
         reject(ControlRequest.self, #"{"stop":{"extra":true}}"#)
-        reject(LaunchRequest.self, #"{"cancel":{},"handoff":{}}"#)
+        reject(LaunchRequest.self, #"{"cancel":{},"handoff":{"_0":{"owner":1,"profilePath":"p","configuration":{},"verbosity":"daily","tunnelMode":"full"}}}"#)
         reject(LaunchReply.self, #"{"outcome":{"_0":{"connected":{"extra":1}}}}"#)
         reject(ControlReply.self, #"{"applied":{"_0":"full","extra":null}}"#)
         reject(UIAction.self, #"{"signInFailed":{"generation":1,"reason":"r","more":1}}"#)
@@ -83,13 +113,35 @@ struct ConfigAndMessagesTests {
         reject(LaunchRequest.self, #"{"handoff":{"_0":{"owner":1,"profilePath":"p","configuration":{"x":1},"verbosity":"daily","tunnelMode":"full"}}}"#)
     }
 
+    @Test func nestedStrictDecoding() throws {
+        struct Envelope: Decodable {
+            enum CodingKeys: String, CodingKey, CaseIterable { case alert }
+            let alert: Alert
+            init(from decoder: any Decoder) throws {
+                let keys = try strictContainer(decoder, keyedBy: CodingKeys.self, context: "envelope")
+                alert = try keys.decode(Alert.self, forKey: .alert)
+            }
+        }
+        let extra = #"{"style":"warning","message":"m","other":0}"#
+        reject(Alert?.self, extra)
+        reject([Alert?].self, "[\(extra)]")
+        reject(Envelope.self, "{\"alert\":\(extra)}")
+        let valid = Data(#"[null,{"style":"warning","message":"m"}]"#.utf8)
+        #expect(try StrictJSON.decode([Alert?].self, from: valid) == [nil, Alert(style: .warning, message: "m")])
+    }
+
     @Test func signInAddress() throws {
-        for authority in ["someone@cwru.openvpn.com", "cwru.openvpn.com.evil.test", "%63wru.openvpn.com", "cwru.openvpn.com:8443",
+        for authority in ["someone@cwru.openvpn.com", "cwru.openvpn.com:443@evil.example", "cwru.openvpn.com.evil.test", "%63wru.openvpn.com", "cwru.openvpn.com:8443",
                           "cwru.openvpn.com:0443", "cwru.openvpn.com:", "cwru.openvpn.com."] {
             let url = try #require(URL(string: "https://\(authority)/"))
             #expect(SignInURL.validated(url) == nil)
         }
         #expect(SignInURL.validated(try #require(URL(string: "HTTPS://cwru.openvpn.com/"))) == nil)
+        let base = try #require(URL(string: "https://cwru.openvpn.com/"))
+        #expect(SignInURL.validated(base) == base)
+        let relative = try #require(URL(string: "login", relativeTo: base))
+        let resolved = try #require(SignInURL.validated(relative))
+        #expect(SignInURL.presentation(resolved).absoluteString == "https://cwru.openvpn.com/login?embedded=true")
         #expect(SignInURL.parse(info: "unrelated") == nil)
         #expect(throws: SignInURLError.self) { try SignInURL.parse(info: "WEB_AUTH:broken")?.get() }
         let info = "WEB_AUTH::https://cwru.openvpn.com:443/login?x=a%2fb%26c&embedded=false&%65mbedded=x#fragment"
@@ -107,10 +159,11 @@ extension ConfigAndMessagesTests {
         }
         let dns = TunnelDNS(servers: [server(5, ["::1", "192.0.2.1"], [0, 53]), server(1, ["192.0.2.1"], [53])], searchDomains: ["example.edu"])
         try dns.validateForSystemDNS()
+        try TunnelDNS(servers: [server(1, ["fe80::1%en0", "fe80::1%15"], [53, 0])], searchDomains: []).validateForSystemDNS()
         #expect(dns.addresses == ["192.0.2.1", "::1"])
         let address = ["192.0.2.1"]
         for invalid in [server(1, [], []), server(1, address, []), server(1, address, [853]), server(1, ["invalid"], [0]),
-                        server(1, address, [53], domains: ["example.edu"]), server(1, address, [53], security: "Yes"),
+                        server(1, ["::1%\u{301}bad"], [53]), server(1, address, [53], domains: ["example.edu"]), server(1, address, [53], security: "Yes"),
                         server(1, address, [53], transport: "TLS"), server(1, address, [53], sni: "example.edu")] {
             #expect(throws: (any Error).self) { try TunnelDNS(servers: [invalid], searchDomains: []).validateForSystemDNS() }
         }

@@ -63,7 +63,7 @@ package struct TunnelDNS: Codable, Equatable, Sendable {
                 throw InvalidDNS(reason: "The pushed DNS transport or security requirement is unsupported.")
             }
             guard !server.addresses.isEmpty, server.addresses.count == server.ports.count,
-                  server.addresses.allSatisfy(NetworkValidation.isValidDNSServer), server.ports.allSatisfy({ $0 == 0 || $0 == 53 }) else {
+                  server.addresses.allSatisfy(NetworkValidation.isValidIPAddress), server.ports.allSatisfy({ $0 == 0 || $0 == 53 }) else {
                 throw InvalidDNS(reason: "The pushed DNS endpoint requires an unsupported address or port.")
             }
         }
@@ -143,6 +143,25 @@ package struct StatusProjection: Codable, Equatable, Sendable {
         self.detail = detail.map(Redaction.detail)
         self.recoveryMessage = recoveryMessage.map(Redaction.detail)
         self.health = health
+    }
+
+    package init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(session: fields.decode(UUID.self, forKey: .session),
+                      controller: fields.decodeIfPresent(ProcessStamp.self, forKey: .controller),
+                      phase: fields.decode(SessionPhase.self, forKey: .phase),
+                      mode: fields.decodeIfPresent(AppTunnelMode.self, forKey: .mode),
+                      pendingMode: fields.decodeIfPresent(AppTunnelMode.self, forKey: .pendingMode),
+                      pendingDetail: fields.decodeIfPresent(String.self, forKey: .pendingDetail),
+                      transportHealth: fields.decodeIfPresent(TransportHealth.self, forKey: .transportHealth),
+                      startedAt: fields.decodeIfPresent(Date.self, forKey: .startedAt),
+                      connectedAt: fields.decodeIfPresent(Date.self, forKey: .connectedAt),
+                      gatewayHost: fields.decodeIfPresent(String.self, forKey: .gatewayHost),
+                      configFilePath: fields.decodeIfPresent(String.self, forKey: .configFilePath),
+                      profilePath: fields.decodeIfPresent(String.self, forKey: .profilePath),
+                      detail: fields.decodeIfPresent(String.self, forKey: .detail),
+                      recoveryMessage: fields.decodeIfPresent(String.self, forKey: .recoveryMessage),
+                      health: fields.decodeIfPresent(HealthInputs.self, forKey: .health))
     }
 }
 

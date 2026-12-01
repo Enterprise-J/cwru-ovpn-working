@@ -14,7 +14,9 @@ package struct CanonicalIPv6Route: Hashable, Sendable {
     package var addressString: String {
         var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
         return networkBytes.withUnsafeBytes { bytes in
-            String(cString: inet_ntop(AF_INET6, bytes.baseAddress, &text, socklen_t(INET6_ADDRSTRLEN)))
+            text.withUnsafeMutableBufferPointer { buffer in
+                String(cString: inet_ntop(AF_INET6, bytes.baseAddress, buffer.baseAddress, socklen_t(buffer.count)))
+            }
         }
     }
     package var routeString: String { "\(addressString)/\(prefixLength)" }
@@ -42,9 +44,8 @@ package enum IPRoute {
     package static func canonicalIPv4(_ route: String) -> CanonicalIPv4Route? {
         let text = route.trimmingCharacters(in: .whitespacesAndNewlines)
         let fields = text.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-        guard let literal = fields.first else { return nil }
-        let parts = literal.split(separator: ".", omittingEmptySubsequences: false)
-        guard (1...4).contains(parts.count), parts.allSatisfy({ octet in
+        let parts = fields[0].split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count <= 4, parts.allSatisfy({ octet in
             (1...3).contains(octet.utf8.count) && (octet.utf8.count == 1 || octet.first != "0")
         }) else { return nil }
         let expanded = (parts.map(String.init) + Array(repeating: "0", count: 4 - parts.count)).joined(separator: ".")
@@ -53,13 +54,20 @@ package enum IPRoute {
         return CanonicalIPv4Route(networkAddress: address & ipv4Mask(prefixLength: bits), prefixLength: bits)
     }
 
+    static func parseIPv6Address(_ literal: Substring) -> in6_addr? {
+        let parts = literal.unicodeScalars.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 1 || NetworkValidation.isSafeInterfaceName(String(parts[1])) else { return nil }
+        let address = String(parts[0])
+        var parsed = in6_addr()
+        guard !address.utf8.contains(0), inet_pton(AF_INET6, address, &parsed) == 1 else { return nil }
+        return parsed
+    }
+
     package static func canonicalIPv6(_ route: String) -> CanonicalIPv6Route? {
         let text = route.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.utf8.contains(0) else { return nil }
         let fields = (text == "default" ? "::/0" : text).split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-        guard let literal = fields.first, let bits = fields.count == 1 ? 128 : Int(fields[1]), (0...128).contains(bits) else { return nil }
-        var parsed = in6_addr()
-        guard inet_pton(AF_INET6, String(literal.prefix { $0 != "%" }), &parsed) == 1 else { return nil }
+        guard let bits = fields.count == 1 ? 128 : Int(fields[1]), (0...128).contains(bits),
+              let parsed = parseIPv6Address(fields[0]) else { return nil }
         let bytes = withUnsafeBytes(of: parsed) { raw in
             raw.enumerated().map { index, byte in byte & byteMask(bits - 8 * index) }
         }

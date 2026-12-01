@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 package enum NetworkValidation {
@@ -8,18 +7,10 @@ package enum NetworkValidation {
     package static func isValidIPv4Address(_ value: String) -> Bool { IPRoute.canonicalIPv4Address(value) != nil }
 
     package static func isValidIPv6Address(_ value: String) -> Bool {
-        guard value.utf8.count <= maxIPAddressLength, !value.utf8.contains(0) else { return false }
-        var address = in6_addr()
-        return inet_pton(AF_INET6, value, &address) == 1
+        value.utf8.count <= maxIPAddressLength && IPRoute.parseIPv6Address(value[...]) != nil
     }
 
     package static func isValidIPAddress(_ value: String) -> Bool { isValidIPv4Address(value) || isValidIPv6Address(value) }
-
-    static func isValidDNSServer(_ value: String) -> Bool {
-        guard isValidIPAddress(value) else { return false }
-        guard let separator = value.firstIndex(of: "%") else { return true }
-        return isSafeInterfaceName(String(value[value.index(after: separator)...]))
-    }
 
     private static func validCIDR(_ text: String, maximum: Int, bits: Int, address: (String) -> Bool) -> Bool {
         guard text.utf8.count <= maximum else { return false }
@@ -36,7 +27,7 @@ package enum NetworkValidation {
     }
 
     package static func isValidDomainName(_ value: String) -> Bool {
-        guard !value.isEmpty, value.utf8.count <= maxDomainNameLength else { return false }
+        guard value.utf8.count <= maxDomainNameLength else { return false }
         return value.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { label in
             (1...maxDomainLabelLength).contains(label.utf8.count) && label.first != "-" && label.last != "-"
                 && label.utf8.allSatisfy { byte in

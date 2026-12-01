@@ -13,8 +13,11 @@ func appIdentityVersion() -> String {
     let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .appendingPathComponent("Sources/Model/AppIdentity.swift")
     guard let contents = try? String(contentsOf: source, encoding: .utf8),
-          let declaration = contents.split(separator: "\n").first(where: { $0.contains("static let version =") }),
-          let version = declaration.split(separator: "\"").dropFirst().first else { return "unknown" }
+          let version = contents.split(separator: "\n").compactMap({ line -> Substring? in
+              guard line.contains("static let version") else { return nil }
+              let fields = line.split(separator: "\"", maxSplits: 2, omittingEmptySubsequences: false)
+              return fields.count == 3 ? fields[1] : nil
+          }).first else { return "unknown" }
     return String(version)
 }
 

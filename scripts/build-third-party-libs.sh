@@ -4,17 +4,17 @@ script=${BASH_SOURCE[0]}
 root=$(cd "$(dirname "$script")/.." && pwd)
 source "$root/scripts/common.sh"
 source "$root/scripts/dependency-pins.env"
-build_root=${CWRU_OVPN_THIRD_PARTY_BUILD_ROOT:-$root/.build/third-party}
-mkdir -p "$build_root"
-build_root=$(cd "$build_root" && pwd)
 if [[ $script == "$0" ]]; then
-  exec /usr/bin/lockf -k "$build_root/.lock" /bin/bash -c 'file=$1; shift; source "$file"' "${script##*/}" "$root/scripts/build-third-party-libs.sh" "$@"
+  with_third_party_lock /bin/bash -c 'file=$1; shift; source "$file"' "${script##*/}" "$root/scripts/build-third-party-libs.sh" "$@"
+  exit
 fi
+build_root=$(cd "${CWRU_OVPN_THIRD_PARTY_BUILD_ROOT:-$root/.build/third-party}" && pwd)
 require_value architecture "$(uname -m)" arm64
 if (( $# == 0 )); then
   set -- "$(sw_vers -productVersion | cut -d. -f1)"
 fi
-validate_macos_versions "$(app_identity_value version "$root/Sources/Model/AppIdentity.swift")" "$@"
+version=$(app_identity_value version "$root/Sources/Model/AppIdentity.swift")
+validate_macos_versions "$version" "$@"
 force=${CWRU_OVPN_FORCE_THIRD_PARTY_REBUILD:-0}
 case $force in 0|1) ;; *) echo "CWRU_OVPN_FORCE_THIRD_PARTY_REBUILD must be 0 or 1." >&2; exit 1 ;; esac
 archive_cache=${CWRU_OVPN_THIRD_PARTY_SOURCE_CACHE:-$build_root/sources}
@@ -24,7 +24,9 @@ openssl_file="openssl-$OPENSSL_VERSION.tar.gz"
 lz4_file="lz4-$LZ4_VERSION.tar.gz"
 openssl_url="https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/$openssl_file"
 lz4_url="https://github.com/lz4/lz4/archive/refs/tags/v$LZ4_VERSION.tar.gz"
-work=$(mktemp -d "$build_root/build.XXXXXX")
+work="$build_root/staging"
+rm -rf "$work"
+mkdir -m 700 "$work"
 trap 'rm -rf "$work"' EXIT
 
 prepare_archive() {
@@ -47,7 +49,12 @@ prepare_archive "$lz4_file" "$lz4_url" "$LZ4_SHA256"
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 sdk_version=$(xcrun --sdk macosx --show-sdk-version)
 sdk_build=$(xcrun --sdk macosx --show-sdk-build-version)
-xcrun --sdk macosx clang --version > "$work/compiler"
+clang=$(xcrun --sdk macosx --find clang)
+clangxx=$(xcrun --sdk macosx --find clang++)
+ar=$(xcrun --sdk macosx --find ar)
+ranlib=$(xcrun --sdk macosx --find ranlib)
+tools=(CC="$clang" CXX="$clangxx" AR="$ar" RANLIB="$ranlib")
+"$clang" --version > "$work/compiler"
 clang_digest=$(sha256_of "$work/compiler")
 cat "$script" "$root/scripts/"{common.sh,tree-sha256.py,dependency-pins.env} > "$work/inputs"
 script_digest=$(sha256_of "$work/inputs")
@@ -93,13 +100,13 @@ META
   flags="-mmacosx-version-min=$major.0 -isysroot $sdk"
   (
     cd "$stage/openssl"
-    CC=clang CXX=clang++ AR=ar RANLIB=ranlib CFLAGS="$flags" CXXFLAGS="$flags" LDFLAGS="$flags" \
+    env "${tools[@]}" CFLAGS="$flags" CXXFLAGS="$flags" LDFLAGS="$flags" \
       ./Configure darwin64-arm64-cc no-apps no-autoload-config no-docs no-dso no-module no-shared no-tests \
       --prefix=/usr --libdir=lib --openssldir=/var/empty
     make -j "$jobs"
     make DESTDIR="$stage/install" install_sw
   )
-  make -C "$stage/lz4/lib" -j "$jobs" CC=clang AR=ar RANLIB=ranlib CFLAGS="-O3 $flags" liblz4.a
+  make -C "$stage/lz4/lib" -j "$jobs" "${tools[@]}" CFLAGS="-O3 $flags" liblz4.a
   cp -R "$stage/install/usr/include/openssl" "$stage/prefix/include/"
   install -m 644 "$stage/lz4/lib/"{lz4,lz4hc,lz4frame,lz4frame_static}.h "$stage/prefix/include/"
   install -m 644 "$stage/install/usr/lib/"{libssl,libcrypto}.a "$stage/lz4/lib/liblz4.a" "$stage/prefix/lib/"

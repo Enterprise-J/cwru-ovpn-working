@@ -29,6 +29,9 @@ struct AddressAndPolicyTests {
         #expect(IPRoute.ipv6Route(parent, contains: subnet))
         #expect(!IPRoute.ipv6Route(subnet, contains: parent))
         #expect(IPRoute.reverseResolverZone(forIPv6AddressBytes: subnet.networkBytes, prefixLength: 33) == nil)
+        let nibble = try #require(IPRoute.canonicalIPv6("2606:ea00:1234::/36"))
+        #expect(IPRoute.reverseResolverZone(forIPv6AddressBytes: nibble.networkBytes, prefixLength: 36) == "1.0.0.a.e.6.0.6.2.ip6.arpa")
+        #expect(IPRoute.reverseResolverZone(forIPv6AddressBytes: [UInt8](repeating: 0, count: 8), prefixLength: 36) == nil)
         for value in ["2001::/129", "2001:::1", "::1\0%en0", "::/"] { #expect(IPRoute.canonicalIPv6(value) == nil) }
     }
 
@@ -37,7 +40,19 @@ struct AddressAndPolicyTests {
         #expect(NetworkValidation.isValidIPv6CIDR("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128"))
         for value in ["127.1", "192.0.2.1\0", "192.0.2.1/32", " 192.0.2.1"] { #expect(!NetworkValidation.isValidIPAddress(value)) }
         #expect(NetworkValidation.isValidIPv6Address("fe80::1%en0"))
-        for value in ["::1\0junk", "2001:::abcd", String(repeating: "a", count: 46)] { #expect(!NetworkValidation.isValidIPv6Address(value)) }
+        let scoped = "2001:db8::1234%" + String(repeating: "e", count: 30)
+        #expect(NetworkValidation.isValidIPv6Address(scoped))
+        #expect(!NetworkValidation.isValidIPv6Address(scoped + "e"))
+        for value in ["::1\0junk", "2001:::abcd", "::1%", "::1%\u{301}bad", "::1%en0\ntext", "::1%../en0", "::1%en0%en1"] {
+            #expect(!NetworkValidation.isValidIPv6Address(value))
+            #expect(!NetworkValidation.isValidIPAddress(value))
+            #expect(!NetworkValidation.isValidIPv6CIDR(value + "/128"))
+            #expect(IPRoute.canonicalIPv6(value + "/128") == nil)
+        }
+        #expect(NetworkValidation.isValidIPv6CIDR(scoped + "/128"))
+        #expect(!NetworkValidation.isValidIPv6CIDR(scoped + "/0128"))
+        #expect(!NetworkValidation.isValidIPv4CIDR("255.255.255.255/032"))
+        #expect(!NetworkValidation.isValidIPv4CIDR("1.2.3.4\0/32"))
         #expect(!NetworkValidation.isValidIPv4CIDR("1.2/16"))
         #expect(!NetworkValidation.isValidIPv6CIDR("::/129"))
         let label = String(repeating: "a", count: 63)
