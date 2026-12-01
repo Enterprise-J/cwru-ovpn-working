@@ -37,6 +37,11 @@ let package = Package(
     platforms: [.macOS(deploymentTarget)],
     targets: [
         .target(name: "Model", swiftSettings: [.swiftLanguageMode(.v6)]),
+        .target(name: "CSystemSupport", linkerSettings: [.linkedLibrary("resolv"), .linkedFramework("IOKit")]),
+        .target(name: "SystemAccess", dependencies: ["Model", "CSystemSupport"], swiftSettings: [.swiftLanguageMode(.v6)]),
+        .target(name: "TestSupport", dependencies: ["SystemAccess"], path: "Tests/TestSupport", swiftSettings: [.swiftLanguageMode(.v6)]),
+        .testTarget(name: "SystemAccessTests", dependencies: ["SystemAccess", "TestSupport", "Model"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .testTarget(name: "ModelTests", dependencies: ["Model"], swiftSettings: [.swiftLanguageMode(.v6)])
-    ]
+    ],
+    cxxLanguageStandard: .cxx20
 )

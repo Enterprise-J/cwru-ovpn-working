@@ -1,0 +1,142 @@
+import Darwin
+import Foundation
+@testable import SystemAccess
+import TestSupport
+import Testing
+
+struct AnchoredFileTests {
+    private func acl(_ entry: String, on fd: Int32) throws {
+        let text = "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:\(entry)\n"
+        guard let acl = acl_from_text(text) else { throw SystemFailure() }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        try FileIO.checked(acl_set_fd_np(fd, acl, ACL_TYPE_EXTENDED))
+    }
+
+    @Test func directoryOwnership() throws {
+        try Fixtures.withRoot { root, account in
+            #expect(throws: SystemFailure(ENOENT)) { try root.withUserState(of: account, create: false) { _ in } }
+            try root.withUserState(of: account, create: true) { fd in
+                let made = try FileIO.info(fd)
+                #expect(made.st_uid == account.uid && made.st_gid == account.gid && made.st_mode & 0o7777 == 0o700)
+                try FileIO.checked(fchmod(fd, 0o750))
+            }
+            #expect(throws: SystemFailure(EPERM)) { try root.withUserState(of: account, create: true) { _ in } }
+            var existing = stat()
+            try FileIO.checked(lstat(root.userState(of: account).path, &existing))
+            #expect(existing.st_uid == account.uid && existing.st_gid == account.gid && existing.st_mode & 0o7777 == 0o750)
+            try FileIO.checked(symlink(root.userState(of: account).path, root.stateDirectory.path))
+            #expect(throws: SystemFailure.self) { try root.withStateDirectory(create: true) { _ in } }
+        }
+    }
+
+    @Test func literalAncestors() throws {
+        try AnchoredFileIO.withAncestor(at: URL(filePath: "/private/etc"), systemOwner: .root) { fd in
+            var named = stat()
+            try FileIO.checked(lstat("/private/etc", &named))
+            #expect(try FileIO.info(fd).st_ino == named.st_ino)
+        }
+        #expect(throws: SystemFailure.self) {
+            try AnchoredFileIO.withAncestor(at: URL(filePath: "/etc"), systemOwner: .root) { _ in }
+        }
+        try Fixtures.withRoot { root, account in
+            let base = root.home(of: account), parent = base.appending(path: "a"), child = parent.appending(path: "b")
+            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+            func walk() throws { try AnchoredFileIO.withAncestor(at: child, systemOwner: root.systemOwner) { _ in } }
+            for directory in [parent, child] {
+                try FileIO.checked(chmod(directory.path, 0o770))
+                #expect(throws: SystemFailure(EPERM)) { try walk() }
+                try FileIO.checked(chmod(directory.path, 0o700))
+                let moved = directory.appendingPathExtension("real")
+                try FileManager.default.moveItem(at: directory, to: moved)
+                try FileIO.checked(symlink(moved.path, directory.path))
+                #expect(throws: SystemFailure.self) { try walk() }
+                try FileIO.checked(unlink(directory.path))
+                try FileIO.checked(mkfifo(directory.path, 0o600))
+                #expect(throws: SystemFailure.self) { try walk() }
+                try FileIO.checked(unlink(directory.path))
+                let file = base.appending(path: "file")
+                try Data().write(to: file)
+                try FileIO.checked(link(file.path, directory.path))
+                #expect(throws: SystemFailure.self) { try walk() }
+                try FileIO.checked(unlink(directory.path))
+                try FileIO.checked(unlink(file.path))
+                try FileManager.default.moveItem(at: moved, to: directory)
+                let fd = try FileIO.checked(open(directory.path, O_RDONLY | O_DIRECTORY))
+                defer { close(fd) }
+                for allowed in ["deny:write", "allow:read,execute,readattr"] {
+                    try acl(allowed, on: fd)
+                    try walk()
+                }
+                try acl("allow:write", on: fd)
+                #expect(throws: SystemFailure(EPERM)) { try walk() }
+                try acl("allow:read", on: fd)
+            }
+            #expect(throws: SystemFailure(EPERM)) {
+                try AnchoredFileIO.withAncestor(at: child, systemOwner: .root) { _ in }
+            }
+        }
+    }
+
+    @Test func regularFileBoundary() throws {
+        try Fixtures.withRoot { root, _ in
+            try root.withStateDirectory(create: true) { dir in
+                let name = "value"
+                func read(_ owner: FileOwner, _ cap: Int = 4) throws -> Data {
+                    try SecureFile.readRegularFile(in: dir, name: name, owner: owner, maximumBytes: cap)
+                }
+                try AnchoredFileIO.writeOwnedRegularFileAtomically(Data("abcd".utf8), in: dir, name: name, owner: root.systemOwner)
+                #expect(try read(root.systemOwner).count == 4)
+                #expect(throws: SystemFailure(EFBIG)) { try read(root.systemOwner, 3) }
+                #expect(throws: SystemFailure(EPERM)) { try read(.root) }
+                let fd = try FileIO.checked(openat(dir, name, O_RDONLY))
+                defer { close(fd) }
+                try FileIO.checked(fchmod(fd, 0o660))
+                #expect(throws: SystemFailure(EPERM)) { try read(root.systemOwner) }
+                try FileIO.checked(fchmod(fd, 0o600))
+                for accepted in ["deny:write", "allow:read,execute,readattr,readextattr,readsecurity"] {
+                    try acl(accepted, on: fd)
+                    _ = try read(root.systemOwner)
+                }
+                try acl("allow:append", on: fd)
+                #expect(throws: SystemFailure(EPERM)) { try read(root.systemOwner) }
+                try FileIO.checked(linkat(dir, name, dir, "other", 0))
+                #expect(throws: SystemFailure(EMLINK)) { try read(root.systemOwner) }
+                try FileIO.checked(unlinkat(dir, name, 0))
+                try FileIO.checked(symlinkat("other", dir, name))
+                #expect(throws: SystemFailure(ELOOP)) { try read(root.systemOwner) }
+                #expect(try AnchoredFileIO.removeFileIfPresent(in: dir, name: name))
+                try FileIO.checked(mkfifo(root.stateDirectory.appending(path: name).path, 0o600))
+                #expect(throws: SystemFailure(EFTYPE)) { try read(root.systemOwner) }
+                #expect(try Set(AnchoredFileIO.names(in: dir, maximumEntries: 2)) == ["other", name])
+                #expect(throws: SystemFailure(EFBIG)) { try AnchoredFileIO.names(in: dir, maximumEntries: 1) }
+                #expect(try AnchoredFileIO.removeFileIfPresent(in: dir, name: name))
+                #expect(try FileIO.info(fd).st_nlink == 1)
+            }
+        }
+    }
+
+    @Test func stagedReplaceAndRemoval() throws {
+        try Fixtures.withRoot { root, _ in
+            try root.withStateDirectory(create: true) { dir in
+                let data = Data("journal".utf8)
+                try AnchoredFileIO.replace(data, in: dir, name: "journal.json", owner: root.systemOwner, mode: 0o640) { fd in
+                    let value = try FileIO.info(fd)
+                    #expect(value.st_uid == root.systemOwner.uid && value.st_gid == root.systemOwner.gid && value.st_mode & 0o7777 == 0o640)
+                    try FileIO.checked(fcntl(fd, F_FULLFSYNC))
+                }
+                let displaced = try FileIO.checked(openat(dir, "journal.json", O_RDONLY))
+                defer { close(displaced) }
+                try AnchoredFileIO.writeOwnedRegularFileAtomically(Data(), in: dir, name: "journal.json", owner: root.systemOwner,
+                                                                  mode: 0o640, durable: true)
+                #expect(throws: SystemFailure(ESTALE)) { try AnchoredFileIO.verifyLinked(displaced, in: dir, name: "journal.json") }
+                try AnchoredFileIO.withDirectory(in: dir, name: "folder", owner: root.systemOwner, mode: 0o700, create: true) { folder in
+                    try FileIO.checked(symlinkat("value", folder, "link"))
+                    #expect(throws: SystemFailure(ENOTEMPTY)) { try AnchoredFileIO.removeEmptyDirectory(in: dir, name: "folder") }
+                    #expect(try AnchoredFileIO.names(in: folder, maximumEntries: 1) == ["link"])
+                    try AnchoredFileIO.removeFileIfPresent(in: folder, name: "link")
+                }
+                try AnchoredFileIO.removeEmptyDirectory(in: dir, name: "folder")
+            }
+        }
+    }
+}

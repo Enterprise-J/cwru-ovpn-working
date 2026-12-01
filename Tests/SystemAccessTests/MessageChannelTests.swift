@@ -1,0 +1,316 @@
+import Darwin
+import Foundation
+import Model
+import Synchronization
+@testable import SystemAccess
+import TestSupport
+import Testing
+
+private let timeout: DispatchTimeInterval = .seconds(4)
+
+private func packet<T: Encodable>(_ value: T) throws -> Data {
+    let body = try StrictJSON.encode(value)
+    var length = UInt32(body.count).bigEndian
+    return withUnsafeBytes(of: &length) { Data($0) } + body
+}
+
+private func writePacket(_ bytes: Data, to fd: Int32, rights: [Int32] = []) throws {
+    if rights.isEmpty {
+        try FileIO.writeAll(bytes, to: fd)
+        return
+    }
+    let length = MemoryLayout<cmsghdr>.size + rights.count * MemoryLayout<Int32>.size
+    var control = Data(count: length)
+    var header = cmsghdr(cmsg_len: socklen_t(length), cmsg_level: SOL_SOCKET, cmsg_type: SCM_RIGHTS)
+    withUnsafeBytes(of: &header) { control.replaceSubrange(0..<$0.count, with: $0) }
+    rights.withUnsafeBytes { control.replaceSubrange(MemoryLayout<cmsghdr>.size..<length, with: $0) }
+    let sent = bytes.withUnsafeBytes { raw in
+        var io = iovec(iov_base: UnsafeMutableRawPointer(mutating: raw.baseAddress), iov_len: raw.count)
+        return control.withUnsafeMutableBytes { metadata in
+            withUnsafeMutablePointer(to: &io) { vector in
+                var message = msghdr()
+                message.msg_iov = vector
+                message.msg_iovlen = 1
+                message.msg_control = metadata.baseAddress
+                message.msg_controllen = socklen_t(length)
+                return sendmsg(fd, &message, 0)
+            }
+        }
+    }
+    try #require(sent == bytes.count)
+}
+
+private func pipePair() throws -> (Int32, Int32) {
+    var pair: [Int32] = [-1, -1]
+    try FileIO.checked(pipe(&pair))
+    return (pair[0], pair[1])
+}
+
+private func expectEOF(_ fd: Int32) throws {
+    var watch = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+    try #require(poll(&watch, 1, 2000) == 1)
+    var byte: UInt8 = 0
+    #expect(read(fd, &byte, 1) == 0)
+}
+
+private func nextFrame<I, O>(_ stream: inout AsyncStream<MessageChannel<I, O>.Frame>.Iterator,
+                             from channel: MessageChannel<I, O>) async -> MessageChannel<I, O>.Frame? {
+    let expiry = DispatchWorkItem {
+        Issue.record("Timed out waiting for the next frame or EOF")
+        channel.close()
+    }
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: expiry)
+    defer { expiry.cancel() }
+    return await stream.next()
+}
+
+struct MessageChannelTests {
+    @Test func fragmentedAndCoalesced() throws {
+        let (fd, peer) = try LocalSocket.pair()
+        defer { close(peer) }
+        let queue = DispatchQueue(label: "test.fragment")
+        let channel = try MessageChannel<String, String>(owning: fd, maximumFrameBytes: 64, queue: queue)
+        let first = try packet("fragment")
+        try writePacket(first.prefix(2), to: peer)
+        let values = Mutex([String]())
+        let done = DispatchSemaphore(value: 0)
+        channel.activate(onFrame: { frame in values.withLock { $0.append(frame.message) } }, onClose: { done.signal() })
+        queue.sync { channel.readReady() }
+        try writePacket(first.dropFirst(2).prefix(4), to: peer)
+        queue.sync { channel.readReady() }
+        try writePacket(first.dropFirst(6) + packet("second") + Data(repeating: 0xff, count: 4), to: peer)
+        #expect(done.wait(timeout: .now() + timeout) == .success)
+        #expect(values.withLock { $0 } == ["fragment", "second"])
+    }
+
+    @Test func malformedAndIncomplete() async throws {
+        for bytes in [Data([0, 0, 0, 0]), Data([0, 0, 0, 17]), Data(repeating: 0xff, count: 4),
+                      Data([0, 0, 0, 1, 0x7b]), try packet(27), Data([0, 0]), Data([0, 0, 0, 8, 0x22])] {
+            let (fd, peer) = try LocalSocket.pair()
+            let channel = try MessageChannel<String, String>(owning: fd, maximumFrameBytes: 16, queue: DispatchQueue(label: "test.bad"))
+            try writePacket(bytes, to: peer)
+            close(peer)
+            var stream = channel.frames().makeAsyncIterator()
+            #expect(await nextFrame(&stream, from: channel) == nil)
+            #expect(await nextFrame(&stream, from: channel) == nil)
+        }
+    }
+
+    @Test func onDemandThenActivate() async throws {
+        let (fd, peer) = try LocalSocket.pair()
+        defer { close(peer) }
+        let channel = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 8, queue: DispatchQueue(label: "test.demand"))
+        try writePacket(packet(1) + packet(2) + packet(3), to: peer)
+        var stream = channel.frames().makeAsyncIterator()
+        #expect(await nextFrame(&stream, from: channel)?.message == 1)
+        var remaining = [UInt8](repeating: 0, count: 32)
+        let n = recv(fd, &remaining, remaining.count, MSG_PEEK)
+        #expect(n == 10)
+        let values = Mutex([Int]())
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            channel.activate(onFrame: { frame in values.withLock { $0.append(frame.message) } }, onClose: { done.resume() })
+            #expect(shutdown(peer, SHUT_WR) == 0)
+        }
+        #expect(values.withLock { $0 } == [2, 3])
+    }
+
+    @Test func burstStaysInSocket() throws {
+        let (fd, peer) = try LocalSocket.pair()
+        defer { close(peer) }
+        let channel = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 8, queue: DispatchQueue(label: "test.burst"))
+        let frame = try packet(1)
+        var burst = Data()
+        for _ in 0..<1000 { burst.append(frame) }
+        try writePacket(burst, to: peer)
+        let done = DispatchSemaphore(value: 0)
+        channel.activate(onFrame: { _ in
+            var bytes = [UInt8](repeating: 0, count: 8192)
+            #expect(recv(fd, &bytes, bytes.count, MSG_PEEK) == 999 * frame.count)
+            channel.close()
+        }, onClose: { done.signal() })
+        #expect(done.wait(timeout: .now() + timeout) == .success)
+    }
+
+    @Test func firstRightIsCloseOnExec() async throws {
+        let (fd, peer) = try LocalSocket.pair(), (reader, writer) = try pipePair()
+        defer { close(reader) }
+        let receiver = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 16, queue: DispatchQueue(label: "test.right"))
+        let sender = try MessageChannel<Int, Int>(owning: peer, maximumFrameBytes: 16, queue: DispatchQueue(label: "test.send-right"))
+        defer { sender.close() }
+        sender.send(1, descriptor: writer)
+        close(writer)
+        var stream = receiver.frames().makeAsyncIterator()
+        let frame = try #require(await nextFrame(&stream, from: receiver))
+        let right = try #require(frame.descriptor)
+        #expect(frame.message == 1 && fcntl(right, F_GETFD) & FD_CLOEXEC != 0)
+        close(right)
+        try expectEOF(reader)
+    }
+
+    @Test func rejectedRightsAreReleased() async throws {
+        for count in [1, 2, 4] {
+            let (fd, peer) = try LocalSocket.pair(), (reader, writer) = try pipePair()
+            defer { close(peer); close(reader) }
+            let receiver = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 8, queue: DispatchQueue(label: "test.rights"))
+            let bytes = try packet(1)
+            if count == 1 {
+                try writePacket(bytes.prefix(4), to: peer)
+                try writePacket(bytes.dropFirst(4), to: peer, rights: [writer])
+            } else {
+                try writePacket(bytes, to: peer, rights: [writer] + Array(repeating: reader, count: count - 1))
+            }
+            close(writer)
+            var stream = receiver.frames().makeAsyncIterator()
+            #expect(await nextFrame(&stream, from: receiver) == nil)
+            try expectEOF(reader)
+        }
+    }
+
+    @Test func cancelCannotCarryLock() throws {
+        let (fd, peer) = try LocalSocket.pair(), (reader, writer) = try pipePair()
+        defer { close(peer); close(reader) }
+        let channel = try MessageChannel<LaunchRequest, LaunchReply>(owning: fd, maximumFrameBytes: 1024, queue: DispatchQueue(label: "test.cancel"))
+        let done = DispatchSemaphore(value: 0)
+        channel.activate(onFrame: { frame in
+            if case .cancel = frame.message, let unwanted = frame.descriptor {
+                close(unwanted)
+                channel.close()
+            } else { Issue.record("Expected cancel carrying one right") }
+        }, onClose: { done.signal() })
+        try writePacket(packet(LaunchRequest.cancel), to: peer, rights: [writer])
+        close(writer)
+        #expect(done.wait(timeout: .now() + timeout) == .success)
+        try expectEOF(reader)
+    }
+
+    @Test func boundsAndCloseTurn() throws {
+        for count in [64, 65] {
+            let (fd, peer) = try LocalSocket.pair()
+            defer { close(peer) }
+            let queue = DispatchQueue(label: "test.overflow")
+            let channel = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 1024, queue: queue)
+            let closed = DispatchSemaphore(value: 0)
+            queue.sync {
+                for _ in 0..<count { channel.send(1) }
+                channel.activate(onFrame: { _ in }, onClose: { closed.signal() })
+                #expect(closed.wait(timeout: .now()) == .timedOut)
+            }
+            if count == 64 {
+                var watch = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
+                try #require(poll(&watch, 1, 2000) == 1)
+                var byte: UInt8 = 0
+                #expect(read(peer, &byte, 1) == 1)
+                channel.close()
+            }
+            #expect(closed.wait(timeout: .now() + timeout) == .success)
+            channel.close()
+            queue.sync { #expect(closed.wait(timeout: .now()) == .timedOut) }
+        }
+    }
+
+    @Test func outboundFailuresClose() throws {
+        for oversized in [false, true] {
+            let (fd, peer) = try LocalSocket.pair()
+            defer { close(peer) }
+            let queue = DispatchQueue(label: "test.byte-bound")
+            let channel = try MessageChannel<String, String>(owning: fd, maximumFrameBytes: 32, queue: queue)
+            queue.sync {
+                for _ in 0..<(oversized ? 1 : 4) { channel.send(String(repeating: "a", count: oversized ? 32 : 28)) }
+            }
+            try expectEOF(peer)
+        }
+        let (fd, peer) = try LocalSocket.pair()
+        let channel = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 32, queue: DispatchQueue(label: "test.write-error"))
+        close(peer)
+        channel.send(7)
+        let closed = DispatchSemaphore(value: 0)
+        channel.activate(onFrame: { _ in }, onClose: { closed.signal() })
+        #expect(closed.wait(timeout: .now() + timeout) == .success)
+        let (bad, sink) = try LocalSocket.pair()
+        defer { close(sink) }
+        let badJSON = try MessageChannel<Int, Double>(owning: bad, maximumFrameBytes: 32, queue: DispatchQueue(label: "test.encode-error"))
+        badJSON.send(.nan)
+        try expectEOF(sink)
+    }
+
+    @Test func replaceOnlyUnsentTail() async throws {
+        let (fd, peer) = try LocalSocket.pair()
+        let queue = DispatchQueue(label: "test.tail")
+        var small: Int32 = 2048
+        try FileIO.checked(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small, socklen_t(MemoryLayout<Int32>.size)))
+        let sender = try MessageChannel<String, String>(owning: fd, maximumFrameBytes: 65536, queue: queue)
+        let receiver = try MessageChannel<String, String>(owning: peer, maximumFrameBytes: 65536, queue: DispatchQueue(label: "test.drain"))
+        let large = String(repeating: "a", count: 48000)
+        sender.send(large, replaceable: true)
+        var watch = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
+        try #require(poll(&watch, 1, 2000) == 1)
+        queue.sync {
+            sender.send("old", replaceable: true)
+            sender.send("new", replaceable: true)
+            sender.finish(until: .now + .seconds(3)) {}
+        }
+        var stream = receiver.frames().makeAsyncIterator()
+        #expect(await nextFrame(&stream, from: receiver)?.message == large)
+        #expect(await nextFrame(&stream, from: receiver)?.message == "new")
+        #expect(await nextFrame(&stream, from: receiver) == nil)
+    }
+
+    @Test func stalledPeerDoesNotHoldQueue() throws {
+        let (fd, peer) = try LocalSocket.pair()
+        defer { close(peer) }
+        var small: Int32 = 2048
+        try FileIO.checked(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small, socklen_t(MemoryLayout<Int32>.size)))
+        let queue = DispatchQueue(label: "test.stall")
+        let sender = try MessageChannel<String, String>(owning: fd, maximumFrameBytes: 65536, queue: queue)
+        let done = DispatchSemaphore(value: 0)
+        sender.send(String(repeating: "x", count: 60000))
+        sender.finish(until: .now + .milliseconds(50)) { done.signal() }
+        #expect(done.wait(timeout: .now() + timeout) == .success)
+    }
+
+    @Test func socketNames() throws {
+        try Fixtures.withRoot { root, _ in
+            let lock = try LifecycleLock(in: root), name = StateRoot.launchSocketName
+            #expect(throws: SystemFailure(ENOENT)) { try LocalSocket.connect(name: name, in: root) }
+            try LocalSocket.unlink(name: name, in: root)
+            try root.withStateDirectory(create: true) { dir in
+                #expect(throws: SystemFailure(ENOENT)) { try LocalSocket.connect(name: name, in: root) }
+                try LocalSocket.unlink(name: name, in: root)
+                try FileIO.checked(mkdirat(dir, name, 0o700))
+                #expect(throws: SystemFailure(EPERM)) { try LocalSocket.unlink(name: name, in: root) }
+                #expect(throws: SystemFailure(EPERM)) { try LocalSocket.listen(name: name, in: root, holding: lock) }
+            }
+        }
+    }
+
+    @Test func peerIdentity() throws {
+        let (fd, other) = try LocalSocket.pair()
+        defer { close(other) }
+        let channel = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 16, queue: DispatchQueue(label: "test.peer"))
+        let selfPeer = try channel.peer()
+        #expect(selfPeer.uid == geteuid() && selfPeer.pid == getpid())
+        #expect(try selfPeer.executablePath == Invoker.executablePath())
+    }
+
+    @Test func listenerAndPeer() throws {
+        try Fixtures.withRoot { root, _ in
+            let lock = try LifecycleLock(in: root), name = StateRoot.controlSocketName
+            close(try LocalSocket.listen(name: name, in: root, holding: lock))
+            #expect(throws: SystemFailure(ECONNREFUSED)) { try LocalSocket.connect(name: name, in: root) }
+            let listener = try LocalSocket.listen(name: name, in: root, holding: lock)
+            defer { close(listener) }
+            #expect(try LocalSocket.accept(listener, in: root) == nil)
+            let first = try LocalSocket.connect(name: name, in: root)
+            defer { close(first) }
+            let foreign = StateRoot(stateDirectory: root.stateDirectory, lockFile: root.lockFile, helperDirectory: root.helperDirectory,
+                                    sudoersFile: root.sudoersFile, resolverDirectory: root.resolverDirectory, systemOwner: .root, homeOverride: nil)
+            #expect(try LocalSocket.accept(listener, in: foreign) == nil)
+            try expectEOF(first)
+            let second = try LocalSocket.connect(name: name, in: root)
+            defer { close(second) }
+            let accepted = try #require(try LocalSocket.accept(listener, in: root))
+            close(accepted)
+            try LocalSocket.unlink(name: name, in: root)
+        }
+    }
+}
