@@ -11,17 +11,49 @@ private let messageSystemWillNotSleep: UInt32 = 0xE0000290
 private let messageSystemHasPoweredOn: UInt32 = 0xE0000300
 private let messageSystemWillPowerOn: UInt32 = 0xE0000320
 
-private func nowTimestamp() -> String {
-    var tv = timeval()
-    gettimeofday(&tv, nil)
-    var tmValue = tm()
-    var sec = tv.tv_sec
-    localtime_r(&sec, &tmValue)
-    var buf = [CChar](repeating: 0, count: 32)
-    strftime(&buf, buf.count, "%H:%M:%S", &tmValue)
-    let len = buf.firstIndex(of: 0) ?? buf.count
-    let hms = String(decoding: buf[..<len].map { UInt8(bitPattern: $0) }, as: UTF8.self)
-    return String(format: "%@.%03d", hms, tv.tv_usec / 1000)
+private enum Output {
+    static let queue = DispatchQueue(label: "cwru-ovpn.probe.output")
+    static let time: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter
+    }()
+}
+
+private nonisolated func storeChanged(_: SCDynamicStore, _ keys: CFArray, _: UnsafeMutableRawPointer?) {
+    let date = Date()
+    let list = (keys as! [String]).joined(separator: ",")
+    Output.queue.async {
+        print("dynamic-store \(Output.time.string(from: date)) keys=\(list)")
+    }
+}
+
+private nonisolated func powerChanged(_ context: UnsafeMutableRawPointer?, _: io_service_t,
+                                     _ message: UInt32, _ argument: UnsafeMutableRawPointer?) {
+    let acknowledgement: IOReturn?
+    if message == messageCanSystemSleep || message == messageSystemWillSleep {
+        let port = context!.assumingMemoryBound(to: io_connect_t.self).pointee
+        acknowledgement = IOAllowPowerChange(port, Int(bitPattern: argument))
+    } else {
+        acknowledgement = nil
+    }
+    let date = Date()
+    Output.queue.async {
+        let detail: String
+        if let acknowledgement {
+            let kind = message == messageCanSystemSleep ? "canSystemSleep" : "willSleep"
+            detail = "\(kind) allow=\(acknowledgement)"
+        } else {
+            switch message {
+            case messageSystemWillNotSleep: detail = "willNotSleep"
+            case messageSystemWillPowerOn: detail = "willPowerOn"
+            case messageSystemHasPoweredOn: detail = "didWake"
+            default: detail = String(format: "message=0x%08x", message)
+            }
+        }
+        print("power \(Output.time.string(from: date)) \(detail)")
+    }
 }
 
 private func runStamp(pidText: String) -> Never {
@@ -42,6 +74,10 @@ private func runStamp(pidText: String) -> Never {
         exit(1)
     }
     let tv = info.kp_proc.p_un.__p_starttime
+    guard geteuid() != 0, info.kp_eproc.e_ucred.cr_uid == 0, tv.tv_sec != 0 || tv.tv_usec != 0 else {
+        print("V7 NOT TESTED pid=\(pid) start=\(tv.tv_sec).\(String(format: "%06d", tv.tv_usec))")
+        exit(1)
+    }
     let seconds = TimeInterval(tv.tv_sec) + TimeInterval(tv.tv_usec) / 1_000_000.0
     let date = Date(timeIntervalSince1970: seconds)
     let iso = ISO8601DateFormatter().string(from: date)
@@ -49,7 +85,10 @@ private func runStamp(pidText: String) -> Never {
     exit(0)
 }
 
-setvbuf(stdout, nil, _IOLBF, 0)
+guard setvbuf(stdout, nil, _IOLBF, 0) == 0 else {
+    fputs("setvbuf failed\n", stderr)
+    exit(1)
+}
 
 let args = CommandLine.arguments
 if args.count == 3 && args[1] == "--stamp" {
@@ -66,11 +105,7 @@ let powerQueue = DispatchQueue(label: "cwru-ovpn.probe.power")
 guard let store = SCDynamicStoreCreate(
     nil,
     "cwru-ovpn.events-probe" as CFString,
-    { _, keys, _ in
-        let list = (keys as? [String])?.joined(separator: ",") ?? ""
-        print("dynamic-store \(nowTimestamp()) keys=\(list)")
-        fflush(stdout)
-    },
+    storeChanged,
     nil
 ) else {
     fputs("SCDynamicStoreCreate failed\n", stderr)
@@ -93,37 +128,12 @@ guard SCDynamicStoreSetDispatchQueue(store, observerQueue) else {
     exit(1)
 }
 
-let _ = Unmanaged.passRetained(store)
-
 let rootPortBox = UnsafeMutablePointer<io_connect_t>.allocate(capacity: 1)
 rootPortBox.initialize(to: 0)
 var notifyPort: IONotificationPortRef?
 var notifier: io_object_t = 0
 
-let powerCallback: IOServiceInterestCallback = { refcon, _, messageType, messageArgument in
-    let port = refcon?.assumingMemoryBound(to: io_connect_t.self).pointee ?? 0
-    let arg = Int(bitPattern: messageArgument)
-    let ts = nowTimestamp()
-    switch messageType {
-    case messageCanSystemSleep:
-        let ret = IOAllowPowerChange(port, arg)
-        print("power \(ts) canSystemSleep allow=\(ret)")
-    case messageSystemWillSleep:
-        let ret = IOAllowPowerChange(port, arg)
-        print("power \(ts) willSleep allow=\(ret)")
-    case messageSystemWillNotSleep:
-        print("power \(ts) willNotSleep")
-    case messageSystemWillPowerOn:
-        print("power \(ts) willPowerOn")
-    case messageSystemHasPoweredOn:
-        print("power \(ts) didWake")
-    default:
-        print(String(format: "power %@ message=0x%08x", ts, messageType))
-    }
-    fflush(stdout)
-}
-
-let rootPort = IORegisterForSystemPower(rootPortBox, &notifyPort, powerCallback, &notifier)
+let rootPort = IORegisterForSystemPower(rootPortBox, &notifyPort, powerChanged, &notifier)
 guard rootPort != 0, let portRef = notifyPort else {
     fputs("IORegisterForSystemPower failed\n", stderr)
     exit(1)
@@ -131,6 +141,5 @@ guard rootPort != 0, let portRef = notifyPort else {
 rootPortBox.pointee = rootPort
 IONotificationPortSetDispatchQueue(portRef, powerQueue)
 
-print("events_probe ready (dispatchMain)")
-fflush(stdout)
-dispatchMain()
+Output.queue.async { print("events_probe ready (dispatchMain)") }
+withExtendedLifetime(store) { dispatchMain() }
