@@ -25,14 +25,11 @@ static bool install_handlers(void) {
 static int control_socket(int domain, int protocol) {
     int fd = socket(domain, SOCK_DGRAM, protocol);
     if (fd < 0) {
-        failed("socket(utun control)", errno);
-    } else {
-        int flags = fcntl(fd, F_GETFD);
-        if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
-            failed("fcntl(FD_CLOEXEC)", errno);
-            close(fd);
-            return -1;
-        }
+        failed("socket", errno);
+    } else if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        failed("fcntl(FD_CLOEXEC)", errno);
+        close(fd);
+        return -1;
     }
     return fd;
 }
@@ -87,7 +84,7 @@ static int open_configured_utun(char *name, size_t name_size, unsigned int *out_
     strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
     ifr.ifr_mtu = 1420;
     if (ioctl(fd4, SIOCSIFMTU, &ifr) != 0) {
-        fprintf(stderr, "SIOCSIFMTU failed: %s\n", strerror(errno));
+        failed("ioctl(SIOCSIFMTU)", errno);
         goto fail;
     }
 
@@ -114,7 +111,7 @@ static int open_configured_utun(char *name, size_t name_size, unsigned int *out_
     memcpy(&ifra.ifra_broadaddr, &v4_peer, sizeof(v4_peer));
     memcpy(&ifra.ifra_mask, &v4_mask, sizeof(v4_mask));
     if (ioctl(fd4, SIOCAIFADDR, &ifra) != 0) {
-        fprintf(stderr, "SIOCAIFADDR failed: %s\n", strerror(errno));
+        failed("ioctl(SIOCAIFADDR)", errno);
         goto fail;
     }
 
@@ -134,19 +131,19 @@ static int open_configured_utun(char *name, size_t name_size, unsigned int *out_
     in6ra.ifra_lifetime.ia6t_vltime = ND6_INFINITE_LIFETIME;
     in6ra.ifra_lifetime.ia6t_pltime = ND6_INFINITE_LIFETIME;
     if (ioctl(fd6, SIOCAIFADDR_IN6, &in6ra) != 0) {
-        fprintf(stderr, "SIOCAIFADDR_IN6 failed: %s\n", strerror(errno));
+        failed("ioctl(SIOCAIFADDR_IN6)", errno);
         goto fail;
     }
 
     memset(&ifr, 0, sizeof(ifr));
     strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
     if (ioctl(fd4, SIOCGIFFLAGS, &ifr) != 0) {
-        fprintf(stderr, "SIOCGIFFLAGS failed: %s\n", strerror(errno));
+        failed("ioctl(SIOCGIFFLAGS)", errno);
         goto fail;
     }
     ifr.ifr_flags |= IFF_UP;
     if (ioctl(fd4, SIOCSIFFLAGS, &ifr) != 0) {
-        fprintf(stderr, "SIOCSIFFLAGS failed: %s\n", strerror(errno));
+        failed("ioctl(SIOCSIFFLAGS)", errno);
         goto fail;
     }
 
@@ -176,8 +173,7 @@ fail:
 static bool verify_v2(const char *name, unsigned expected_idx) {
     struct ifaddrs *ifas = NULL;
     if (getifaddrs(&ifas) != 0) {
-        fprintf(stderr, "V2: getifaddrs failed: %s\n", strerror(errno));
-        return false;
+        return failed("getifaddrs", errno);
     }
     struct in_addr exp_v4;
     struct in_addr exp_peer;
@@ -194,7 +190,7 @@ static bool verify_v2(const char *name, unsigned expected_idx) {
     bool seen_v4 = false;
     bool seen_v6 = false;
     for (struct ifaddrs *ifa = ifas; ifa != NULL; ifa = ifa->ifa_next) {
-        if (ifa->ifa_name == NULL || strcmp(ifa->ifa_name, name) != 0 || ifa->ifa_addr == NULL) {
+        if (strcmp(ifa->ifa_name, name) != 0 || ifa->ifa_addr == NULL) {
             continue;
         }
         if (ifa->ifa_addr->sa_family == AF_LINK) {
@@ -242,8 +238,7 @@ static bool copy_interface_sdl(const char *ifname, struct sockaddr_storage *out)
     }
     bool found = false;
     for (struct ifaddrs *ifa = ifas; ifa != NULL; ifa = ifa->ifa_next) {
-        if (ifa->ifa_name != NULL &&
-            strcmp(ifa->ifa_name, ifname) == 0 &&
+        if (strcmp(ifa->ifa_name, ifname) == 0 &&
             ifa->ifa_addr != NULL &&
             ifa->ifa_addr->sa_family == AF_LINK &&
             ifa->ifa_addr->sa_len >= offsetof(struct sockaddr_dl, sdl_data) &&
@@ -437,14 +432,10 @@ static bool lookup_matches(int family, const char *address, unsigned index, int 
 static void recovery_command(const struct probe_route *route) {
     const struct route_entry *t = &route->tuple;
     char dest[INET6_ADDRSTRLEN], gw[INET_ADDRSTRLEN];
-    if (!inet_ntop(t->family, &t->dst, dest, sizeof(dest))) {
-        failed("inet_ntop(recovery destination)", errno);
-    } else if (t->gw_family == AF_INET) {
-        if (inet_ntop(AF_INET, &t->gw.v4, gw, sizeof(gw))) {
-            fprintf(stderr, "sudo route -n delete -ifscope %s -host %s %s\n", route->iface, dest, gw);
-        } else {
-            failed("inet_ntop(recovery gateway)", errno);
-        }
+    inet_ntop(t->family, &t->dst, dest, sizeof(dest));
+    if (t->gw_family == AF_INET) {
+        inet_ntop(AF_INET, &t->gw.v4, gw, sizeof(gw));
+        fprintf(stderr, "sudo route -n delete -ifscope %s -host %s %s\n", route->iface, dest, gw);
     } else if (t->gw_family == AF_INET6) {
         fprintf(stderr, "sudo route -n delete -inet6 %s/%d ::1\n", dest, t->prefix);
     } else {
@@ -471,15 +462,13 @@ static bool cleanup_route(int fd, struct probe_route *route) {
             route->added = false;
             return true;
         }
-        if (counts.keys == 1) {
-            int error = mutate(fd, RTM_DELETE, route);
-            if (error && error != ESRCH) {
-                failed("write(cleanup RTM_DELETE)", error);
-            }
-            bool absent = verify_absent(route);
-            route->added = !absent;
-            return absent && (!error || error == ESRCH);
+        int error = mutate(fd, RTM_DELETE, route);
+        if (error && error != ESRCH) {
+            failed("write(cleanup RTM_DELETE)", error);
         }
+        bool absent = verify_absent(route);
+        route->added = !absent;
+        return absent && (!error || error == ESRCH);
     }
     recovery_command(route);
     return false;
@@ -569,7 +558,10 @@ static bool interface_cases(int fd, const char *iface, unsigned index, const str
 static bool gateway_case(int fd) {
     const char *address = "203.0.113.10";
     struct route_entry reply;
-    if (!lookup(AF_INET, address, &reply) || !reply.index || reply.gw_family != AF_INET ||
+    if (!lookup(AF_INET, address, &reply)) {
+        return false;
+    }
+    if (!reply.index || reply.gw_family != AF_INET ||
         (reply.flags & (RTF_GATEWAY | RTF_REJECT | RTF_BLACKHOLE)) != RTF_GATEWAY) {
         fprintf(stderr, "no IPv4 route with a gateway for 203.0.113.10\n");
         return false;
@@ -605,32 +597,36 @@ static bool run_v4(int fd, const char *iface, unsigned index) {
         .tuple = { .family = AF_INET6, .prefix = 48, .index = lo, .gw_family = AF_INET6,
                    .gw.v6 = in6addr_loopback, .flags = RTF_UP | RTF_STATIC | RTF_GATEWAY | RTF_REJECT } };
     inet_pton(AF_INET6, "2001:db8:ffff::", &reject.tuple.dst.v6);
-    bool measured = add_route(fd, &reject) && expect_tuple(&reject, 1) &&
-                    lookup_matches(AF_INET6, "2001:db8:ffff::1", lo, RTF_REJECT);
-    return cleanup_route(fd, &reject) && measured && !stopped && gateway_case(fd);
+    if (!add_route(fd, &reject)) {
+        return false;
+    }
+    if (!expect_tuple(&reject, 1) || !lookup_matches(AF_INET6, "2001:db8:ffff::1", lo, RTF_REJECT) ||
+        !measure_write(fd, RTM_DELETE, &reject, 0)) {
+        cleanup_route(fd, &reject);
+        return false;
+    }
+    return verify_absent(&reject) && !stopped && gateway_case(fd);
 }
 
 static int gate(void) {
     char iface[IFNAMSIZ];
     unsigned index;
     int utun = open_configured_utun(iface, sizeof(iface), &index);
-    if (utun < 0) {
-        return 1;
-    }
     bool ok = false;
-    if (!stopped && verify_v2(iface, index) && !stopped) {
-        printf("V2 PASS (%s index=%u)\n", iface, index);
-        int fd = route_socket();
-        if (fd >= 0) {
-            ok = run_v4(fd, iface, index);
-            close(fd);
+    if (utun >= 0) {
+        if (!stopped && verify_v2(iface, index) && !stopped) {
+            printf("V2 PASS (%s index=%u)\n", iface, index);
+            int fd = route_socket();
+            if (fd >= 0) {
+                ok = run_v4(fd, iface, index);
+                close(fd);
+            }
         }
+        close(utun);
     }
-    close(utun);
-    if (ok && !stopped) {
-        puts("V4 PASS");
-    }
-    return ok && !stopped ? 0 : 1;
+    bool passed = ok && !stopped;
+    puts(passed ? "V4 PASS" : "V4 FAIL");
+    return passed ? 0 : 1;
 }
 
 static bool send_byte(int fd, const char *operation) {
@@ -671,9 +667,8 @@ static bool unbound_connect(const struct endpoint *ep) {
         failed("unbound UDP connect", errno);
     } else if (getsockname(fd, (struct sockaddr *)&local, &size) < 0) {
         failed("unbound getsockname", errno);
-    } else if (!inet_ntop(AF_INET, &local.sin_addr, address, sizeof(address))) {
-        failed("inet_ntop(unbound local)", errno);
     } else {
+        inet_ntop(AF_INET, &local.sin_addr, address, sizeof(address));
         printf("unbound udp local=%s\n", address);
         ok = strcmp(address, "198.51.100.2") == 0;
     }
@@ -746,7 +741,7 @@ static int transport(const struct endpoint *ep, struct in_addr gateway) {
 
     puts("step 5 (existing bound sockets across halves):");
     bool across = across_halves(ep, fd, halves);
-    if (stopped || !verdict('D', inspect_routes(&route.tuple, ALL_ENTRIES, &counts) && across) || stopped) {
+    if (stopped || !verdict('D', inspect_routes(&route.tuple, ALL_ENTRIES, &counts) && counts.exact > 0 && across) || stopped) {
         goto cleanup;
     }
 
@@ -772,7 +767,8 @@ static int transport(const struct endpoint *ep, struct in_addr gateway) {
         printf("rtm_get ifindex=%u expected=%u\n", reply.index, index);
         looked_up = reply.index == index;
     }
-    passed = !stopped && verdict('C', inspect_routes(&route.tuple, ALL_ENTRIES, &counts) && unbound && looked_up) && had_clone;
+    passed = !stopped && verdict('C', inspect_routes(&route.tuple, ALL_ENTRIES, &counts) &&
+                                 counts.exact > 0 && unbound && looked_up) && had_clone;
 
 cleanup:
     puts("step 8 (cleanup):");
@@ -782,7 +778,7 @@ cleanup:
     bool clean = cleanup_route(fd, &halves[0]);
     clean = cleanup_route(fd, &halves[1]) && clean;
     clean = cleanup_route(fd, &route) && clean;
-    clean = inspect_routes(&route.tuple, ALL_ENTRIES, &counts) && clean;
+    clean = inspect_routes(&route.tuple, ALL_ENTRIES, &counts) && counts.exact == 0 && clean;
     if (fd >= 0) {
         close(fd);
     }
@@ -791,7 +787,7 @@ cleanup:
     }
     bool ok = passed && clean && !stopped;
     puts(ok ? "V11 PASS" : "V11 FAIL");
-    return ok && !stopped ? 0 : 1;
+    return ok ? 0 : 1;
 }
 
 static int hold(void) {

@@ -4,8 +4,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
 #include <net/if.h>
+#include <ifaddrs.h>
 #include <net/if_dl.h>
 #include <net/route.h>
 #include <netinet/in.h>
@@ -138,8 +138,7 @@ static bool socket_error(int fd) {
 }
 
 static bool nonblocking(int fd) {
-    int flags = fcntl(fd, F_GETFL);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
         return failed("fcntl(O_NONBLOCK)", errno);
     }
     return true;
@@ -185,10 +184,7 @@ static int bound_connect(const struct endpoint *ep, int type) {
         goto fail;
     }
     char address[INET_ADDRSTRLEN];
-    if (!inet_ntop(AF_INET, &local.sin_addr, address, sizeof(address))) {
-        failed("inet_ntop", errno);
-        goto fail;
-    }
+    inet_ntop(AF_INET, &local.sin_addr, address, sizeof(address));
     printf("%s bound=%s(%u) local=%s remote=%s:%u\n", type == SOCK_STREAM ? "tcp" : "udp",
            ep->iface, ep->index, address, ep->address, ntohs(ep->remote.sin_port));
     if (interface_ipv4(ep->iface, &local.sin_addr)) {
@@ -289,7 +285,7 @@ static bool decode_addresses(struct route_entry *entry, const uint8_t *data, siz
             } else if ((af == AF_INET || af == AF_INET6) && !decode_ip(data, len, af, &entry->gw)) {
                 return false;
             }
-        } else if (slot == RTAX_NETMASK) {
+        } else if (slot == RTAX_NETMASK && !(entry->flags & RTF_HOST)) {
             entry->prefix = mask_prefix(data, len, family);
         }
         size -= sa_advance(len);
@@ -384,16 +380,12 @@ static void format_flags(int flags, char *buf) {
 
 static bool print_entry(const struct route_entry *r) {
     char dest[INET6_ADDRSTRLEN], gw[INET_ADDRSTRLEN] = "-", iface[IFNAMSIZ], flags[16], parents[16];
-    if (!inet_ntop(r->family, &r->dst, dest, sizeof(dest))) {
-        return failed("inet_ntop(destination)", errno);
-    }
+    inet_ntop(r->family, &r->dst, dest, sizeof(dest));
     if (!if_indextoname(r->index, iface)) {
         return failed("if_indextoname", errno);
     }
     if (r->gw_family == AF_INET) {
-        if (!inet_ntop(AF_INET, &r->gw.v4, gw, sizeof(gw))) {
-            return failed("inet_ntop(gateway)", errno);
-        }
+        inet_ntop(AF_INET, &r->gw.v4, gw, sizeof(gw));
     } else if (r->gw_family == AF_LINK) {
         if (r->lladdr) {
             strlcpy(gw, "lladdr", sizeof(gw));
@@ -451,9 +443,9 @@ static bool inspect_routes(const struct route_entry *expected, enum dump_display
             ++found.keys;
             found.exact += exact;
             found.statics += (r->flags & RTF_STATIC) != 0;
-            found.clones += (r->flags & RTF_WASCLONED) != 0;
+            found.clones += am4_dropped(r);
         }
-        if ((display == ALL_ENTRIES || (display == REPLACEMENTS && key && !exact)) && !print_entry(r)) {
+        if ((display == ALL_ENTRIES || (key && !exact)) && !print_entry(r)) {
             free(dump.entries);
             return false;
         }
