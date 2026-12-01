@@ -10,28 +10,35 @@ package enum AnchoredFileIO {
         }
     }
 
-    private static func decide(_ descriptor: Int32, uid: uid_t, gid: gid_t?, mode: mode_t?) throws {
-        let info = try FileIO.info(descriptor)
+    private static func decide(_ descriptor: Int32, info: stat, uid: uid_t, gid: gid_t?, mode: mode_t?) throws {
         guard info.st_uid == uid, gid.map({ info.st_gid == $0 }) ?? true, info.st_mode & 0o022 == 0,
               mode.map({ info.st_mode & 0o7777 == $0 }) ?? true else { throw SystemFailure(EPERM) }
         try FileIO.assertNoModifyingACL(descriptor)
     }
 
-    package static func withAncestor<T>(at directory: URL, systemOwner: FileOwner, _ body: (Int32) throws -> T) throws -> T {
+    package static func withAncestor<T>(at directory: URL, systemOwner: FileOwner, requireSystemOwner: Bool = false,
+                                        _ body: (Int32) throws -> T) throws -> T {
         let path = directory.path(percentEncoded: false)
         guard path.hasPrefix("/") else { throw SystemFailure(EINVAL) }
         var descriptor = try FileIO.checked(open("/", directoryFlags))
         defer { close(descriptor) }
-        try decide(descriptor, uid: FileOwner.root.uid, gid: nil, mode: nil)
+        var info = try FileIO.info(descriptor)
         var owner = FileOwner.root.uid
-        for component in path.split(separator: "/") {
-            let name = String(component)
-            try validateComponent(name)
-            let child = try FileIO.checked(openat(descriptor, name, directoryFlags))
+        var names = path.split(separator: "/").makeIterator()
+        var name = names.next()
+        while true {
+            let last = name == nil && requireSystemOwner
+            try decide(descriptor, info: info, uid: last ? systemOwner.uid : owner,
+                       gid: last ? systemOwner.gid : nil, mode: nil)
+            guard let component = name else { break }
+            let childName = String(component)
+            try validateComponent(childName)
+            let child = try FileIO.checked(openat(descriptor, childName, directoryFlags))
             close(descriptor)
             descriptor = child
-            if owner != systemOwner.uid, try FileIO.info(child).st_uid == systemOwner.uid { owner = systemOwner.uid }
-            try decide(child, uid: owner, gid: nil, mode: nil)
+            name = names.next()
+            info = try FileIO.info(child)
+            if info.st_uid == systemOwner.uid { owner = systemOwner.uid }
         }
         return try body(descriptor)
     }
@@ -44,7 +51,7 @@ package enum AnchoredFileIO {
             guard try FileIO.info(descriptor).st_uid == geteuid() else { throw SystemFailure(EPERM) }
             try setOwner(owner, mode: createdMode, on: descriptor)
         }
-        try decide(descriptor, uid: owner.uid, gid: owner.gid, mode: mode)
+        try decide(descriptor, info: FileIO.info(descriptor), uid: owner.uid, gid: owner.gid, mode: mode)
         return try body(descriptor)
     }
 
@@ -93,7 +100,13 @@ package enum AnchoredFileIO {
         try openOwnedFile(in: directory, name: name, owner: owner, flags: O_RDWR | O_APPEND)
     }
 
-    static func verifyLinked(_ descriptor: Int32, in directory: Int32, name: String) throws {
+    package static func lock(_ descriptor: Int32, in directory: Int32, name: String) throws {
+        try validateComponent(name)
+        try FileIO.checked(flock(descriptor, LOCK_EX | LOCK_NB))
+        try verifyLinked(descriptor, in: directory, name: name)
+    }
+
+    private static func verifyLinked(_ descriptor: Int32, in directory: Int32, name: String) throws {
         let info = try FileIO.info(descriptor)
         var linked = stat()
         try FileIO.checked(fstatat(directory, name, &linked, AT_SYMLINK_NOFOLLOW))
@@ -115,27 +128,54 @@ package enum AnchoredFileIO {
         let existing = openat(directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         if existing >= 0 {
             defer { close(existing) }
-            let info = try SecureFile.regularFileInfo(existing, owner: owner, mode: mode)
-            if sync == nil, info.st_size == data.count, try FileIO.readAll(from: existing, maximumBytes: data.count) == data {
-                try verifyLinked(existing, in: directory, name: name)
-                return
-            }
+            try SecureFile.regularFileInfo(existing, owner: owner, mode: mode)
         } else if errno != ENOENT { throw SystemFailure() }
         let temporary = ".\(name).\(UUID().uuidString).tmp"
-        let descriptor = try FileIO.checked(openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode))
-        defer { close(descriptor) }
-        do {
+        try installStagedFile(in: directory, staged: temporary, name: name, mode: mode) { descriptor in
             try setOwner(owner, mode: mode, on: descriptor)
             try SecureFile.regularFileInfo(descriptor, owner: owner, mode: mode)
             try FileIO.writeAll(data, to: descriptor)
             try sync?(descriptor)
+        } commit: {
             try FileIO.checked(renameat(directory, temporary, directory, name))
-        } catch {
-            _ = try removeFileIfPresent(in: directory, name: temporary)
-            throw error
         }
-        try verifyLinked(descriptor, in: directory, name: name)
         if sync != nil { try FileIO.checked(fsync(directory)) }
+    }
+
+    package static func renameStagedFile(in directory: Int32, from staged: String, to name: String, exchange: Bool) throws {
+        try validateComponent(staged)
+        try validateComponent(name)
+        try rename(in: directory, from: staged, to: name, exchange: exchange)
+    }
+
+    private static func rename(in directory: Int32, from staged: String, to name: String, exchange: Bool) throws {
+        try FileIO.checked(renameatx_np(directory, staged, directory, name, UInt32(exchange ? RENAME_SWAP : RENAME_EXCL)))
+    }
+
+    package static func installStagedFile(in directory: Int32, staged: String, name: String, mode: mode_t,
+                                          exchange: Bool, prepare: (Int32) throws -> Void) throws {
+        try validateComponent(staged)
+        try validateComponent(name)
+        try installStagedFile(in: directory, staged: staged, name: name, mode: mode, prepare: prepare) {
+            try rename(in: directory, from: staged, to: name, exchange: exchange)
+        }
+    }
+
+    private static func installStagedFile(in directory: Int32, staged: String, name: String, mode: mode_t,
+                                          prepare: (Int32) throws -> Void, commit: () throws -> Void) throws {
+        let descriptor = try FileIO.checked(openat(directory, staged, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode))
+        try FileIO.withCleanup {
+            do {
+                try prepare(descriptor)
+                try commit()
+            } catch {
+                _ = Result { try removeFileIfPresent(in: directory, name: staged) }
+                throw error
+            }
+            try verifyLinked(descriptor, in: directory, name: name)
+        } cleanup: {
+            try FileIO.checked(close(descriptor))
+        }
     }
 
     @discardableResult
@@ -151,7 +191,7 @@ package enum AnchoredFileIO {
         try FileIO.checked(unlinkat(directory, name, AT_REMOVEDIR))
     }
 
-    package static func names(in directory: Int32, maximumEntries: Int) throws -> [String] {
+    package static func names(in directory: Int32, maximumEntries: Int, requireComplete: Bool = false) throws -> [String] {
         let descriptor = try FileIO.checked(openat(directory, ".", directoryFlags))
         guard let stream = fdopendir(descriptor) else {
             let failure = SystemFailure()
@@ -160,18 +200,20 @@ package enum AnchoredFileIO {
         }
         defer { closedir(stream) }
         var names = [String]()
-        while true {
+        while requireComplete || names.count < maximumEntries {
             errno = 0
             guard let entry = readdir(stream) else {
                 if errno != 0 { throw SystemFailure() }
                 return names
             }
             let length = Int(entry.pointee.d_namlen)
-            let name = withUnsafeBytes(of: &entry.pointee.d_name) { String(bytes: $0.prefix(length), encoding: .utf8) }
-            guard let name else { throw SystemFailure(EILSEQ) }
-            if name == "." || name == ".." { continue }
+            let start = UnsafeRawPointer(entry) + MemoryLayout<dirent>.offset(of: \.d_name)!
+            let bytes = UnsafeRawBufferPointer(start: start, count: length)
+            if bytes.elementsEqual(".".utf8) || bytes.elementsEqual("..".utf8) { continue }
             guard names.count < maximumEntries else { throw SystemFailure(EFBIG) }
+            guard let name = String(bytes: bytes, encoding: .utf8) else { throw SystemFailure(EILSEQ) }
             names.append(name)
         }
+        return names
     }
 }

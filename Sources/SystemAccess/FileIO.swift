@@ -20,6 +20,14 @@ package enum FileIO {
         return result
     }
 
+    package static func withCleanup<T>(_ operation: () throws -> T, cleanup: () throws -> Void) throws -> T {
+        let result = Result(catching: operation)
+        let cleaned = Result(catching: cleanup)
+        let value = try result.get()
+        try cleaned.get()
+        return value
+    }
+
     static func info(_ descriptor: Int32) throws -> stat {
         var value = stat()
         try checked(fstat(descriptor, &value))
@@ -46,7 +54,6 @@ package enum FileIO {
                 guard mask & ~allowed == 0 else { throw SystemFailure(EPERM) }
             }
         }
-        guard errno == EINVAL else { throw SystemFailure() }
     }
 
     package static func readAll(from descriptor: Int32, maximumBytes: Int) throws -> Data {

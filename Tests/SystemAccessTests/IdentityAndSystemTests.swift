@@ -2,7 +2,6 @@ import Darwin
 import Foundation
 import Model
 @testable import SystemAccess
-import TestSupport
 import Testing
 
 struct IdentityAndSystemTests {

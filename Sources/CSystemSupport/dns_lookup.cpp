@@ -19,37 +19,50 @@ constexpr int limit = 256;
 struct Lookup {
     cwru_system_address_fn callback;
     void *context;
-    DNSServiceProtocol missing;
     unsigned responses = 0;
-    bool more = true;
     bool invalid = false;
+};
+
+struct Request {
+    Lookup &lookup;
+    DNSServiceProtocol protocol;
+    DNSServiceRef service = nullptr;
+    bool complete = false;
+
+    ~Request() {
+        if (service)
+            DNSServiceRefDeallocate(service);
+    }
 };
 
 void collect(DNSServiceRef, DNSServiceFlags flags, uint32_t, DNSServiceErrorType error,
              const char *, const sockaddr *address, uint32_t, void *opaque) {
-    auto &lookup = *static_cast<Lookup *>(opaque);
-    if (++lookup.responses > limit || !(flags & kDNSServiceFlagsAdd) || !address ||
-        (error != kDNSServiceErr_NoError && error != kDNSServiceErr_NoSuchRecord)) {
+    auto &request = *static_cast<Request *>(opaque);
+    auto &lookup = request.lookup;
+    if (++lookup.responses > limit) {
         lookup.invalid = true;
         return;
     }
-    lookup.more = flags & kDNSServiceFlagsMoreComing;
-    const void *ip;
-    switch (address->sa_family) {
-    case AF_INET:
-        lookup.missing &= ~kDNSServiceProtocol_IPv4;
-        ip = &reinterpret_cast<const sockaddr_in *>(address)->sin_addr;
-        break;
-    case AF_INET6:
-        lookup.missing &= ~kDNSServiceProtocol_IPv6;
-        ip = &reinterpret_cast<const sockaddr_in6 *>(address)->sin6_addr;
-        break;
-    default:
+    if (error == kDNSServiceErr_NoSuchRecord) {
+        request.complete = true;
         return;
     }
+    if (error != kDNSServiceErr_NoError) {
+        lookup.invalid = true;
+        return;
+    }
+    const int family = request.protocol == kDNSServiceProtocol_IPv4 ? AF_INET : AF_INET6;
+    if (!(flags & kDNSServiceFlagsAdd) || !address || address->sa_family != family) {
+        lookup.invalid = true;
+        return;
+    }
+    const void *ip = family == AF_INET
+        ? static_cast<const void *>(&reinterpret_cast<const sockaddr_in *>(address)->sin_addr)
+        : static_cast<const void *>(&reinterpret_cast<const sockaddr_in6 *>(address)->sin6_addr);
     char literal[INET6_ADDRSTRLEN];
-    if (error == kDNSServiceErr_NoError && inet_ntop(address->sa_family, ip, literal, sizeof literal))
-        lookup.callback(lookup.context, literal);
+    inet_ntop(family, ip, literal, sizeof literal);
+    lookup.callback(lookup.context, literal);
+    request.complete = !(flags & kDNSServiceFlagsMoreComing);
 }
 
 bool upstream_address(const char *text, res_sockaddr_union &address) {
@@ -73,25 +86,41 @@ bool cwru_system_resolve_addresses(const char *host, bool dual_stack, int timeou
     if (!host || !callback || timeout_seconds < 1 || timeout_seconds > 30)
         return false;
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
-    Lookup lookup{callback, context, static_cast<DNSServiceProtocol>(
-        kDNSServiceProtocol_IPv4 | (dual_stack ? kDNSServiceProtocol_IPv6 : 0))};
-    DNSServiceRef service;
-    if (DNSServiceGetAddrInfo(&service, kDNSServiceFlagsReturnIntermediates, 0, lookup.missing,
-                              host, collect, &lookup) != kDNSServiceErr_NoError)
-        return false;
-    pollfd socket{DNSServiceRefSockFD(service), POLLIN, 0};
-    while (!lookup.invalid && (lookup.missing || lookup.more)) {
+    Lookup lookup{callback, context};
+    Request requests[] = {{lookup, kDNSServiceProtocol_IPv4}, {lookup, kDNSServiceProtocol_IPv6}};
+    pollfd sockets[2];
+    const unsigned count = dual_stack ? 2 : 1;
+    for (unsigned i = 0; i < count; ++i) {
+        auto &request = requests[i];
+        DNSServiceRef service;
+        if (DNSServiceGetAddrInfo(&service, kDNSServiceFlagsReturnIntermediates, 0, request.protocol,
+                                  host, collect, &request) != kDNSServiceErr_NoError)
+            return false;
+        request.service = service;
+        sockets[i] = {DNSServiceRefSockFD(service), POLLIN, 0};
+    }
+    while (true) {
         auto remaining = std::chrono::ceil<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
         if (remaining <= 0)
-            break;
-        int ready = poll(&socket, 1, static_cast<int>(remaining));
+            return false;
+        int ready = poll(sockets, count, static_cast<int>(remaining));
         if (ready < 0 && errno == EINTR)
             continue;
-        if (ready <= 0 || !(socket.revents & POLLIN) || DNSServiceProcessResult(service) != kDNSServiceErr_NoError)
-            break;
+        if (ready <= 0)
+            return false;
+        bool complete = true;
+        for (unsigned i = 0; i < count; ++i) {
+            if (sockets[i].revents && (!(sockets[i].revents & POLLIN) ||
+                DNSServiceProcessResult(requests[i].service) != kDNSServiceErr_NoError || lookup.invalid))
+                return false;
+            if (requests[i].complete)
+                sockets[i].fd = -1;
+            else
+                complete = false;
+        }
+        if (complete)
+            return true;
     }
-    DNSServiceRefDeallocate(service);
-    return !lookup.invalid && !lookup.missing && !lookup.more;
 }
 
 void cwru_system_resolve_gateway(const char *host, const char *server, int timeout_seconds,
@@ -105,13 +134,15 @@ void cwru_system_resolve_gateway(const char *host, const char *server, int timeo
     res_setservers(&state, &upstream, 1);
     state.retry = 1;
     state.retrans = timeout_seconds;
-    state.options |= RES_IGNTC;
+    state.options = RES_INIT | RES_RECURSE | RES_IGNTC;
     std::array<unsigned char, NS_MAXMSG> bytes;
     int size = res_nquery(&state, host, ns_c_in, ns_t_a, bytes.data(), bytes.size());
     res_ndestroy(&state);
     ns_msg reply;
-    if (size < 0 || static_cast<size_t>(size) > bytes.size() || ns_initparse(bytes.data(), size, &reply) < 0 ||
-        ns_msg_getflag(reply, ns_f_tc) || ns_msg_count(reply, ns_s_an) > limit)
+    if (size < NS_HFIXEDSZ || static_cast<size_t>(size) > bytes.size() || (bytes[2] & 0x02) ||
+        ns_get16(bytes.data() + 4) > 1 ||
+        ns_get16(bytes.data() + 6) + ns_get16(bytes.data() + 8) + ns_get16(bytes.data() + 10) > limit ||
+        ns_initparse(bytes.data(), size, &reply) < 0)
         return;
     struct NameOrder {
         bool operator()(const std::string &a, const std::string &b) const {
@@ -151,8 +182,8 @@ void cwru_system_resolve_gateway(const char *host, const char *server, int timeo
             }
             for (const in_addr &ip : found->second.addresses) {
                 char literal[INET_ADDRSTRLEN];
-                if (inet_ntop(AF_INET, &ip, literal, sizeof literal))
-                    callback(context, literal);
+                inet_ntop(AF_INET, &ip, literal, sizeof literal);
+                callback(context, literal);
             }
             return;
         }

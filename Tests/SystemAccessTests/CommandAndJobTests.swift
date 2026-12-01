@@ -41,39 +41,56 @@ extension ProcessTests {
         }
 
         @Test func deadlineKillsGroupAndReaps() throws {
-            try Fixtures.withRoot { root, account in
-                let pids = root.home(of: account).appending(path: "children")
-                let deadline = ContinuousClock.now + .milliseconds(350)
-                let script = "trap '' TERM; /bin/sleep 30 & echo $$ $! > \"$1\"; wait"
-                do {
-                    _ = try runner.run("/bin/sh", ["-c", script, "test", pids.path], until: deadline)
-                    Issue.record("Deadline expired without failing the run")
-                } catch { #expect(Message(error).text == "/bin/sh did not finish in time.") }
-                #expect(ContinuousClock.now >= deadline && ContinuousClock.now < deadline + .seconds(3))
-                let ids = try String(contentsOf: pids, encoding: .utf8).split(whereSeparator: \.isWhitespace).compactMap { pid_t($0) }
-                try #require(ids.count == 2)
-                var status: Int32 = 0
-                #expect(waitpid(ids[0], &status, WNOHANG) == -1 && errno == ECHILD)
-                var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, ids[1]]
-                var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.size
-                try FileIO.checked(sysctl(&mib, 4, &info, &size, nil, 0))
-                #expect(size == 0 || info.kp_proc.p_stat == SZOMB)
+            for onTerm in [":", "exit 0"] {
+                try Fixtures.withRoot { root, account in
+                    let pids = root.home(of: account).appending(path: "children")
+                    let deadline = ContinuousClock.now + .milliseconds(350)
+                    let script = #"trap 'echo TERM >> "$1"; \#(onTerm)' TERM; (trap '' TERM; exec /bin/sleep 30) >/dev/null & echo $$ $! > "$1"; wait; wait"#
+                    do {
+                        _ = try runner.run("/bin/sh", ["-c", script, "test", pids.path], until: deadline)
+                        Issue.record("Deadline expired without failing the run")
+                    } catch { #expect(Message(error).text == "/bin/sh did not finish in time.") }
+                    #expect(ContinuousClock.now >= deadline + .seconds(2) && ContinuousClock.now < deadline + .seconds(3))
+                    let received = try String(contentsOf: pids, encoding: .utf8).split(whereSeparator: \.isWhitespace)
+                    #expect(received.last == "TERM")
+                    let ids = received.prefix(2).compactMap { pid_t($0) }
+                    try #require(ids.count == 2)
+                    var status: Int32 = 0
+                    #expect(waitpid(ids[0], &status, WNOHANG) == -1 && errno == ECHILD)
+                    let queue = try FileIO.checked(kqueue())
+                    defer { close(queue) }
+                    var watch = kevent64_s()
+                    watch.ident = UInt64(ids[1])
+                    watch.filter = Int16(EVFILT_PROC)
+                    watch.flags = UInt16(EV_ADD)
+                    watch.fflags = UInt32(NOTE_EXIT)
+                    if kevent64(queue, &watch, 1, nil, 0, 0, nil) == -1 {
+                        #expect(errno == ESRCH)
+                    } else {
+                        var event = kevent64_s()
+                        var wait = timespec(tv_sec: 1, tv_nsec: 0)
+                        #expect(kevent64(queue, nil, 0, &event, 1, 0, &wait) == 1)
+                    }
+                }
             }
         }
 
         @Test func submitUsesDeadlineAndRemovesPlist() throws {
             try Fixtures.withRoot { root, _ in
                 let lock = try LifecycleLock(in: root)
-                for job in LaunchdJob.allCases {
+                let calls = Mutex([String]())
+                for (job, label) in [(LaunchdJob.controller, "io.github.enterprise-j.cwru-ovpn.controller"),
+                                     (.watchdog, "io.github.enterprise-j.cwru-ovpn.watchdog")] {
                     let arguments = [root.executable.path, job.rawValue] + (job == .watchdog ? ["--session", UUID().uuidString] : [])
                     let deadline = ContinuousClock.now + .seconds(5)
                     let file = root.stateDirectory.appending(path: "\(job.rawValue).plist")
                     let fake = CommandRunner { path, args, nonzero, end in
                         #expect(path == "/bin/launchctl" && args == ["bootstrap", "system", file.path] && !nonzero && end == deadline)
+                        calls.withLock { $0.append(label) }
                         let data = try Data(contentsOf: file)
                         let plist = try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
                         #expect(Set(plist.keys) == ["Label", "ProgramArguments", "EnvironmentVariables", "ProcessType", "RunAtLoad"])
-                        #expect(plist["Label"] as? String == job.label && plist["ProgramArguments"] as? [String] == arguments)
+                        #expect(plist["Label"] as? String == label && plist["ProgramArguments"] as? [String] == arguments)
                         #expect(plist["RunAtLoad"] as? Bool == true && plist["ProcessType"] as? String == "Interactive")
                         #expect(plist["EnvironmentVariables"] as? [String: String] == [
                             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C", "LC_ALL": "C", "HOME": "/var/empty", "USER": "root", "LOGNAME": "root"
@@ -87,6 +104,7 @@ extension ProcessTests {
                     } else { try launcher.submit(job, arguments: arguments, holding: lock, until: deadline) }
                     #expect(!FileManager.default.fileExists(atPath: file.path))
                 }
+                #expect(calls.withLock { $0 } == ["io.github.enterprise-j.cwru-ovpn.controller", "io.github.enterprise-j.cwru-ovpn.watchdog"])
             }
         }
 
@@ -94,12 +112,18 @@ extension ProcessTests {
             try Fixtures.withRoot { root, _ in
                 let lock = try LifecycleLock(in: root)
                 for statuses: [Int32] in [[0, 113, 1], [113, 113], [0], []] {
+                    let controller = "system/io.github.enterprise-j.cwru-ovpn.controller"
+                    let watchdog = "system/io.github.enterprise-j.cwru-ovpn.watchdog"
+                    var expected = [["bootout", controller], ["print", controller]]
+                    if statuses.count == 3 { expected.append(["print", controller]) }
+                    if statuses.count >= 2 { expected += [["bootout", watchdog], ["print", watchdog]] }
+                    let calls = Mutex([[String]]())
                     let replies = Mutex(statuses)
                     let deadline = ContinuousClock.now + (statuses == [0] ? .milliseconds(20) : .seconds(2))
                     let fake = CommandRunner { path, args, nonzero, end in
                         #expect(path == "/bin/launchctl" && end == deadline && nonzero)
+                        calls.withLock { $0.append(args) }
                         if args.first == "bootout" { return CommandResult(termination: .exited(37), stdout: "") }
-                        #expect(args.first == "print")
                         let status = try replies.withLock { values in
                             guard !values.isEmpty else { throw SystemFailure(EIO) }
                             return values.removeFirst()
@@ -110,8 +134,12 @@ extension ProcessTests {
                     if statuses.isEmpty {
                         #expect(throws: SystemFailure(EIO)) { try jobs.removeAll(holding: lock, until: deadline) }
                     } else if statuses == [0] {
-                        #expect(throws: AccessFailure.self) { try jobs.removeAll(holding: lock, until: deadline) }
+                        do {
+                            try jobs.removeAll(holding: lock, until: deadline)
+                            Issue.record("Loaded job succeeded at the deadline")
+                        } catch { #expect(Message(error).text == "The job is still loaded.") }
                     } else { try jobs.removeAll(holding: lock, until: deadline) }
+                    #expect(calls.withLock { $0 } == expected)
                     #expect(replies.withLock { $0.isEmpty })
                 }
             }

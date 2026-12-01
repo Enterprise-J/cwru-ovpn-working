@@ -23,9 +23,12 @@ package enum Invoker {
 
     static func current(privileged: Bool, environment: [String: String]) throws -> Account {
         guard privileged else { return try account(uid: getuid()) }
-        let name = environment["SUDO_USER"], user = environment["SUDO_UID"], group = environment["SUDO_GID"]
+        func value(_ key: String) -> String? {
+            environment[key].flatMap { $0.isEmpty ? nil : $0 }
+        }
+        let name = value("SUDO_USER"), user = value("SUDO_UID"), group = value("SUDO_GID")
         if name == nil, user == nil, group == nil { return try account(uid: getuid()) }
-        guard let name, let user, let group, !name.isEmpty else {
+        guard let name, let user, let group else {
             throw AccessFailure("Refusing to use a partial sudo identity. SUDO_USER, SUDO_UID, and SUDO_GID must either all be set or all be absent.")
         }
         guard let uid = uid_t(user), let gid = gid_t(group) else {
@@ -64,24 +67,26 @@ package enum Invoker {
         var size: UInt32 = 0
         _NSGetExecutablePath(nil, &size)
         var buffer = [CChar](repeating: 0, count: Int(size))
-        guard _NSGetExecutablePath(&buffer, &size) == 0 else { throw AccessFailure("Could not resolve the executable path.") }
+        guard _NSGetExecutablePath(&buffer, &size) == 0 else { throw AccessFailure("Could not determine the current executable path.") }
         let path = buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
         return URL(filePath: path, directoryHint: .notDirectory).resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     package static func expand(_ path: String, home: URL) -> String {
         if path == "~" { return home.path }
-        if path.hasPrefix("~/") { return home.appending(path: String(path.dropFirst(2)), directoryHint: .notDirectory).path }
+        if path.hasPrefix("~/") { return home.path + path.dropFirst() }
         return path
     }
 
     private static func stamp(_ pid: pid_t) throws -> ProcessStamp? {
+        guard pid > 0 else { return nil }
         var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         var process = kinfo_proc()
         var length = MemoryLayout.size(ofValue: process)
         try FileIO.checked(sysctl(&mib, 4, &process, &length, nil, 0))
         if length == 0 { return nil }
-        guard length == MemoryLayout<kinfo_proc>.size, process.kp_proc.p_pid == pid else { throw SystemFailure(EIO) }
+        guard length == MemoryLayout<kinfo_proc>.size else { throw SystemFailure(EIO) }
+        guard process.kp_proc.p_stat != SZOMB else { return nil }
         let time = process.kp_proc.p_un.__p_starttime
         guard time.tv_sec > 0 else { throw SystemFailure(EACCES) }
         return ProcessStamp(pid: pid, startSeconds: UInt64(time.tv_sec), startMicroseconds: UInt64(time.tv_usec))
@@ -94,7 +99,6 @@ package enum Invoker {
 
     package static func liveness(of expected: ProcessStamp) -> DisplayLiveness {
         do { return try stamp(expected.pid) == expected ? .alive : .dead }
-        catch let error as SystemFailure where error.code == ESRCH { return .dead }
         catch { return .unknown }
     }
 }

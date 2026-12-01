@@ -32,14 +32,14 @@ package struct SystemJobLauncher: JobLaunching {
         guard lock.root == root else { throw SystemFailure(EPERM) }
         let name = "\(job.rawValue).plist"
         try root.withStateDirectory(create: true) { directory in
-            try AnchoredFileIO.writeOwnedRegularFileAtomically(job.definition(arguments: arguments), in: directory,
-                                                              name: name, owner: root.systemOwner)
-            let result = Result {
+            try FileIO.withCleanup {
+                try AnchoredFileIO.writeOwnedRegularFileAtomically(job.definition(arguments: arguments), in: directory,
+                                                                  name: name, owner: root.systemOwner)
                 try runner.run("/bin/launchctl", ["bootstrap", "system", root.stateDirectory.appending(path: name, directoryHint: .notDirectory).path],
                                until: deadline)
+            } cleanup: {
+                try AnchoredFileIO.removeFileIfPresent(in: directory, name: name)
             }
-            try AnchoredFileIO.removeFileIfPresent(in: directory, name: name)
-            _ = try result.get()
         }
     }
 
@@ -47,21 +47,21 @@ package struct SystemJobLauncher: JobLaunching {
         guard lock.root == root else { throw SystemFailure(EPERM) }
         for job in LaunchdJob.allCases {
             let target = "system/\(job.label)"
-            try runner.run("/bin/launchctl", ["bootout", target], allowNonZero: true, until: deadline)
-            while true {
-                let lookup = try runner.run("/bin/launchctl", ["print", target], allowNonZero: true, until: deadline)
-                guard lookup.termination == .exited(0) else { break }
-                let remaining = ContinuousClock.now.duration(to: deadline)
-                if remaining > .zero {
-                    let delay = min(Duration.milliseconds(100), remaining).components
-                    var tick = timespec(tv_sec: Int(delay.seconds), tv_nsec: Int(delay.attoseconds / 1_000_000_000))
-                    var rest = timespec()
-                    while nanosleep(&tick, &rest) == -1 {
-                        guard errno == EINTR else { throw SystemFailure() }
-                        tick = rest
-                    }
+            let path = "/bin/launchctl"
+            do { try runner.run(path, ["bootout", target], allowNonZero: true, until: deadline) }
+            catch is ToolSignal where ContinuousClock.now < deadline { }
+            lookupLoop: while true {
+                let lookup = try runner.run(path, ["print", target], allowNonZero: true, until: deadline)
+                switch lookup.termination {
+                case .signalled(let signal): throw ToolSignal(path: path, signal: signal)
+                case .exited(0):
+                    let wake = min(ContinuousClock.now + .milliseconds(100), deadline)
+                    let queue = try FileIO.checked(kqueue())
+                    defer { close(queue) }
+                    _ = try nextEvent(in: queue, until: wake)
+                    guard ContinuousClock.now < deadline else { throw AccessFailure("The job is still loaded.") }
+                case .exited: break lookupLoop
                 }
-                guard ContinuousClock.now < deadline else { throw AccessFailure("The job is still loaded.") }
             }
         }
     }

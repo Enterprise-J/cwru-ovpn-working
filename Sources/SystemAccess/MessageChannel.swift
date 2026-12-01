@@ -21,12 +21,8 @@ package enum LocalSocket {
         }
     }
 
-    fileprivate static func configured(_ descriptor: Int32) throws {
+    fileprivate static func markCloseOnExec(_ descriptor: Int32) throws {
         try FileIO.checked(fcntl(descriptor, F_SETFD, FD_CLOEXEC))
-        let flags = try FileIO.checked(fcntl(descriptor, F_GETFL))
-        try FileIO.checked(fcntl(descriptor, F_SETFL, flags | O_NONBLOCK))
-        var enabled: Int32 = 1
-        try FileIO.checked(setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout.size(ofValue: enabled))))
     }
 
     fileprivate static func peerUID(_ descriptor: Int32) throws -> uid_t {
@@ -38,7 +34,8 @@ package enum LocalSocket {
     private static func makeSocket(_ body: (Int32) throws -> Void) throws -> Int32 {
         let fd = try FileIO.checked(socket(AF_UNIX, SOCK_STREAM, 0))
         do {
-            try configured(fd)
+            try markCloseOnExec(fd)
+            try FileIO.checked(fcntl(fd, F_SETFL, O_NONBLOCK))
             try body(fd)
             return fd
         } catch {
@@ -56,7 +53,7 @@ package enum LocalSocket {
                     try FileIO.checked(bind(fd, address, length))
                     do { try FileIO.checked(Darwin.listen(fd, SOMAXCONN)) }
                     catch {
-                        try AnchoredFileIO.removeFileIfPresent(in: directory, name: name)
+                        _ = Result { try AnchoredFileIO.removeFileIfPresent(in: directory, name: name) }
                         throw error
                     }
                 }
@@ -65,14 +62,15 @@ package enum LocalSocket {
     }
 
     package static func accept(_ listener: Int32, in root: StateRoot) throws -> Int32? {
-        let fd = Darwin.accept(listener, nil, nil)
+        var fd: Int32
+        repeat { fd = Darwin.accept(listener, nil, nil) } while fd < 0 && errno == EINTR
         if fd < 0 {
             if errno == EAGAIN { return nil }
             throw SystemFailure()
         }
         do {
             guard try peerUID(fd) == root.systemOwner.uid else { close(fd); return nil }
-            try configured(fd)
+            try markCloseOnExec(fd)
             return fd
         } catch {
             close(fd)
@@ -93,7 +91,7 @@ package enum LocalSocket {
         var pair: [Int32] = [-1, -1]
         try FileIO.checked(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair))
         do {
-            for fd in pair { try configured(fd) }
+            for descriptor in pair { try markCloseOnExec(descriptor) }
             return (pair[0], pair[1])
         } catch {
             pair.forEach { close($0) }
@@ -145,19 +143,26 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
     private var readingBody = false, firstRead = true
     private var received: Int32?
     private var pending = [QueuedFrame]()
-    private var timer: DispatchSourceTimer?
+    private var timer: Task<Void, Never>?
     private var finishDeadline: ContinuousClock.Instant?
-    private var finished: (@Sendable () -> Void)?
+    private var completions = [@Sendable () -> Void]()
 
     package init(owning descriptor: Int32, maximumFrameBytes: Int, queue: DispatchQueue) throws {
         self.queue = queue
         cap = maximumFrameBytes
         socket = SocketHandle(descriptor)
-        try LocalSocket.configured(descriptor)
+        if try FileIO.checked(fcntl(descriptor, F_GETFD)) & FD_CLOEXEC == 0 {
+            try LocalSocket.markCloseOnExec(descriptor)
+        }
+        let flags = try FileIO.checked(fcntl(descriptor, F_GETFL))
+        if flags & O_NONBLOCK == 0 { try FileIO.checked(fcntl(descriptor, F_SETFL, flags | O_NONBLOCK)) }
+        var enabled: Int32 = 1
+        try FileIO.checked(setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout.size(ofValue: enabled))))
         queue.setSpecific(key: key, value: true)
     }
 
     deinit {
+        queue.setSpecific(key: key, value: nil)
         reader?.cancel()
         writer?.cancel()
         if let received { Darwin.close(received) }
@@ -185,10 +190,10 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
 
     package func activate(onFrame: @escaping @Sendable (Frame) -> Void, onClose: @escaping @Sendable () -> Void) {
         onQueue {
-            guard socket != nil else { queue.async(execute: onClose); return }
+            guard let socket else { queue.async(execute: onClose); return }
             self.onFrame = onFrame
             self.onClose = onClose
-            requestRead()
+            requestRead(socket)
         }
     }
 
@@ -196,16 +201,15 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
         AsyncStream(unfolding: {
             await withCheckedContinuation { continuation in
                 self.queue.async {
-                    guard self.socket != nil else { continuation.resume(returning: nil); return }
+                    guard let socket = self.socket else { continuation.resume(returning: nil); return }
                     self.next = continuation
-                    self.requestRead()
+                    self.requestRead(socket)
                 }
             }
         })
     }
 
-    private func requestRead() {
-        guard reader == nil, let socket else { return }
+    private func requestRead(_ socket: SocketHandle) {
         let source = DispatchSource.makeReadSource(fileDescriptor: socket.fd, queue: queue)
         source.setEventHandler { [weak self] in self?.readReady() }
         source.setCancelHandler { withExtendedLifetime(socket) {} }
@@ -214,7 +218,7 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
     }
 
     func readReady() {
-        guard let socket, onFrame != nil || next != nil else { return }
+        guard let socket else { return }
         var control = [UInt32](repeating: 0, count: 4)
         let (count, controlLength, flags) = input.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
             control.withUnsafeMutableBytes { metadata in
@@ -224,8 +228,8 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
                 }
             }
         }
-        guard count > 0 else {
-            if count < 0 && (errno == EAGAIN || errno == EINTR) { return }
+        guard count >= 0 else {
+            if errno == EAGAIN || errno == EINTR { return }
             end()
             return
         }
@@ -241,6 +245,7 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
             }
             received = right
         }
+        guard count > 0 else { end(); return }
         firstRead = false
         filled += count
         guard filled == input.count else { return }
@@ -252,7 +257,9 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
             readingBody = true
             return
         }
-        guard let decoded = try? StrictJSON.decode(Incoming.self, from: input) else { end(); return }
+        let decoded: Incoming
+        do { decoded = try StrictJSON.decode(Incoming.self, from: input) }
+        catch { end(); return }
         let frame = Frame(message: decoded, descriptor: received)
         received = nil
         readingBody = false
@@ -269,8 +276,11 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
 
     package func send(_ message: Outgoing, descriptor: Int32? = nil, replaceable: Bool = false) {
         onQueue {
-            guard socket != nil, finished == nil else { return }
-            guard let body = try? StrictJSON.encode(message), body.count <= cap else { end(); return }
+            guard let socket, finishDeadline == nil else { return }
+            let body: Data
+            do { body = try StrictJSON.encode(message) }
+            catch { end(); return }
+            guard body.count <= cap else { end(); return }
             var length = UInt32(body.count).bigEndian
             var bytes = withUnsafeBytes(of: &length) { Data($0) }
             bytes.append(body)
@@ -283,12 +293,12 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
                 right = SocketHandle(copy)
             }
             pending.append(QueuedFrame(bytes: bytes, replaceable: replaceable, right: right))
-            requestWrite()
+            requestWrite(socket)
         }
     }
 
-    private func requestWrite() {
-        guard writer == nil, let socket else { return }
+    private func requestWrite(_ socket: SocketHandle) {
+        guard writer == nil else { return }
         let source = DispatchSource.makeWriteSource(fileDescriptor: socket.fd, queue: queue)
         source.setEventHandler { [weak self] in self?.writeReady() }
         source.setCancelHandler { withExtendedLifetime(socket) {} }
@@ -320,23 +330,23 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
         if pending.isEmpty {
             writer?.cancel()
             writer = nil
-            if finished != nil { end() }
+            if finishDeadline != nil { end() }
         }
     }
 
     package func finish(until deadline: ContinuousClock.Instant, completion: @escaping @Sendable () -> Void) {
         onQueue {
             guard socket != nil else { queue.async(execute: completion); return }
-            finished = completion
+            completions.append(completion)
+            if let finishDeadline, finishDeadline <= deadline { return }
             finishDeadline = deadline
-            let left = ContinuousClock.now.duration(to: deadline)
-            guard !pending.isEmpty, left > .zero else { end(); return }
-            let parts = left.components
-            let source = DispatchSource.makeTimerSource(queue: queue)
-            source.schedule(deadline: .now() + Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
-            source.setEventHandler { self.end() }
-            timer = source
-            source.activate()
+            guard !pending.isEmpty, ContinuousClock.now < deadline else { end(); return }
+            timer?.cancel()
+            timer = Task {
+                do { try await ContinuousClock().sleep(until: deadline) }
+                catch { return }
+                self.queue.async { self.end() }
+            }
         }
     }
 
@@ -357,6 +367,7 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
         next = nil
         onFrame = nil
         if let onClose { queue.async(execute: onClose); self.onClose = nil }
-        if let finished { queue.async(execute: finished); self.finished = nil }
+        for completion in completions { queue.async(execute: completion) }
+        completions.removeAll()
     }
 }

@@ -11,17 +11,14 @@ package final class LifecycleLock: @unchecked Sendable {
     let root: StateRoot
 
     private static func acquire(_ fd: Int32, parent: Int32, name: String) throws {
-        if flock(fd, LOCK_EX | LOCK_NB) == -1 {
-            if errno == EWOULDBLOCK { throw LifecycleLockError.busy }
-            throw SystemFailure()
-        }
-        try AnchoredFileIO.verifyLinked(fd, in: parent, name: name)
+        do { try AnchoredFileIO.lock(fd, in: parent, name: name) }
+        catch let error as SystemFailure where error.code == EWOULDBLOCK { throw LifecycleLockError.busy }
     }
 
     package init(in root: StateRoot) throws {
         self.root = root
         let path = root.lockFile
-        descriptor = try AnchoredFileIO.withAncestor(at: path.deletingLastPathComponent(), systemOwner: root.systemOwner) { parent in
+        descriptor = try AnchoredFileIO.withAncestor(at: path.deletingLastPathComponent(), systemOwner: root.systemOwner, requireSystemOwner: true) { parent in
             let name = path.lastPathComponent
             let fd = try AnchoredFileIO.openOwnedFile(in: parent, name: name, owner: root.systemOwner, flags: O_RDWR)
             do {
@@ -39,7 +36,7 @@ package final class LifecycleLock: @unchecked Sendable {
         do {
             try SecureFile.regularFileInfo(descriptor, owner: root.systemOwner, mode: 0o600)
             let path = root.lockFile
-            try AnchoredFileIO.withAncestor(at: path.deletingLastPathComponent(), systemOwner: root.systemOwner) { parent in
+            try AnchoredFileIO.withAncestor(at: path.deletingLastPathComponent(), systemOwner: root.systemOwner, requireSystemOwner: true) { parent in
                 let name = path.lastPathComponent
                 try AnchoredFileIO.validateComponent(name)
                 let witness = try FileIO.checked(openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC))

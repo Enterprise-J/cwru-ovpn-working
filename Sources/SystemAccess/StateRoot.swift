@@ -40,7 +40,7 @@ package struct StateRoot: Equatable, Sendable {
     package func userState(of account: Account) -> URL { home(of: account).appending(path: AppIdentity.stateDirectoryName, directoryHint: .isDirectory) }
 
     package func withStateDirectory<T>(create: Bool, _ body: (Int32) throws -> T) throws -> T {
-        try AnchoredFileIO.withAncestor(at: stateDirectory.deletingLastPathComponent(), systemOwner: systemOwner) {
+        try AnchoredFileIO.withAncestor(at: stateDirectory.deletingLastPathComponent(), systemOwner: systemOwner, requireSystemOwner: true) {
             try AnchoredFileIO.withDirectory(in: $0, name: stateDirectory.lastPathComponent, owner: systemOwner,
                                              mode: 0o700, create: create, body)
         }

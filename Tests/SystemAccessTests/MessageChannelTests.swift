@@ -84,12 +84,15 @@ struct MessageChannelTests {
     }
 
     @Test func malformedAndIncomplete() async throws {
-        for bytes in [Data([0, 0, 0, 0]), Data([0, 0, 0, 17]), Data(repeating: 0xff, count: 4),
-                      Data([0, 0, 0, 1, 0x7b]), try packet(27), Data([0, 0]), Data([0, 0, 0, 8, 0x22])] {
+        let complete = [Data([0, 0, 0, 0]), Data([0, 0, 0, 17]), Data(repeating: 0xff, count: 4),
+                        Data([0, 0, 0, 1, 0x7b]), try packet(27)]
+        let partial = [Data([0, 0]), Data([0, 0, 0, 8, 0x22])]
+        for bytes in complete + partial {
             let (fd, peer) = try LocalSocket.pair()
             let channel = try MessageChannel<String, String>(owning: fd, maximumFrameBytes: 16, queue: DispatchQueue(label: "test.bad"))
+            defer { close(peer) }
             try writePacket(bytes, to: peer)
-            close(peer)
+            if partial.contains(bytes) { try FileIO.checked(shutdown(peer, SHUT_WR)) }
             var stream = channel.frames().makeAsyncIterator()
             #expect(await nextFrame(&stream, from: channel) == nil)
             #expect(await nextFrame(&stream, from: channel) == nil)
@@ -142,8 +145,14 @@ struct MessageChannelTests {
         var stream = receiver.frames().makeAsyncIterator()
         let frame = try #require(await nextFrame(&stream, from: receiver))
         let right = try #require(frame.descriptor)
-        #expect(frame.message == 1 && fcntl(right, F_GETFD) & FD_CLOEXEC != 0)
-        close(right)
+        do {
+            defer { close(right) }
+            let flags = try FileIO.checked(fcntl(right, F_GETFD))
+            #expect(frame.message == 1 && flags & FD_CLOEXEC != 0)
+            try FileIO.writeAll(Data([42]), to: right)
+            var byte: UInt8 = 0
+            #expect(read(reader, &byte, 1) == 1 && byte == 42)
+        }
         try expectEOF(reader)
     }
 
@@ -184,15 +193,17 @@ struct MessageChannelTests {
     }
 
     @Test func boundsAndCloseTurn() throws {
-        for count in [64, 65] {
+        for (count, activateFirst) in [(64, false), (65, false), (65, true)] {
             let (fd, peer) = try LocalSocket.pair()
             defer { close(peer) }
             let queue = DispatchQueue(label: "test.overflow")
             let channel = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 1024, queue: queue)
             let closed = DispatchSemaphore(value: 0)
             queue.sync {
+                let activate = { channel.activate(onFrame: { _ in }, onClose: { closed.signal() }) }
+                if activateFirst { activate() }
                 for _ in 0..<count { channel.send(1) }
-                channel.activate(onFrame: { _ in }, onClose: { closed.signal() })
+                if !activateFirst { activate() }
                 #expect(closed.wait(timeout: .now()) == .timedOut)
             }
             if count == 64 {
@@ -221,10 +232,11 @@ struct MessageChannelTests {
         }
         let (fd, peer) = try LocalSocket.pair()
         let channel = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 32, queue: DispatchQueue(label: "test.write-error"))
-        close(peer)
-        channel.send(7)
+        defer { close(peer) }
+        try FileIO.checked(shutdown(fd, SHUT_WR))
         let closed = DispatchSemaphore(value: 0)
         channel.activate(onFrame: { _ in }, onClose: { closed.signal() })
+        channel.send(7)
         #expect(closed.wait(timeout: .now() + timeout) == .success)
         let (bad, sink) = try LocalSocket.pair()
         defer { close(sink) }

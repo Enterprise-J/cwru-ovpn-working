@@ -68,7 +68,7 @@ private func collectAddress(_ context: UnsafeMutableRawPointer?, _ text: UnsafeP
 
 package enum HostResolver {
     package static func system(host: String, dualStack: Bool, timeoutSeconds: Int) -> [String]? {
-        guard let timeout = Int32(exactly: timeoutSeconds) else { return nil }
+        guard !host.utf8.contains(0), let timeout = Int32(exactly: timeoutSeconds) else { return nil }
         var addresses = [String]()
         let complete = withUnsafeMutablePointer(to: &addresses) {
             cwru_system_resolve_addresses(host, dualStack, timeout, collectAddress, $0)
@@ -77,7 +77,8 @@ package enum HostResolver {
     }
 
     package static func bootstrap(host: String, server: String, timeoutSeconds: Int) -> [String] {
-        guard let timeout = Int32(exactly: timeoutSeconds) else { return [] }
+        guard !host.utf8.contains(0), NetworkValidation.isValidIPAddress(server),
+              let timeout = Int32(exactly: timeoutSeconds) else { return [] }
         var addresses = [String]()
         withUnsafeMutablePointer(to: &addresses) { cwru_system_resolve_gateway(host, server, timeout, collectAddress, $0) }
         return addresses.uniqued()

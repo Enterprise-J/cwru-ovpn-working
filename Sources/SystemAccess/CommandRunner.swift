@@ -37,6 +37,31 @@ struct CStringVector {
     func release() { strings.forEach { free($0) } }
 }
 
+struct ToolSignal: MessageError {
+    let path: String, signal: Int32
+    var message: Message { "\(path: path) ended on signal \(signal)." }
+}
+
+func nextEvent(in queue: Int32, until deadline: ContinuousClock.Instant) throws -> kevent64_s? {
+    while true {
+        let remaining = ContinuousClock.now.duration(to: deadline)
+        guard remaining > .zero else { return nil }
+        let parts = remaining.components
+        var timer = kevent64_s()
+        timer.filter = Int16(EVFILT_TIMER)
+        timer.flags = UInt16(EV_ADD | EV_ONESHOT)
+        timer.fflags = UInt32(NOTE_NSECONDS | NOTE_MACH_CONTINUOUS_TIME)
+        timer.data = parts.seconds * 1_000_000_000 + parts.attoseconds / 1_000_000_000
+        try FileIO.checked(kevent64(queue, &timer, 1, nil, 0, 0, nil))
+        var event = kevent64_s()
+        if kevent64(queue, nil, 0, &event, 1, 0, nil) < 0 {
+            if errno == EINTR { continue }
+            throw SystemFailure()
+        }
+        if event.filter != EVFILT_TIMER { return ContinuousClock.now < deadline ? event : nil }
+    }
+}
+
 package struct CommandRunner: Sendable {
     package static let environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C", "LC_ALL": "C"]
     private let execute: @Sendable (String, [String], Bool, ContinuousClock.Instant) throws -> CommandResult
@@ -68,9 +93,15 @@ package struct CommandRunner: Sendable {
         try success(posix_spawnattr_init(&attributes))
         defer { posix_spawnattr_destroy(&attributes) }
         try success(posix_spawn_file_actions_addchdir(&actions, "/"))
+        var copies = [Int32]()
+        defer { for fd in copies { close(fd) } }
         for (stream, source, access) in [(STDIN_FILENO, input, O_RDONLY), (STDOUT_FILENO, output, O_WRONLY),
                                           (STDERR_FILENO, nil, O_WRONLY)] {
-            if let source {
+            if var source {
+                if source <= STDERR_FILENO {
+                    source = try FileIO.checked(fcntl(source, F_DUPFD_CLOEXEC, STDERR_FILENO + 1))
+                    copies.append(source)
+                }
                 try success(posix_spawn_file_actions_adddup2(&actions, source, stream))
             } else {
                 try success(posix_spawn_file_actions_addopen(&actions, stream, "/dev/null", access, 0))
@@ -124,35 +155,24 @@ package struct CommandRunner: Sendable {
 
     private static func collect(_ pid: pid_t, from fd: Int32, queue: Int32, until deadline: ContinuousClock.Instant,
                                 path: String) throws -> Data {
-        var exited = false, eof = false, expired = false
+        var exited = false, eof = false
+        var grace: ContinuousClock.Instant?
         do { try watch(queue, pid, EVFILT_PROC, UInt32(NOTE_EXIT)) }
         catch let failure as SystemFailure where failure.code == ESRCH { exited = true }
         var output = Data()
         let cap = 1024 * 1024
         var buffer = [UInt8](repeating: 0, count: 16384)
-        while !exited || !eof {
-            let end = expired ? deadline.advanced(by: .seconds(2)) : deadline
-            let remaining = ContinuousClock.now.duration(to: end)
-            if remaining <= .zero {
-                if expired { break }
+        while grace != nil || !exited || !eof {
+            guard let event = try nextEvent(in: queue, until: grace ?? deadline) else {
+                if grace != nil { throw AccessFailure("\(path: path) did not finish in time.") }
                 try signalGroup(pid, SIGTERM)
-                expired = true
+                grace = .now + .seconds(2)
                 continue
             }
-            let parts = remaining.components
-            var timeout = timespec(tv_sec: Int(parts.seconds), tv_nsec: Int(parts.attoseconds / 1_000_000_000))
-            var event = kevent64_s()
-            let count = kevent64(queue, nil, 0, &event, 1, 0, &timeout)
-            if count < 0 {
-                if errno == EINTR { continue }
-                throw SystemFailure()
-            }
-            if count == 0 { continue }
-            if event.flags & UInt16(EV_ERROR) != 0 { throw SystemFailure(Int32(event.data)) }
             if event.filter == EVFILT_PROC { exited = true; continue }
             let n = read(fd, &buffer, min(buffer.count, cap + 1 - output.count))
             if n < 0 {
-                if errno == EINTR || errno == EAGAIN { continue }
+                if errno == EINTR { continue }
                 throw SystemFailure()
             }
             if n == 0 {
@@ -165,7 +185,6 @@ package struct CommandRunner: Sendable {
                 output.append(buffer, count: n)
             }
         }
-        if expired { throw AccessFailure("\(path: path) did not finish in time.") }
         return output
     }
 
@@ -190,8 +209,8 @@ package struct CommandRunner: Sendable {
         let bytes: Data
         do { bytes = try collect(pid, from: reader, queue: queue, until: deadline, path: path) }
         catch {
-            try signalGroup(pid, SIGKILL)
-            _ = try reap(pid)
+            _ = Result { try signalGroup(pid, SIGKILL) }
+            _ = Result { try reap(pid) }
             throw error
         }
         let termination = try reap(pid)
@@ -199,7 +218,7 @@ package struct CommandRunner: Sendable {
             throw AccessFailure("\(path: path) wrote output that could not be read.")
         }
         switch termination {
-        case .signalled(let signal): throw AccessFailure("\(path: path) ended on signal \(signal).")
+        case .signalled(let signal): throw ToolSignal(path: path, signal: signal)
         case .exited(let code) where code != 0 && !allowNonZero: throw AccessFailure("\(path: path) exited with status \(code).")
         default: return CommandResult(termination: termination, stdout: stdout)
         }

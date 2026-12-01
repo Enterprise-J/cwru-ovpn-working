@@ -108,7 +108,9 @@ struct AnchoredFileTests {
                 try FileIO.checked(mkfifo(root.stateDirectory.appending(path: name).path, 0o600))
                 #expect(throws: SystemFailure(EFTYPE)) { try read(root.systemOwner) }
                 #expect(try Set(AnchoredFileIO.names(in: dir, maximumEntries: 2)) == ["other", name])
-                #expect(throws: SystemFailure(EFBIG)) { try AnchoredFileIO.names(in: dir, maximumEntries: 1) }
+                let prefix = try AnchoredFileIO.names(in: dir, maximumEntries: 1)
+                #expect(prefix.count == 1 && Set(prefix).isSubset(of: ["other", name]))
+                #expect(throws: SystemFailure(EFBIG)) { try AnchoredFileIO.names(in: dir, maximumEntries: 1, requireComplete: true) }
                 #expect(try AnchoredFileIO.removeFileIfPresent(in: dir, name: name))
                 #expect(try FileIO.info(fd).st_nlink == 1)
             }
@@ -119,16 +121,24 @@ struct AnchoredFileTests {
         try Fixtures.withRoot { root, _ in
             try root.withStateDirectory(create: true) { dir in
                 let data = Data("journal".utf8)
-                try AnchoredFileIO.replace(data, in: dir, name: "journal.json", owner: root.systemOwner, mode: 0o640) { fd in
-                    let value = try FileIO.info(fd)
-                    #expect(value.st_uid == root.systemOwner.uid && value.st_gid == root.systemOwner.gid && value.st_mode & 0o7777 == 0o640)
-                    try FileIO.checked(fcntl(fd, F_FULLFSYNC))
+                do {
+                    let previous = umask(0o077)
+                    defer { umask(previous) }
+                    try AnchoredFileIO.replace(data, in: dir, name: "journal.json", owner: root.systemOwner, mode: 0o640) { fd in
+                        let value = try FileIO.info(fd)
+                        #expect(value.st_uid == root.systemOwner.uid && value.st_gid == root.systemOwner.gid && value.st_mode & 0o7777 == 0o640)
+                        try FileIO.checked(fcntl(fd, F_FULLFSYNC))
+                    }
                 }
-                let displaced = try FileIO.checked(openat(dir, "journal.json", O_RDONLY))
-                defer { close(displaced) }
-                try AnchoredFileIO.writeOwnedRegularFileAtomically(Data(), in: dir, name: "journal.json", owner: root.systemOwner,
-                                                                  mode: 0o640, durable: true)
-                #expect(throws: SystemFailure(ESTALE)) { try AnchoredFileIO.verifyLinked(displaced, in: dir, name: "journal.json") }
+                #expect(throws: SystemFailure(ESTALE)) {
+                    try AnchoredFileIO.replace(data, in: dir, name: "journal.json", owner: root.systemOwner, mode: 0o640) { _ in
+                        let names = try AnchoredFileIO.names(in: dir, maximumEntries: 2)
+                        let staged = try #require(names.first { $0.hasSuffix(".tmp") })
+                        try FileIO.checked(unlinkat(dir, staged, 0))
+                        let other = try FileIO.checked(openat(dir, staged, O_CREAT | O_EXCL | O_WRONLY, 0o640))
+                        close(other)
+                    }
+                }
                 try AnchoredFileIO.withDirectory(in: dir, name: "folder", owner: root.systemOwner, mode: 0o700, create: true) { folder in
                     try FileIO.checked(symlinkat("value", folder, "link"))
                     #expect(throws: SystemFailure(ENOTEMPTY)) { try AnchoredFileIO.removeEmptyDirectory(in: dir, name: "folder") }

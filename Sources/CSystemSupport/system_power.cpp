@@ -2,6 +2,7 @@
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <memory>
+#include <new>
 
 namespace {
 struct Observer {
@@ -20,6 +21,8 @@ void power_message(void *opaque, io_service_t, natural_t kind, void *argument) {
 }
 
 bool cwru_system_observe_power(dispatch_queue_t queue, cwru_system_power_fn callback, void *context) {
+    if (!callback)
+        return false;
     std::unique_ptr<Observer> observer(new (std::nothrow) Observer{callback, context, IO_OBJECT_NULL});
     if (!observer)
         return false;

@@ -3,7 +3,7 @@ import Foundation
 
 package enum UserProcess {
     package static func launchInterface(for account: Account, executable: String, input: Int32) throws {
-        guard account.uid != 0 else { throw SystemFailure(EPERM) }
+        guard account.uid != 0 else { throw AccessFailure("The VPN user interface requires a logged-in macOS user.") }
         let uid = String(account.uid)
         let pid = try CommandRunner.spawn("/bin/launchctl", ["asuser", uid, executable, "ui", "--uid", uid],
                                           environment: CommandRunner.environment, input: input)
