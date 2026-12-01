@@ -24,13 +24,16 @@ private enum ConfigError: MessageError {
     case tooLarge, tooManyServers(Int), invalidServer(Int)
 
     var message: Message {
-        let fault: Message = switch self {
+        switch self {
         case .tooLarge: "Configuration exceeds 64 KiB."
         case .tooManyServers(let count): "dnsBootstrapServers contains \(count) entries. The maximum is \(AppConfig.maximumBootstrapServers)."
         case .invalidServer(let position): "dnsBootstrapServers entry \(position) is not an IP address."
         }
-        return "Invalid configuration: \(fault)"
     }
+}
+
+private struct ConfigurationFileError: MessageError {
+    let message: Message
 }
 
 package struct AppConfig: Codable, Equatable, Sendable {
@@ -57,8 +60,12 @@ package struct AppConfig: Codable, Equatable, Sendable {
 
 extension AppConfig {
     package init(data: Data) throws {
-        guard data.count <= Self.maximumFileBytes else { throw ConfigError.tooLarge }
-        self = try StrictJSON.decode(Self.self, from: data)
+        do {
+            guard data.count <= Self.maximumFileBytes else { throw ConfigError.tooLarge }
+            self = try StrictJSON.decode(Self.self, from: data)
+        } catch {
+            throw ConfigurationFileError(message: "Invalid configuration: \(Message(error))")
+        }
     }
 
     package init(from decoder: any Decoder) throws {

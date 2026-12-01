@@ -133,10 +133,15 @@ package enum StrictJSON {
     private static func rejectDuplicateKeys(in bytes: Data, using decoder: JSONDecoder) throws {
         var objects = [Set<String>]()
         var index = bytes.startIndex
+        let whitespace: [UInt8] = [9, 10, 13, 32]
+        var afterComma = false
         while index < bytes.endIndex {
             let start = index
             let byte = bytes[index]
             bytes.formIndex(after: &index)
+            if whitespace.contains(byte) { continue }
+            if afterComma && (byte == UInt8(ascii: "}") || byte == UInt8(ascii: "]")) { throw JSONFault.invalid }
+            afterComma = byte == UInt8(ascii: ",")
             switch byte {
             case UInt8(ascii: "{"): objects.append([])
             case UInt8(ascii: "}"):
@@ -149,7 +154,7 @@ package enum StrictJSON {
                 guard index < bytes.endIndex else { throw JSONFault.invalid }
                 bytes.formIndex(after: &index)
                 let literal = bytes[start..<index]
-                while index < bytes.endIndex && [9, 10, 13, 32].contains(bytes[index]) { bytes.formIndex(after: &index) }
+                while index < bytes.endIndex && whitespace.contains(bytes[index]) { bytes.formIndex(after: &index) }
                 if index < bytes.endIndex, bytes[index] == UInt8(ascii: ":") {
                     guard !objects.isEmpty else { throw JSONFault.invalid }
                     let key = try decoder.decode(String.self, from: Data(literal))

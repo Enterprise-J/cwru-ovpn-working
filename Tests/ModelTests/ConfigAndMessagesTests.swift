@@ -11,7 +11,8 @@ struct ConfigAndMessagesTests {
             #expect(config.webAuthSessionMode == .shared && config.dnsBootstrapServers.isEmpty)
         }
         let fifthKey = #"{"tunnelMode":"full","preventSleep":false,"webAuthSession":"system","dnsBootstrapServers":[],"unexpected":true}"#
-        #expect(throws: JSONFault.unsupportedKey) { try AppConfig(data: Data(fifthKey.utf8)) }
+        reject(AppConfig.self, fifthKey)
+        expectConfigurationFault(Data(fifthKey.utf8), "The JSON text has a key or a case that is not supported.")
         #expect(AppIdentity.reportedClientVersion == "cwru-ovpn 2.0.0")
         let json = #"{"tunnelMode":"full","preventSleep":false,"webAuthSession":"system","dnsBootstrapServers":[" ::1 ","1.2.3.4","::1"]}"#
         let config = try AppConfig(data: Data(json.utf8))
@@ -22,18 +23,30 @@ struct ConfigAndMessagesTests {
         #expect(try Data(contentsOf: root.appendingPathComponent("examples/cwru-ovpn.config.example.json")) == AppConfig.initialFileContents)
         #expect(try AppConfig(data: AppConfig.initialFileContents).dnsBootstrapServers == ["1.1.1.1", "8.8.8.8"])
         #expect(try AppConfig(data: Data(("{}" + String(repeating: " ", count: 65_534)).utf8)) == .defaults)
-        #expect(throws: (any Error).self) { try AppConfig(data: Data(repeating: 32, count: 65_535) + Data("{}".utf8)) }
+        expectConfigurationFault(Data(repeating: 32, count: 65_535) + Data("{}".utf8), "Configuration exceeds 64 KiB.")
     }
 
-    @Test func malformedJSON() {
+    private func expectConfigurationFault(_ input: Data, _ text: String) {
+        #expect { try AppConfig(data: input) } throws: { Message($0).text == "Invalid configuration: " + text }
+    }
+
+    @Test func malformedJSON() throws {
         reject(AppConfig.self, "{ \0}", .encoding)
         for text in ["}", "\"unterminated", "\"trailing\\", "\"orphan\":1"] {
             reject(AppConfig.self, text, .invalid)
         }
+        let comma = #"{"preventSleep":false,}"#
+        reject(AppConfig.self, comma, .invalid)
+        expectConfigurationFault(Data(comma.utf8), "The JSON text is malformed, or a value in it is missing or not valid.")
+        reject(ControlRequest.self, "{\"stop\":{}, \t\r\n}", .invalid)
+        reject(AppConfig.self, #"{"dnsBootstrapServers":["::1",]}"#, .invalid)
+        reject([[Int]].self, "[[1, \n]]", .invalid)
+        #expect(try StrictJSON.decode([String].self, from: Data(#"[",]",",}"]"#.utf8)) == [",]", ",}"])
     }
 
     @Test func refusedConfiguration() throws {
         let text = #"{"preventSleep":false}"#
+        #expect(try AppConfig(data: Data(text.utf8)).preventSleep == false)
         let encodings: [(String.Encoding, [UInt8])] = [
             (.utf16BigEndian, [0xfe, 0xff]), (.utf16LittleEndian, [0xff, 0xfe]),
             (.utf32BigEndian, [0, 0, 0xfe, 0xff]), (.utf32LittleEndian, [0xff, 0xfe, 0, 0])
@@ -41,19 +54,22 @@ struct ConfigAndMessagesTests {
         for (encoding, mark) in encodings {
             let bytes = try #require(text.data(using: encoding))
             for input in [bytes, Data(mark) + bytes] {
-                #expect(throws: JSONFault.encoding) { try AppConfig(data: input) }
+                #expect(throws: JSONFault.encoding) { try StrictJSON.decode(AppConfig.self, from: input) }
+                expectConfigurationFault(input, "The text is not UTF-8 JSON.")
             }
         }
-        for text in [#"{"preventSleep":true,"preventSleep":false}"#, #"{"preventSleep":true,"prevent\u0053leep":false}"#] {
+        let duplicate = #"{"preventSleep":true,"preventSleep":false}"#
+        for text in [duplicate, #"{"preventSleep":true,"prevent\u0053leep":false}"#] {
             reject(AppConfig.self, text, .duplicateKey)
         }
+        expectConfigurationFault(Data(duplicate.utf8), "A key appears twice in one JSON object.")
         reject(AppConfig.self, #"{"preventSleep":0}"#, .invalid)
         reject(AppConfig.self, #"{"tunnelMode":"other"}"#, .invalid)
         let scoped = try StrictJSON.encode(["dnsBootstrapServers": ["fe80::1%en0"]])
         #expect(try AppConfig(data: scoped).dnsBootstrapServers == ["fe80::1%en0"])
         for malformed in ["::1%en0\ntext", "::1%", "::1%\u{301}bad"] {
             let input = try StrictJSON.encode(["dnsBootstrapServers": [malformed]])
-            #expect(throws: (any Error).self) { try AppConfig(data: input) }
+            expectConfigurationFault(input, "dnsBootstrapServers entry 1 is not an IP address.")
         }
         let distinct = (1...16).map { "192.0.2.\($0)" }
         for addresses in [distinct, distinct + [" 192.0.2.1 "]] {
@@ -61,14 +77,13 @@ struct ConfigAndMessagesTests {
             #expect(try AppConfig(data: bytes).dnsBootstrapServers == distinct)
         }
         let overflow = try StrictJSON.encode(["dnsBootstrapServers": distinct + ["192.0.2.17"]])
-        #expect(throws: (any Error).self) { try AppConfig(data: overflow) }
+        let countFault = "dnsBootstrapServers contains 17 entries. The maximum is 16."
+        expectConfigurationFault(overflow, countFault)
+        #expect { try StrictJSON.decode(AppConfig.self, from: overflow) } throws: { Message($0).text == countFault }
         let invalid = try StrictJSON.encode(["dnsBootstrapServers": ["::1", " ::1 ", "example.edu"]])
-        do {
-            _ = try AppConfig(data: invalid)
-            Issue.record("Accepted an invalid bootstrap server")
-        } catch {
-            #expect(Message(error) == "Invalid configuration: dnsBootstrapServers entry 3 is not an IP address.")
-        }
+        let entryFault = "dnsBootstrapServers entry 3 is not an IP address."
+        expectConfigurationFault(invalid, entryFault)
+        #expect { try StrictJSON.decode(AppConfig.self, from: invalid) } throws: { Message($0).text == entryFault }
     }
 
     private func decodedFrame<T: Codable>(_ value: T) throws -> T {

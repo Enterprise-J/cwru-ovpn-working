@@ -14,10 +14,14 @@ package struct Message: Codable, Equatable, Sendable, ExpressibleByStringInterpo
     }
 
     package init(stringInterpolation: Interpolation) {
-        var remaining = Self.maximumBytes
-        text = String(stringInterpolation.text.unicodeScalars.prefix {
+        text = Self.boundedPrefix(of: stringInterpolation.text)
+    }
+
+    private static func boundedPrefix(of value: String) -> String {
+        var remaining = maximumBytes
+        return String(value.unicodeScalars.prefix {
             remaining -= UTF8.width($0)
-            return remaining >= 0
+            return remaining >= 0 && $0.properties.generalCategory != .control
         })
     }
 
@@ -33,7 +37,7 @@ package struct Message: Codable, Equatable, Sendable, ExpressibleByStringInterpo
 
     package init(from decoder: any Decoder) throws {
         let value = try decoder.singleValueContainer().decode(String.self)
-        guard value.utf8.count <= Self.maximumBytes, NetworkValidation.isPrintable(value) else {
+        guard Self.boundedPrefix(of: value) == value else {
             throw JSONFault.invalid
         }
         text = value
@@ -53,9 +57,7 @@ package struct Message: Codable, Equatable, Sendable, ExpressibleByStringInterpo
         package mutating func appendInterpolation(_ value: StaticString) { appendLiteral(value) }
         package mutating func appendInterpolation(_ value: some BinaryInteger) { text += String(value) }
         package mutating func appendInterpolation(_ value: UUID) { text += value.uuidString }
-        package mutating func appendInterpolation<F: FormatStyle>(_ value: Date, format: F) where F.FormatInput == Date, F.FormatOutput == String {
-            text += format.format(value)
-        }
+        package mutating func appendInterpolation(_ value: Date) { text += value.formatted(.iso8601) }
 
         package mutating func appendInterpolation(address value: String) {
             let valid = NetworkValidation.isValidIPAddress(value) || NetworkValidation.isValidIPv4CIDR(value) || NetworkValidation.isValidIPv6CIDR(value)
@@ -71,7 +73,7 @@ package struct Message: Codable, Equatable, Sendable, ExpressibleByStringInterpo
         }
 
         package mutating func appendInterpolation(path value: String) {
-            text += !value.isEmpty && value.utf8.count <= Message.maximumBytes && NetworkValidation.isPrintable(value) ? value : "?"
+            text += !value.isEmpty && Message.boundedPrefix(of: value) == value ? value : "?"
         }
 
         package mutating func appendInterpolation(event value: String) {
@@ -79,6 +81,10 @@ package struct Message: Codable, Equatable, Sendable, ExpressibleByStringInterpo
             text += valid ? value : "?"
         }
 
-        package mutating func appendInterpolation(errno value: Int32) { text += String(cString: strerror(value)) }
+        package mutating func appendInterpolation(errno value: Int32) {
+            var buffer = [UInt8](repeating: 0, count: 256)
+            strerror_r(value, &buffer, buffer.count)
+            text += String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+        }
     }
 }

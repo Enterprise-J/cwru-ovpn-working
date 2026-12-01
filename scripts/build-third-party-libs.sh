@@ -4,8 +4,8 @@ script=${BASH_SOURCE[0]}
 root=$(cd "$(dirname "$script")/.." && pwd)
 source "$root/scripts/common.sh"
 source "$root/scripts/dependency-pins.env"
-set_third_party_paths
 if [[ $script == "$0" ]]; then
+  set_third_party_paths
   with_third_party_lock /bin/bash -c 'file=$1; shift; source "$file"' "${script##*/}" "$root/scripts/build-third-party-libs.sh" "$@"
   exit
 fi
@@ -102,7 +102,7 @@ META
       ./Configure darwin64-arm64-cc no-apps no-autoload-config no-docs no-dso no-module no-shared no-tests \
       --prefix=/usr --libdir=lib --openssldir=/var/empty
     make -j "$jobs"
-    make DESTDIR="$stage/install" install_sw
+    make DESTDIR=../install install_sw
   )
   make -C "$stage/lz4/lib" -j "$jobs" "${tools[@]}" CFLAGS="-O3 $flags" liblz4.a
   cp -R "$stage/install/usr/include/openssl" "$stage/prefix/include/"

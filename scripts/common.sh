@@ -83,6 +83,7 @@ third_party_build_root() {
 set_third_party_paths() {
   build_root=$(third_party_build_root)
   archive_cache=$(third_party_path "${CWRU_OVPN_THIRD_PARTY_SOURCE_CACHE:-$build_root/sources}")
+  export build_root archive_cache
 }
 
 with_third_party_lock() {
