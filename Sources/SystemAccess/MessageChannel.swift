@@ -151,8 +151,9 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
         self.queue = queue
         cap = maximumFrameBytes
         socket = SocketHandle(descriptor)
-        if try FileIO.checked(fcntl(descriptor, F_GETFD)) & FD_CLOEXEC == 0 {
-            try LocalSocket.markCloseOnExec(descriptor)
+        let descriptorFlags = try FileIO.checked(fcntl(descriptor, F_GETFD))
+        if descriptorFlags & FD_CLOEXEC == 0 {
+            try FileIO.checked(fcntl(descriptor, F_SETFD, descriptorFlags | FD_CLOEXEC))
         }
         let flags = try FileIO.checked(fcntl(descriptor, F_GETFL))
         if flags & O_NONBLOCK == 0 { try FileIO.checked(fcntl(descriptor, F_SETFL, flags | O_NONBLOCK)) }

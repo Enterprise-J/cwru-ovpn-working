@@ -73,9 +73,13 @@ package enum Invoker {
     }
 
     package static func expand(_ path: String, home: URL) -> String {
-        if path == "~" { return home.path }
-        if path.hasPrefix("~/") { return home.path + path.dropFirst() }
-        return path
+        let bytes = path.utf8
+        guard bytes.first == 126 else { return path }
+        let suffix = bytes.dropFirst()
+        if suffix.isEmpty { return home.path }
+        guard suffix.first == 47 else { return path }
+        let base = home.path
+        return (base.utf8.elementsEqual("/".utf8) ? "" : base) + String(decoding: suffix, as: UTF8.self)
     }
 
     private static func stamp(_ pid: pid_t) throws -> ProcessStamp? {

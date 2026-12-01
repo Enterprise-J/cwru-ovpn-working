@@ -56,9 +56,7 @@ package struct SystemJobLauncher: JobLaunching {
                 case .signalled(let signal): throw ToolSignal(path: path, signal: signal)
                 case .exited(0):
                     let wake = min(ContinuousClock.now + .milliseconds(100), deadline)
-                    let queue = try FileIO.checked(kqueue())
-                    defer { close(queue) }
-                    _ = try nextEvent(in: queue, until: wake)
+                    try wait(until: wake)
                     guard ContinuousClock.now < deadline else { throw AccessFailure("The job is still loaded.") }
                 case .exited: break lookupLoop
                 }

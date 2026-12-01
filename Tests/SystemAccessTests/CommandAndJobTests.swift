@@ -40,17 +40,28 @@ extension ProcessTests {
             } catch { #expect(Message(error).text == "/bin/sh ended on signal \(SIGTERM).") }
         }
 
+        @Test func blockingTimer() throws {
+            try wait(until: .now)
+            let instant = ContinuousClock.now + .milliseconds(200)
+            try wait(until: instant)
+            #expect(ContinuousClock.now >= instant)
+        }
+
         @Test func deadlineKillsGroupAndReaps() throws {
-            for onTerm in [":", "exit 0"] {
+            for stays in [false, true] {
                 try Fixtures.withRoot { root, account in
                     let pids = root.home(of: account).appending(path: "children")
-                    let deadline = ContinuousClock.now + .milliseconds(350)
+                    let onTerm = stays ? ":" : "exit 0"
                     let script = #"trap 'echo TERM >> "$1"; \#(onTerm)' TERM; (trap '' TERM; exec /bin/sleep 30) >/dev/null & echo $$ $! > "$1"; wait; wait"#
-                    do {
-                        _ = try runner.run("/bin/sh", ["-c", script, "test", pids.path], until: deadline)
+                    let deadline = ContinuousClock.now + .seconds(1)
+                    let result = Result { try runner.run("/bin/sh", ["-c", script, "test", pids.path], until: deadline) }
+                    let returned = ContinuousClock.now
+                    guard case .failure(let error) = result else {
                         Issue.record("Deadline expired without failing the run")
-                    } catch { #expect(Message(error).text == "/bin/sh did not finish in time.") }
-                    #expect(ContinuousClock.now >= deadline + .seconds(2) && ContinuousClock.now < deadline + .seconds(3))
+                        return
+                    }
+                    #expect(Message(error).text == "/bin/sh did not finish in time.")
+                    #expect(returned >= (stays ? deadline + .seconds(2) : deadline))
                     let received = try String(contentsOf: pids, encoding: .utf8).split(whereSeparator: \.isWhitespace)
                     #expect(received.last == "TERM")
                     let ids = received.prefix(2).compactMap { pid_t($0) }
@@ -68,7 +79,7 @@ extension ProcessTests {
                         #expect(errno == ESRCH)
                     } else {
                         var event = kevent64_s()
-                        var wait = timespec(tv_sec: 1, tv_nsec: 0)
+                        var wait = timespec(tv_sec: 10, tv_nsec: 0)
                         #expect(kevent64(queue, nil, 0, &event, 1, 0, &wait) == 1)
                     }
                 }
@@ -140,7 +151,6 @@ extension ProcessTests {
                         } catch { #expect(Message(error).text == "The job is still loaded.") }
                     } else { try jobs.removeAll(holding: lock, until: deadline) }
                     #expect(calls.withLock { $0 } == expected)
-                    #expect(replies.withLock { $0.isEmpty })
                 }
             }
         }

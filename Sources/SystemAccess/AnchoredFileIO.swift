@@ -18,20 +18,20 @@ package enum AnchoredFileIO {
 
     package static func withAncestor<T>(at directory: URL, systemOwner: FileOwner, requireSystemOwner: Bool = false,
                                         _ body: (Int32) throws -> T) throws -> T {
-        let path = directory.path(percentEncoded: false)
-        guard path.hasPrefix("/") else { throw SystemFailure(EINVAL) }
+        let path = directory.path(percentEncoded: false).utf8
+        guard path.first == 47 else { throw SystemFailure(EINVAL) }
         var descriptor = try FileIO.checked(open("/", directoryFlags))
         defer { close(descriptor) }
         var info = try FileIO.info(descriptor)
         var owner = FileOwner.root.uid
-        var names = path.split(separator: "/").makeIterator()
+        var names = path.split(separator: 47).makeIterator()
         var name = names.next()
         while true {
             let last = name == nil && requireSystemOwner
             try decide(descriptor, info: info, uid: last ? systemOwner.uid : owner,
                        gid: last ? systemOwner.gid : nil, mode: nil)
             guard let component = name else { break }
-            let childName = String(component)
+            let childName = String(decoding: component, as: UTF8.self)
             try validateComponent(childName)
             let child = try FileIO.checked(openat(descriptor, childName, directoryFlags))
             close(descriptor)
@@ -101,7 +101,6 @@ package enum AnchoredFileIO {
     }
 
     package static func lock(_ descriptor: Int32, in directory: Int32, name: String) throws {
-        try validateComponent(name)
         try FileIO.checked(flock(descriptor, LOCK_EX | LOCK_NB))
         try verifyLinked(descriptor, in: directory, name: name)
     }
@@ -118,8 +117,7 @@ package enum AnchoredFileIO {
     package static func writeOwnedRegularFileAtomically(_ data: Data, in directory: Int32, name: String,
                                                         owner: FileOwner, mode: mode_t = 0o600,
                                                         durable: Bool = false) throws {
-        try replace(data, in: directory, name: name, owner: owner, mode: mode,
-                    sync: durable ? { fd in _ = try FileIO.checked(fcntl(fd, F_FULLFSYNC)) } : nil)
+        try replace(data, in: directory, name: name, owner: owner, mode: mode, sync: fileSync(durable: durable))
     }
 
     static func replace(_ data: Data, in directory: Int32, name: String, owner: FileOwner, mode: mode_t,
@@ -130,52 +128,61 @@ package enum AnchoredFileIO {
             defer { close(existing) }
             try SecureFile.regularFileInfo(existing, owner: owner, mode: mode)
         } else if errno != ENOENT { throw SystemFailure() }
-        let temporary = ".\(name).\(UUID().uuidString).tmp"
-        try installStagedFile(in: directory, staged: temporary, name: name, mode: mode) { descriptor in
-            try setOwner(owner, mode: mode, on: descriptor)
-            try SecureFile.regularFileInfo(descriptor, owner: owner, mode: mode)
-            try FileIO.writeAll(data, to: descriptor)
-            try sync?(descriptor)
-        } commit: {
-            try FileIO.checked(renameat(directory, temporary, directory, name))
-        }
+        _ = try stage(data, in: directory, for: name, owner: owner, mode: mode, sync: sync, replace: true)
         if sync != nil { try FileIO.checked(fsync(directory)) }
     }
 
-    package static func renameStagedFile(in directory: Int32, from staged: String, to name: String, exchange: Bool) throws {
-        try validateComponent(staged)
+    package static func stageFile(_ data: Data, in directory: Int32, for name: String, owner: FileOwner, mode: mode_t,
+                                  durable: Bool = false) throws -> String {
         try validateComponent(name)
-        try rename(in: directory, from: staged, to: name, exchange: exchange)
+        return try stage(data, in: directory, for: name, owner: owner, mode: mode, sync: fileSync(durable: durable))
     }
 
-    private static func rename(in directory: Int32, from staged: String, to name: String, exchange: Bool) throws {
-        try FileIO.checked(renameatx_np(directory, staged, directory, name, UInt32(exchange ? RENAME_SWAP : RENAME_EXCL)))
-    }
-
-    package static func installStagedFile(in directory: Int32, staged: String, name: String, mode: mode_t,
-                                          exchange: Bool, prepare: (Int32) throws -> Void) throws {
-        try validateComponent(staged)
+    package static func stageReplacement(_ data: Data, in directory: Int32, of name: String, owner: FileOwner) throws -> String {
         try validateComponent(name)
-        try installStagedFile(in: directory, staged: staged, name: name, mode: mode, prepare: prepare) {
-            try rename(in: directory, from: staged, to: name, exchange: exchange)
-        }
+        let source = try FileIO.checked(openat(directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK))
+        defer { close(source) }
+        let info = try SecureFile.regularFileInfo(source, owner: owner)
+        return try stage(data, in: directory, for: name, owner: owner, mode: info.st_mode & 0o7777, metadataFrom: source)
     }
 
-    private static func installStagedFile(in directory: Int32, staged: String, name: String, mode: mode_t,
-                                          prepare: (Int32) throws -> Void, commit: () throws -> Void) throws {
-        let descriptor = try FileIO.checked(openat(directory, staged, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode))
-        try FileIO.withCleanup {
-            do {
-                try prepare(descriptor)
-                try commit()
-            } catch {
-                _ = Result { try removeFileIfPresent(in: directory, name: staged) }
-                throw error
+    private static func fileSync(durable: Bool) -> ((Int32) throws -> Void)? {
+        durable ? { fd in _ = try FileIO.checked(fcntl(fd, F_FULLFSYNC)) } : nil
+    }
+
+    private static func stage(_ data: Data, in directory: Int32, for name: String, owner: FileOwner, mode: mode_t,
+                              metadataFrom source: Int32? = nil, sync: ((Int32) throws -> Void)? = nil,
+                              replace: Bool = false) throws -> String {
+        let staged = ".\(name).\(UUID().uuidString).tmp"
+        let descriptor = try FileIO.checked(openat(directory, staged, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600))
+        var published = false
+        do {
+            try FileIO.withCleanup {
+                if let source { try FileIO.checked(fcopyfile(source, descriptor, nil, copyfile_flags_t(COPYFILE_METADATA))) }
+                try setOwner(owner, mode: mode, on: descriptor)
+                try SecureFile.regularFileInfo(descriptor, owner: owner, mode: mode)
+                try FileIO.writeAll(data, to: descriptor)
+                try sync?(descriptor)
+                if replace {
+                    try FileIO.checked(renameat(directory, staged, directory, name))
+                    published = true
+                    try verifyLinked(descriptor, in: directory, name: name)
+                }
+            } cleanup: {
+                try FileIO.checked(close(descriptor))
             }
-            try verifyLinked(descriptor, in: directory, name: name)
-        } cleanup: {
-            try FileIO.checked(close(descriptor))
+        } catch {
+            if !published { unlinkat(directory, staged, 0) }
+            throw error
         }
+        return staged
+    }
+
+    package static func rename(_ name: String, in source: Int32, to newName: String, in destination: Int32,
+                               exchange: Bool) throws {
+        try validateComponent(name)
+        try validateComponent(newName)
+        try FileIO.checked(renameatx_np(source, name, destination, newName, UInt32(exchange ? RENAME_SWAP : RENAME_EXCL)))
     }
 
     @discardableResult

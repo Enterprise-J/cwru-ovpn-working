@@ -42,24 +42,38 @@ struct ToolSignal: MessageError {
     var message: Message { "\(path: path) ended on signal \(signal)." }
 }
 
-func nextEvent(in queue: Int32, until deadline: ContinuousClock.Instant) throws -> kevent64_s? {
+func armTimer(in queue: Int32, at instant: ContinuousClock.Instant) throws {
+    let start = mach_continuous_time()
+    let remaining = max(.zero, ContinuousClock.now.duration(to: instant)).components
+    var scale = mach_timebase_info_data_t()
+    mach_timebase_info(&scale)
+    let attoseconds = Int128(remaining.seconds) * 1_000_000_000_000_000_000 + Int128(remaining.attoseconds)
+    let ticks = attoseconds * Int128(scale.denom) / (Int128(scale.numer) * 1_000_000_000)
+    var timer = kevent64_s()
+    timer.filter = Int16(EVFILT_TIMER)
+    timer.flags = UInt16(EV_ADD | EV_ONESHOT)
+    timer.fflags = UInt32(NOTE_MACHTIME | NOTE_ABSOLUTE | NOTE_MACH_CONTINUOUS_TIME)
+    timer.data = Int64(start) + Int64(ticks)
+    try FileIO.checked(kevent64(queue, &timer, 1, nil, 0, 0, nil))
+}
+
+func nextEvent(in queue: Int32, timerAt instant: ContinuousClock.Instant) throws -> kevent64_s {
     while true {
-        let remaining = ContinuousClock.now.duration(to: deadline)
-        guard remaining > .zero else { return nil }
-        let parts = remaining.components
-        var timer = kevent64_s()
-        timer.filter = Int16(EVFILT_TIMER)
-        timer.flags = UInt16(EV_ADD | EV_ONESHOT)
-        timer.fflags = UInt32(NOTE_NSECONDS | NOTE_MACH_CONTINUOUS_TIME)
-        timer.data = parts.seconds * 1_000_000_000 + parts.attoseconds / 1_000_000_000
-        try FileIO.checked(kevent64(queue, &timer, 1, nil, 0, 0, nil))
         var event = kevent64_s()
         if kevent64(queue, nil, 0, &event, 1, 0, nil) < 0 {
             if errno == EINTR { continue }
             throw SystemFailure()
         }
-        if event.filter != EVFILT_TIMER { return ContinuousClock.now < deadline ? event : nil }
+        if event.filter != EVFILT_TIMER || ContinuousClock.now >= instant { return event }
+        try armTimer(in: queue, at: instant)
     }
+}
+
+func wait(until instant: ContinuousClock.Instant) throws {
+    let queue = try FileIO.checked(kqueue())
+    defer { close(queue) }
+    try armTimer(in: queue, at: instant)
+    _ = try nextEvent(in: queue, timerAt: instant)
 }
 
 package struct CommandRunner: Sendable {
@@ -82,7 +96,7 @@ package struct CommandRunner: Sendable {
 
     private static func start(_ path: String, _ arguments: [String], environment: [String: String],
                               input: Int32?, output: Int32?) throws -> pid_t {
-        guard path.hasPrefix("/") else { throw SystemFailure(EINVAL) }
+        guard path.utf8.first == 47 else { throw SystemFailure(EINVAL) }
         let argv = try CStringVector([path] + arguments)
         defer { argv.release() }
         let envp = try CStringVector(environment.map { "\($0.key)=\($0.value)" })
@@ -156,35 +170,40 @@ package struct CommandRunner: Sendable {
     private static func collect(_ pid: pid_t, from fd: Int32, queue: Int32, until deadline: ContinuousClock.Instant,
                                 path: String) throws -> Data {
         var exited = false, eof = false
-        var grace: ContinuousClock.Instant?
+        var expiry = deadline
         do { try watch(queue, pid, EVFILT_PROC, UInt32(NOTE_EXIT)) }
         catch let failure as SystemFailure where failure.code == ESRCH { exited = true }
         var output = Data()
         let cap = 1024 * 1024
         var buffer = [UInt8](repeating: 0, count: 16384)
-        while grace != nil || !exited || !eof {
-            guard let event = try nextEvent(in: queue, until: grace ?? deadline) else {
-                if grace != nil { throw AccessFailure("\(path: path) did not finish in time.") }
+        while !exited || !eof {
+            let event = try nextEvent(in: queue, timerAt: expiry)
+            if event.filter == EVFILT_PROC {
+                exited = true
+            } else if event.filter == EVFILT_READ {
+                let n = read(fd, &buffer, min(buffer.count, cap + 1 - output.count))
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw SystemFailure()
+                }
+                if n == 0 {
+                    eof = true
+                    var change = event
+                    change.flags = UInt16(EV_DELETE)
+                    try FileIO.checked(kevent64(queue, &change, 1, nil, 0, 0, nil))
+                } else {
+                    guard output.count + n <= cap else { throw AccessFailure("\(path: path) wrote output that could not be read.") }
+                    output.append(buffer, count: n)
+                }
+            }
+            if ContinuousClock.now >= expiry {
+                if expiry != deadline { break }
                 try signalGroup(pid, SIGTERM)
-                grace = .now + .seconds(2)
-                continue
-            }
-            if event.filter == EVFILT_PROC { exited = true; continue }
-            let n = read(fd, &buffer, min(buffer.count, cap + 1 - output.count))
-            if n < 0 {
-                if errno == EINTR { continue }
-                throw SystemFailure()
-            }
-            if n == 0 {
-                eof = true
-                var change = event
-                change.flags = UInt16(EV_DELETE)
-                try FileIO.checked(kevent64(queue, &change, 1, nil, 0, 0, nil))
-            } else {
-                guard output.count + n <= cap else { throw AccessFailure("\(path: path) wrote output that could not be read.") }
-                output.append(buffer, count: n)
+                expiry = deadline + .seconds(2)
+                try armTimer(in: queue, at: expiry)
             }
         }
+        guard expiry == deadline else { throw AccessFailure("\(path: path) did not finish in time.") }
         return output
     }
 
@@ -193,6 +212,7 @@ package struct CommandRunner: Sendable {
         guard ContinuousClock.now < deadline else { throw AccessFailure("\(path: path) did not finish in time.") }
         let queue = try FileIO.checked(kqueue())
         defer { close(queue) }
+        try armTimer(in: queue, at: deadline)
         var descriptors: [Int32] = [0, 0]
         try FileIO.checked(pipe(&descriptors))
         let reader = descriptors[0], writer = descriptors[1]

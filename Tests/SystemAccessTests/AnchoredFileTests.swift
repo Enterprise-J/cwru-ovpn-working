@@ -39,7 +39,7 @@ struct AnchoredFileTests {
             try AnchoredFileIO.withAncestor(at: URL(filePath: "/etc"), systemOwner: .root) { _ in }
         }
         try Fixtures.withRoot { root, account in
-            let base = root.home(of: account), parent = base.appending(path: "a"), child = parent.appending(path: "b")
+            let base = root.home(of: account), parent = base.appending(path: "a"), child = parent.appending(path: "\u{0301}b")
             try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
             func walk() throws { try AnchoredFileIO.withAncestor(at: child, systemOwner: root.systemOwner) { _ in } }
             for directory in [parent, child] {
@@ -121,15 +121,17 @@ struct AnchoredFileTests {
         try Fixtures.withRoot { root, _ in
             try root.withStateDirectory(create: true) { dir in
                 let data = Data("journal".utf8)
-                do {
-                    let previous = umask(0o077)
-                    defer { umask(previous) }
-                    try AnchoredFileIO.replace(data, in: dir, name: "journal.json", owner: root.systemOwner, mode: 0o640) { fd in
-                        let value = try FileIO.info(fd)
-                        #expect(value.st_uid == root.systemOwner.uid && value.st_gid == root.systemOwner.gid && value.st_mode & 0o7777 == 0o640)
-                        try FileIO.checked(fcntl(fd, F_FULLFSYNC))
-                    }
+                try AnchoredFileIO.replace(data, in: dir, name: "journal.json", owner: root.systemOwner, mode: 0o640) { fd in
+                    let value = try FileIO.info(fd)
+                    #expect(value.st_uid == root.systemOwner.uid && value.st_gid == root.systemOwner.gid && value.st_mode & 0o7777 == 0o640)
+                    try FileIO.checked(fcntl(fd, F_FULLFSYNC))
                 }
+                let updated = Data("updated".utf8)
+                try AnchoredFileIO.writeOwnedRegularFileAtomically(updated, in: dir, name: "journal.json", owner: root.systemOwner,
+                                                                   mode: 0o640, durable: true)
+                #expect(try SecureFile.readRegularFile(in: dir, name: "journal.json", owner: root.systemOwner,
+                                                       mode: 0o640, maximumBytes: updated.count) == updated)
+                #expect(try AnchoredFileIO.names(in: dir, maximumEntries: 1, requireComplete: true) == ["journal.json"])
                 #expect(throws: SystemFailure(ESTALE)) {
                     try AnchoredFileIO.replace(data, in: dir, name: "journal.json", owner: root.systemOwner, mode: 0o640) { _ in
                         let names = try AnchoredFileIO.names(in: dir, maximumEntries: 2)
@@ -146,6 +148,56 @@ struct AnchoredFileTests {
                     try AnchoredFileIO.removeFileIfPresent(in: folder, name: "link")
                 }
                 try AnchoredFileIO.removeEmptyDirectory(in: dir, name: "folder")
+            }
+        }
+    }
+
+    @Test func stageFileAndRename() throws {
+        try Fixtures.withRoot { root, _ in
+            try root.withStateDirectory(create: true) { source in
+                let owner = root.systemOwner, data = Data([1]), original = Data([2])
+                #expect(throws: SystemFailure(EPERM)) {
+                    try AnchoredFileIO.stageFile(data, in: source, for: "config", owner: .root, mode: 0o644)
+                }
+                #expect(try AnchoredFileIO.names(in: source, maximumEntries: 1).isEmpty)
+                let staged = try AnchoredFileIO.stageFile(data, in: source, for: "config", owner: owner, mode: 0o644)
+                let fields = staged.split(separator: ".", omittingEmptySubsequences: false)
+                try #require(fields.count == 4)
+                #expect(fields[0].isEmpty && fields[1] == "config" && UUID(uuidString: String(fields[2])) != nil && fields[3] == "tmp")
+                func contents(_ dir: Int32, _ name: String) throws -> Data {
+                    try SecureFile.readRegularFile(in: dir, name: name, owner: owner, mode: 0o644, maximumBytes: 1)
+                }
+                #expect(try contents(source, staged) == data)
+                try AnchoredFileIO.withDirectory(in: source, name: "dest", owner: owner, mode: 0o700, create: true) { dest in
+                    try AnchoredFileIO.writeOwnedRegularFileAtomically(original, in: dest, name: "config", owner: owner, mode: 0o644)
+                    #expect(throws: SystemFailure(EEXIST)) {
+                        try AnchoredFileIO.rename(staged, in: source, to: "config", in: dest, exchange: false)
+                    }
+                    #expect(try contents(source, staged) == data)
+                    #expect(try contents(dest, "config") == original)
+                    try AnchoredFileIO.rename(staged, in: source, to: "config", in: dest, exchange: true)
+                    #expect(try contents(source, staged) == original)
+                    #expect(try contents(dest, "config") == data)
+                    try AnchoredFileIO.rename(staged, in: source, to: "saved", in: dest, exchange: false)
+                    #expect(throws: SystemFailure(ENOENT)) { try contents(source, staged) }
+                    #expect(try contents(dest, "saved") == original)
+                }
+            }
+        }
+    }
+
+    @Test func stageReplacementCopiesMetadata() throws {
+        try Fixtures.withRoot { root, _ in
+            try root.withStateDirectory(create: true) { dir in
+                let owner = root.systemOwner, attribute = "com.example.cwru-test"
+                try AnchoredFileIO.writeOwnedRegularFileAtomically(Data(), in: dir, name: "rc", owner: owner, mode: 0o640)
+                var value: UInt8 = 42
+                try FileIO.checked(setxattr(root.stateDirectory.appending(path: "rc").path, attribute, &value, 1, 0, 0))
+                let data = Data([3])
+                let staged = try AnchoredFileIO.stageReplacement(data, in: dir, of: "rc", owner: owner)
+                #expect(try SecureFile.readRegularFile(in: dir, name: staged, owner: owner, mode: 0o640, maximumBytes: 1) == data)
+                var copied: UInt8 = 0
+                #expect(getxattr(root.stateDirectory.appending(path: staged).path, attribute, &copied, 1, 0, 0) == 1 && copied == value)
             }
         }
     }

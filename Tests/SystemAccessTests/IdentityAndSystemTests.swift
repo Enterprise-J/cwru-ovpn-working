@@ -33,6 +33,18 @@ struct IdentityAndSystemTests {
         }
     }
 
+    @Test func expandHome() {
+        for (path, userResult, rootResult) in [
+            ("~", "/Users/x", "/"), ("~/", "/Users/x/", "/"), ("~/a", "/Users/x/a", "/a"),
+            ("~/\u{0301}", "/Users/x/\u{0301}", "/\u{0301}"), ("~a", "~a", "~a"), ("a/~", "a/~", "a/~"), ("/a", "/a", "/a")
+        ] {
+            for (home, expected) in [("/Users/x", userResult), ("/", rootResult)] {
+                let result = Invoker.expand(path, home: URL(filePath: home, directoryHint: .isDirectory))
+                #expect(result.utf8.elementsEqual(expected.utf8))
+            }
+        }
+    }
+
     @Test func stampAndLiveness() throws {
         let stamp = try Invoker.currentStamp()
         #expect(stamp.pid == getpid() && stamp.startSeconds > 0)

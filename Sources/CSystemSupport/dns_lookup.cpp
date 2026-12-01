@@ -2,12 +2,13 @@
 #include <arpa/inet.h>
 #include <arpa/nameser.h>
 #include <dns_sd.h>
-#include <poll.h>
+#include <mach/mach_time.h>
 #include <resolv.h>
 #include <strings.h>
+#include <sys/event.h>
+#include <unistd.h>
 #include <array>
 #include <cerrno>
-#include <chrono>
 #include <cstring>
 #include <map>
 #include <new>
@@ -19,8 +20,14 @@ constexpr int limit = 256;
 struct Lookup {
     cwru_system_address_fn callback;
     void *context;
+    int queue = kqueue();
     unsigned responses = 0;
     bool invalid = false;
+
+    ~Lookup() {
+        if (queue >= 0)
+            close(queue);
+    }
 };
 
 struct Request {
@@ -51,11 +58,11 @@ void collect(DNSServiceRef, DNSServiceFlags flags, uint32_t, DNSServiceErrorType
         lookup.invalid = true;
         return;
     }
-    const int family = request.protocol == kDNSServiceProtocol_IPv4 ? AF_INET : AF_INET6;
-    if (!(flags & kDNSServiceFlagsAdd) || !address || address->sa_family != family) {
+    if (!(flags & kDNSServiceFlagsAdd)) {
         lookup.invalid = true;
         return;
     }
+    const int family = request.protocol == kDNSServiceProtocol_IPv4 ? AF_INET : AF_INET6;
     const void *ip = family == AF_INET
         ? static_cast<const void *>(&reinterpret_cast<const sockaddr_in *>(address)->sin_addr)
         : static_cast<const void *>(&reinterpret_cast<const sockaddr_in6 *>(address)->sin6_addr);
@@ -85,10 +92,21 @@ bool cwru_system_resolve_addresses(const char *host, bool dual_stack, int timeou
                                    cwru_system_address_fn callback, void *context) {
     if (!host || !callback || timeout_seconds < 1 || timeout_seconds > 30)
         return false;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
+    const auto start = mach_continuous_time();
+    mach_timebase_info_data_t scale;
+    mach_timebase_info(&scale);
+    const auto deadline = start + timeout_seconds * 1'000'000'000ULL * scale.denom / scale.numer;
     Lookup lookup{callback, context};
+    if (lookup.queue < 0)
+        return false;
+    kevent64_s timer{};
+    timer.filter = EVFILT_TIMER;
+    timer.flags = EV_ADD | EV_ONESHOT;
+    timer.fflags = NOTE_MACHTIME | NOTE_ABSOLUTE | NOTE_MACH_CONTINUOUS_TIME;
+    timer.data = deadline;
+    if (kevent64(lookup.queue, &timer, 1, nullptr, 0, 0, nullptr) < 0)
+        return false;
     Request requests[] = {{lookup, kDNSServiceProtocol_IPv4}, {lookup, kDNSServiceProtocol_IPv6}};
-    pollfd sockets[2];
     const unsigned count = dual_stack ? 2 : 1;
     for (unsigned i = 0; i < count; ++i) {
         auto &request = requests[i];
@@ -97,30 +115,33 @@ bool cwru_system_resolve_addresses(const char *host, bool dual_stack, int timeou
                                   host, collect, &request) != kDNSServiceErr_NoError)
             return false;
         request.service = service;
-        sockets[i] = {DNSServiceRefSockFD(service), POLLIN, 0};
-    }
-    while (true) {
-        auto remaining = std::chrono::ceil<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
-        if (remaining <= 0)
+        kevent64_s watch{};
+        watch.ident = DNSServiceRefSockFD(service);
+        watch.filter = EVFILT_READ;
+        watch.flags = EV_ADD;
+        watch.udata = i;
+        if (kevent64(lookup.queue, &watch, 1, nullptr, 0, 0, nullptr) < 0)
             return false;
-        int ready = poll(sockets, count, static_cast<int>(remaining));
+    }
+    unsigned pending = count;
+    while (pending) {
+        kevent64_s event{};
+        int ready = kevent64(lookup.queue, nullptr, 0, &event, 1, 0, nullptr);
         if (ready < 0 && errno == EINTR)
             continue;
-        if (ready <= 0)
+        if (ready < 0 || event.filter == EVFILT_TIMER)
             return false;
-        bool complete = true;
-        for (unsigned i = 0; i < count; ++i) {
-            if (sockets[i].revents && (!(sockets[i].revents & POLLIN) ||
-                DNSServiceProcessResult(requests[i].service) != kDNSServiceErr_NoError || lookup.invalid))
+        auto &request = requests[event.udata];
+        if (DNSServiceProcessResult(request.service) != kDNSServiceErr_NoError || lookup.invalid)
+            return false;
+        if (request.complete) {
+            event.flags = EV_DELETE;
+            if (kevent64(lookup.queue, &event, 1, nullptr, 0, 0, nullptr) < 0)
                 return false;
-            if (requests[i].complete)
-                sockets[i].fd = -1;
-            else
-                complete = false;
+            --pending;
         }
-        if (complete)
-            return true;
     }
+    return mach_continuous_time() < deadline;
 }
 
 void cwru_system_resolve_gateway(const char *host, const char *server, int timeout_seconds,
