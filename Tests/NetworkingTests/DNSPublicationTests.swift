@@ -50,13 +50,66 @@ extension DNSPublicationTests {
         let ordinary = ActiveDNSResolver(isScoped: false, port: 53, domain: nil, nameServers: [dns], searchDomains: [])
         let forward = ActiveDNSResolver(isScoped: false, port: 53, domain: "case.edu", nameServers: [dns], searchDomains: [])
         func publication(_ resolvers: [ActiveDNSResolver]) -> DNSPublication.Full {
-            DNSPublication.full(resolvers, servers: [dns], domains: ["case.edu"], throughTunnel: { $0 == dns })
+            DNSPublication.full(resolvers, policyServers: [dns], pushedServers: [], servers: [dns], domains: ["case.edu"], throughTunnel: { $0 == dns })
         }
         #expect(publication([ordinary, forward]) == .matches)
         #expect(publication([forward]) == .missingDefaultResolver)
         #expect(publication([ordinary]) == .mismatched)
         var scoped = ordinary; scoped.isScoped = true; scoped.nameServers = ["1.1.1.1"]
         #expect(publication([ordinary, forward, scoped]) == .mismatched)
+    }
+
+    @Test func boundedZonedPublication() throws {
+        let server = "2001:abcd:1234:5678:9abc:def0::1234%utun12345"
+        let equivalent = "2001:ABCD:1234:5678:9ABC:DEF0::1234%utun12345"
+        let overlong = "2001:abcd:1234:5678:9abc:def0:0:1234%utun12345"
+        let parsed = try DNSPublication.parse("""
+        DNS configuration
+        resolver #1
+        nameserver[0] : \(server)
+        nameserver[1] : \(equivalent)
+        """)
+        let ordinary = try #require(parsed.first)
+        #expect(ordinary.nameServers == [server])
+        var forward = ordinary
+        forward.domain = "case.edu"
+        func full(_ resolvers: [ActiveDNSResolver], expecting servers: [String]) -> DNSPublication.Full {
+            DNSPublication.full(resolvers, policyServers: servers, pushedServers: [], servers: servers, domains: ["case.edu"], throughTunnel: { _ in true })
+        }
+        #expect(full([ordinary, forward], expecting: [equivalent]) == .matches)
+        let expected = "1.1.1.1"
+        for unexpected in [[server], [expected, server]] {
+            var resolvers = [ordinary, forward]
+            resolvers[0].nameServers = unexpected
+            resolvers[1].nameServers = [expected]
+            #expect(full(resolvers, expecting: [expected]) == .mismatched)
+            resolvers[0].nameServers = [expected]
+            resolvers[1].nameServers = unexpected
+            #expect(full(resolvers, expecting: [expected]) == .mismatched)
+        }
+        var invalid = ordinary
+        invalid.nameServers = [server, overlong]
+        #expect(full([invalid, forward], expecting: [equivalent]) == .mismatched)
+    }
+
+    @Test func fullAssessmentRejectsInvalidServerLists() async throws {
+        try await withNetwork(.full) { f in
+            let valid = try await f.enforce(.full)
+            let view = try NetworkEngine.observe(f.system, root: f.root, mode: .full, policy: .fixed, inputs: valid)
+            let invalid = ["198.51.100.256"]
+            let pushed = HealthInputs(tunnelName: valid.tunnelName, tunnelIndex: valid.tunnelIndex, vpnIPv4: valid.vpnIPv4, vpnIPv6: valid.vpnIPv6,
+                                      physicalInterface: valid.physicalInterface, physicalGateway: valid.physicalGateway, physicalServiceID: valid.physicalServiceID,
+                                      baselineServers: valid.baselineServers, baselineSearchDomains: valid.baselineSearchDomains,
+                                      baselineDefaultSearchDomains: valid.baselineDefaultSearchDomains, pushedServers: invalid, pushedSearchDomains: valid.pushedSearchDomains,
+                                      fullServers: valid.fullServers, transportAddresses: valid.transportAddresses)
+            let policy = CampusNetworkPolicy(ipv4Routes: CampusNetworkPolicy.fixedIPv4Routes, ipv6Routes: CampusNetworkPolicy.fixedIPv6Routes,
+                                             dnsDomains: CampusNetworkPolicy.fixedDNSDomains, dnsServers: invalid)
+            for (inputs, rule) in [(pushed, CampusNetworkPolicy.fixed), (valid, policy)] {
+                let assessment = PolicyAssessment(mode: .full, policy: rule, inputs: inputs, observation: view, settling: true)
+                #expect(!assessment.isClean)
+                #expect(assessment.healthChecks() == [.init(status: .fail, name: "policy", detail: NetworkFailure.fullDNS.message)])
+            }
+        }
     }
 
     @Test func canonicalIPv4Servers() {
@@ -78,7 +131,7 @@ extension DNSPublicationTests {
             #expect(publication(ip, pushed: [invalid]) == .mismatched)
             #expect(publication(ip, withdrawn: [invalid]) == .mismatched)
             #expect(publication(ip, policy: .init(ipv4Routes: [], dnsDomains: [], dnsServers: [invalid])) == .mismatched)
-            #expect(DNSPublication.full([resolver], servers: [ip, invalid], domains: [], throughTunnel: { _ in true }) == .mismatched)
+            #expect(DNSPublication.full([resolver], policyServers: [], pushedServers: [], servers: [ip, invalid], domains: [], throughTunnel: { _ in true }) == .mismatched)
         }
     }
 

@@ -170,7 +170,8 @@ package struct PolicyAssessment: Sendable {
         else if let domain = (resolverDrift + staleResolvers).first { fileFault = "scoped files differ: \(host: domain)" }
         else { fileFault = nil }
         if mode == .full {
-            let publication = DNSPublication.full(o.resolvers, servers: inputs.fullServers, domains: desired, throughTunnel: { o.through(name, $0) })
+            let publication = DNSPublication.full(o.resolvers, policyServers: policy.dnsServers, pushedServers: inputs.pushedServers,
+                                                  servers: inputs.fullServers, domains: desired, throughTunnel: { o.through(name, $0) })
             let detail: Message? = switch publication {
             case .matches: nil
             case .mismatched: NetworkFailure.fullDNS.message

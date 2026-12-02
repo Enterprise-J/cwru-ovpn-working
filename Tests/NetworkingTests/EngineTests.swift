@@ -193,10 +193,63 @@ struct EngineTests {
         }
     }
 
+    @Test func boundedZonedServerWrites() async throws {
+        let name = "utun12345", server = "2001:abcd:1234:5678:9abc:def0::1234%utun12345"
+        let equivalent = "2001:ABCD:1234:5678:9ABC:DEF0::1234%utun12345"
+        try await withNetwork(.full) { f in
+            f.system.edit { state in
+                state.interfaces = state.interfaces.map {
+                    $0.name == f.tunnel.name ? .init(name: name, index: $0.index, ipv4: $0.ipv4, hasIPv6: $0.hasIPv6) : $0
+                }
+            }
+            let files = ResolverDirectory(root: f.root)
+            try await f.engine.installBootstrapResolvers([server, equivalent])
+            #expect(files.scan().managed["openvpn.com"] == files.contents(domain: "openvpn.com", nameServers: [server]))
+            for spelling in [server, equivalent] {
+                let result = await f.engine.enforce(.full, tunnel: f.tunnel(name: name, servers: [spelling]), signInPending: false)
+                guard case .ok(let input) = result else { Issue.record("Full enforcement refused the bounded zoned server"); return }
+                #expect(input.pushedServers == [spelling] && input.fullServers == [spelling])
+                #expect(files.scan().managed["case.edu"] == files.contents(domain: "case.edu", nameServers: [spelling]))
+                let journal = try f.journal
+                let dns = try #require(journal.serviceChanges.first { $0.kind == .dns })
+                #expect(try dns.desired.fields()?["ServerAddresses"] as? [String] == [spelling])
+                #expect(journal.dnsWithdrawal?.servers == [server])
+            }
+        }
+    }
+
     @Test func splitRejectsInvalidPushedServer() async throws {
+        let base = "fe80:0000:0000:0000:0000:0000:0000:0001"
+        let valid = base + "%utunK", invalid = base + "%utunK"
         try await withNetwork { f in
-            let tunnel = f.tunnel(servers: ["1.1.1.1", "198.051.100.0007"])
-            #expect(await f.engine.enforce(.split, tunnel: tunnel, signInPending: false) == .failed(NetworkFailure.splitDNS.message))
+            for servers in [["1.1.1.1", "198.051.100.0007"], [valid, invalid], [invalid, valid]] {
+                #expect(await f.engine.enforce(.split, tunnel: f.tunnel(servers: servers), signInPending: false) == .failed(NetworkFailure.splitDNS.message))
+                #expect(ResolverDirectory(root: f.root).scan().managed.isEmpty)
+            }
+            guard case .ok(let input) = await f.engine.enforce(.split, tunnel: f.tunnel(servers: [valid]), signInPending: false)
+            else { Issue.record("Split enforcement refused the 45-byte push"); return }
+            #expect(input.pushedServers == ["fe80::1%utunK"])
+        }
+    }
+
+    @Test func configuredBaselineUsesAdmittedServers() async throws {
+        let campus = "129.22.4.32", home = "192.168.1.53", invalid = "198.51.100.256"
+        let policy = CampusNetworkPolicy(ipv4Routes: ["129.22.0.0/16"], dnsDomains: ["case.edu"], dnsServers: [campus])
+        for (configured, expected) in [([], [campus]), ([invalid], [campus]), ([invalid, home, campus], [home, campus])] {
+            try await withNetwork(policy: policy, configure: { system in
+                let dns = try ProtocolConfiguration(enabled: true, fields: ["ServerAddresses": configured])
+                system.edit {
+                    $0.configs["service-A"]?[.dns] = dns
+                    $0.dynamicServers = [campus]
+                    $0.publication = [.init(isScoped: false, port: 53, domain: nil, nameServers: [campus], searchDomains: [])]
+                        + policy.resolverDomains(forIPv4Routes: policy.ipv4Routes, ipv6Routes: []).map {
+                            .init(isScoped: false, port: 53, domain: $0, nameServers: [campus], searchDomains: [])
+                        }
+                }
+            }) { f in
+                let input = try await f.enforce(.split)
+                #expect(input.baselineServers == expected)
+            }
         }
     }
 
@@ -289,9 +342,9 @@ extension EngineTests {
 }
 
 extension NetworkFixture {
-    func tunnel(ipv6: String? = nil, servers: [String] = []) -> TunnelSnapshot {
+    func tunnel(name: String? = nil, ipv6: String? = nil, servers: [String] = []) -> TunnelSnapshot {
         let dns = TunnelDNS.Server(priority: 1, addresses: servers, ports: Array(repeating: 53, count: servers.count), domains: [], security: "Unset", transport: "Unset", sni: "")
-        return TunnelSnapshot(name: tunnel.name, index: tunnel.index, vpnIPv4: tunnel.vpnIPv4, vpnIPv6: ipv6,
+        return TunnelSnapshot(name: name ?? tunnel.name, index: tunnel.index, vpnIPv4: tunnel.vpnIPv4, vpnIPv6: ipv6,
                               serverHost: tunnel.serverHost, serverIP: tunnel.serverIP,
                               dns: TunnelDNS(servers: servers.isEmpty ? [] : [dns], searchDomains: []))
     }
@@ -403,6 +456,28 @@ extension EngineTests {
                 }
                 #expect(!f.system.log.contains { if case .replace = $0.operation { true } else { false } })
             }
+        }
+    }
+
+    @Test func settlingReportsMissingRouteBeforeInvalidPush() async throws {
+        try await withNetwork { f in
+            _ = try await f.enforce(.split)
+            let saved = try f.journal, files = ResolverDirectory(root: f.root).scan().managed
+            let tunnel = f.tunnel(servers: ["198.51.100.256"])
+            let route = try #require(f.system.snapshot.routes.first { $0.destination.text == "129.22.0.0/16" })
+            f.system.record { point in
+                switch point.operation {
+                case .lookup("default"): throw SystemFailure(EIO)
+                case .add, .delete, .replace, .apply, .refresh, .flush: Issue.record("Mutation during settling")
+                default: break
+                }
+            }
+            f.system.edit { $0.routes.removeAll { $0 == route } }
+            #expect(await f.engine.enforce(.full, tunnel: tunnel, signInPending: false) == .failed("missing on utun3: 129.22.0.0/16"))
+            f.system.edit { $0.routes.append(route) }
+            #expect(await f.engine.enforce(.full, tunnel: tunnel, signInPending: false) == .failed(DNSPublication.Split.mismatched.check.detail))
+            #expect(try f.journal == saved)
+            #expect(ResolverDirectory(root: f.root).scan().managed == files)
         }
     }
 

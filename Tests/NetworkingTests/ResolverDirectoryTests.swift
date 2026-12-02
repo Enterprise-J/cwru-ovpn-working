@@ -32,6 +32,17 @@ struct ResolverDirectoryTests {
         }
     }
 
+    @Test func installAdmitsServersBeforeCreatingDirectory() throws {
+        try Fixtures.withRoot { root, _ in
+            let files = ResolverDirectory(root: root), domain = "case.edu"
+            let invalid = "198.51.100.256"
+            #expect(throws: NetworkFailure.self) { try files.install([domain], nameServers: [invalid]) }
+            #expect(!FileManager.default.fileExists(atPath: root.resolverDirectory.path))
+            _ = try files.install([domain], nameServers: [invalid, "001.001.001.001", "1.1.1.1"])
+            #expect(try Data(contentsOf: root.resolverDirectory.appending(path: domain)) == files.contents(domain: domain, nameServers: ["1.1.1.1"]))
+        }
+    }
+
     @Test func verifyDisplacedAndRollbackRemoval() throws {
         try Fixtures.withRoot { root, _ in
             let files = ResolverDirectory(root: root), domain = "case.edu"

@@ -236,7 +236,7 @@ package struct ResolverDirectory: Sendable {
 
     package func install(_ domains: [String], nameServers: [String]) throws -> Bool {
         var changed = false
-        try install(domains, nameServers: nameServers) { changed = true }
+        try install(domains, nameServers: DNSPublication.addresses(nameServers)) { changed = true }
         return changed
     }
 
