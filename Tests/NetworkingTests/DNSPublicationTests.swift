@@ -380,7 +380,7 @@ extension DNSPublicationTests {
             let view = try NetworkEngine.observe(f.system, root: f.root, mode: .split, policy: restricted, inputs: input)
             let gaps = PolicyAssessment(mode: .split, policy: restricted, inputs: input, observation: view, settling: false)
             #expect(gaps.healthChecks().first { $0.name == "cwru-routes" }?.status == .warn)
-            let directory = f.root.resolverDirectory.path
+            let directory = directoryPath(f.root.resolverDirectory)
             guard chmod(directory, 0o777) == 0 else { throw SystemFailure() }
             let unreadable = try assess(.split, settling: false)
             #expect(unreadable.healthChecks().first { $0.name == "resolvers" }?.status == .warn)
@@ -401,10 +401,10 @@ extension DNSPublicationTests {
             try FileManager.default.createDirectory(at: f.root.resolverDirectory, withIntermediateDirectories: false)
             let path = f.root.resolverDirectory.appending(path: "Case.Edu")
             try Data("nameserver 192.0.2.2\n".utf8).write(to: path)
-            #expect(chmod(path.path, 0o644) == 0)
+            #expect(chmod(path.path(percentEncoded: false), 0o644) == 0)
             f.system.edit { $0.publication = [.init(isScoped: false, port: 53, domain: "case.edu", nameServers: ["192.0.2.2"], searchDomains: [])] }
             #expect(await f.engine.withdrawDNS() == nil)
-            #expect(chmod(path.path, 0o600) == 0)
+            #expect(chmod(path.path(percentEncoded: false), 0o600) == 0)
             #expect(await f.engine.withdrawDNS() == NetworkFailure.splitDNS.message)
             #expect(try Data(contentsOf: path) == Data("nameserver 192.0.2.2\n".utf8))
         }

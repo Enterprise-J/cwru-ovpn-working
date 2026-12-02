@@ -301,16 +301,28 @@ struct MessageChannelTests {
         let channel = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 16, queue: DispatchQueue(label: "test.peer"))
         let selfPeer = try channel.peer()
         #expect(selfPeer.uid == geteuid() && selfPeer.pid == getpid())
-        #expect(try selfPeer.executablePath == Invoker.executablePath())
+        let path = try #require(selfPeer.executablePath)
+        #expect(try path.utf8.elementsEqual(Invoker.executablePath().utf8))
     }
 
     @Test func listenerAndPeer() throws {
-        try Fixtures.withRoot { root, _ in
-            let lock = try LifecycleLock(in: root), name = StateRoot.controlSocketName
+        try Fixtures.withRoot { root, owner in
+            let lock = try LifecycleLock(in: root), name = "peer %20.sock"
             close(try LocalSocket.listen(name: name, in: root, holding: lock))
             #expect(throws: SystemFailure(ECONNREFUSED)) { try LocalSocket.connect(name: name, in: root) }
             let listener = try LocalSocket.listen(name: name, in: root, holding: lock)
             defer { close(listener) }
+            var address = sockaddr_un()
+            var length = socklen_t(MemoryLayout.size(ofValue: address))
+            try withUnsafeMutablePointer(to: &address) { pointer in
+                try pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    _ = try FileIO.checked(getsockname(listener, $0, &length))
+                }
+            }
+            let expected = directoryPath(root.home(of: owner)) + "/state/" + name
+            withUnsafeBytes(of: &address.sun_path) { bytes in
+                #expect(bytes.prefix(while: { $0 != 0 }).elementsEqual(expected.utf8))
+            }
             #expect(try LocalSocket.accept(listener, in: root) == nil)
             let first = try LocalSocket.connect(name: name, in: root)
             defer { close(first) }

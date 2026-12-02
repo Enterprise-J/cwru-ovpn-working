@@ -56,7 +56,7 @@ extension ProcessTests {
                     let onTerm = stays ? ":" : "exit 0"
                     let script = #"trap 'echo TERM >> "$1"; \#(onTerm)' TERM; (trap '' TERM; exec /bin/sleep 30) >/dev/null & echo $$ $! > "$1"; wait; wait"#
                     let deadline = ContinuousClock.now + .seconds(1)
-                    let result = Result { try runner.run("/bin/sh", ["-c", script, "test", pids.path], until: deadline) }
+                    let result = Result { try runner.run("/bin/sh", ["-c", script, "test", pids.path(percentEncoded: false)], until: deadline) }
                     let returned = ContinuousClock.now
                     guard case .failure(let error) = result else {
                         Issue.record("Deadline expired without failing the run")
@@ -89,16 +89,19 @@ extension ProcessTests {
         }
 
         @Test func submitUsesDeadlineAndRemovesPlist() throws {
-            try Fixtures.withRoot { root, _ in
+            try Fixtures.withRoot { root, owner in
                 let lock = try LifecycleLock(in: root)
                 let calls = Mutex([String]())
                 for (job, label) in [(LaunchdJob.controller, "io.github.enterprise-j.cwru-ovpn.controller"),
                                      (.watchdog, "io.github.enterprise-j.cwru-ovpn.watchdog")] {
-                    let arguments = [root.executable.path, job.rawValue] + (job == .watchdog ? ["--session", UUID().uuidString] : [])
+                    let arguments = [root.executable.path(percentEncoded: false), job.rawValue] + (job == .watchdog ? ["--session", UUID().uuidString] : [])
                     let deadline = ContinuousClock.now + .seconds(5)
                     let file = root.stateDirectory.appending(path: "\(job.rawValue).plist")
+                    let expectedPath = directoryPath(root.home(of: owner)) + (job == .controller ? "/state/controller.plist" : "/state/watchdog.plist")
                     let fake = CommandRunner { path, args, nonzero, end in
-                        #expect(path == "/bin/launchctl" && args == ["bootstrap", "system", file.path] && !nonzero && end == deadline)
+                        try #require(args.count == 3)
+                        #expect(path == "/bin/launchctl" && args.prefix(2) == ["bootstrap", "system"] && !nonzero && end == deadline)
+                        #expect(args[2].utf8.elementsEqual(expectedPath.utf8))
                         calls.withLock { $0.append(label) }
                         let data = try Data(contentsOf: file)
                         let plist = try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
@@ -115,7 +118,7 @@ extension ProcessTests {
                     if job == .watchdog {
                         #expect(throws: SystemFailure(EIO)) { try launcher.submit(job, arguments: arguments, holding: lock, until: deadline) }
                     } else { try launcher.submit(job, arguments: arguments, holding: lock, until: deadline) }
-                    #expect(!FileManager.default.fileExists(atPath: file.path))
+                    #expect(!FileManager.default.fileExists(atPath: file.path(percentEncoded: false)))
                 }
                 #expect(calls.withLock { $0 } == ["io.github.enterprise-j.cwru-ovpn.controller", "io.github.enterprise-j.cwru-ovpn.watchdog"])
             }

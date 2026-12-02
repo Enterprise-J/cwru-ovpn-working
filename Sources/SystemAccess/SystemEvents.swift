@@ -54,7 +54,7 @@ package final class SleepAssertion: @unchecked Sendable {
     private let assertion: IOPMAssertionID
     package init(reason: String) throws {
         var id = IOPMAssertionID()
-        let status = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+        let status = IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleSystemSleep as CFString,
                                                  IOPMAssertionLevel(kIOPMAssertionLevelOn), reason as CFString, &id)
         guard status == kIOReturnSuccess else { throw AccessFailure("System error \(status).") }
         assertion = id

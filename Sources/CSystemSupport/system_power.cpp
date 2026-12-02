@@ -11,7 +11,7 @@ struct Observer {
     io_connect_t connection;
 };
 
-void power_message(void *opaque, io_service_t, natural_t kind, void *argument) {
+void power_message(void *opaque, io_service_t, uint32_t kind, void *argument) {
     auto &observer = *static_cast<Observer *>(opaque);
     if (kind == kIOMessageCanSystemSleep || kind == kIOMessageSystemWillSleep)
         IOAllowPowerChange(observer.connection, reinterpret_cast<intptr_t>(argument));

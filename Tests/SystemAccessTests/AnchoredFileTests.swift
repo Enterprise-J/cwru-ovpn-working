@@ -22,9 +22,9 @@ struct AnchoredFileTests {
             }
             #expect(throws: SystemFailure(EPERM)) { try root.withUserState(of: account, create: true) { _ in } }
             var existing = stat()
-            try FileIO.checked(lstat(root.userState(of: account).path, &existing))
+            try FileIO.checked(lstat(directoryPath(root.userState(of: account)), &existing))
             #expect(existing.st_uid == account.uid && existing.st_gid == account.gid && existing.st_mode & 0o7777 == 0o750)
-            try FileIO.checked(symlink(root.userState(of: account).path, root.stateDirectory.path))
+            try FileIO.checked(symlink(directoryPath(root.userState(of: account)), directoryPath(root.stateDirectory)))
             #expect(throws: SystemFailure.self) { try root.withStateDirectory(create: true) { _ in } }
         }
     }
@@ -43,25 +43,26 @@ struct AnchoredFileTests {
             try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
             func walk() throws { try AnchoredFileIO.withAncestor(at: child, systemOwner: root.systemOwner) { _ in } }
             for directory in [parent, child] {
-                try FileIO.checked(chmod(directory.path, 0o770))
+                let path = directoryPath(directory)
+                try FileIO.checked(chmod(path, 0o770))
                 #expect(throws: SystemFailure(EPERM)) { try walk() }
-                try FileIO.checked(chmod(directory.path, 0o700))
+                try FileIO.checked(chmod(path, 0o700))
                 let moved = directory.appendingPathExtension("real")
                 try FileManager.default.moveItem(at: directory, to: moved)
-                try FileIO.checked(symlink(moved.path, directory.path))
+                try FileIO.checked(symlink(directoryPath(moved), path))
                 #expect(throws: SystemFailure.self) { try walk() }
-                try FileIO.checked(unlink(directory.path))
-                try FileIO.checked(mkfifo(directory.path, 0o600))
+                try FileIO.checked(unlink(path))
+                try FileIO.checked(mkfifo(path, 0o600))
                 #expect(throws: SystemFailure.self) { try walk() }
-                try FileIO.checked(unlink(directory.path))
+                try FileIO.checked(unlink(path))
                 let file = base.appending(path: "file")
                 try Data().write(to: file)
-                try FileIO.checked(link(file.path, directory.path))
+                try FileIO.checked(link(file.path(percentEncoded: false), path))
                 #expect(throws: SystemFailure.self) { try walk() }
-                try FileIO.checked(unlink(directory.path))
-                try FileIO.checked(unlink(file.path))
+                try FileIO.checked(unlink(path))
+                try FileIO.checked(unlink(file.path(percentEncoded: false)))
                 try FileManager.default.moveItem(at: moved, to: directory)
-                let fd = try FileIO.checked(open(directory.path, O_RDONLY | O_DIRECTORY))
+                let fd = try FileIO.checked(open(path, O_RDONLY | O_DIRECTORY))
                 defer { close(fd) }
                 for allowed in ["deny:write", "allow:read,execute,readattr"] {
                     try acl(allowed, on: fd)
@@ -116,7 +117,7 @@ struct AnchoredFileTests {
                 try FileIO.checked(symlinkat("other", dir, name))
                 #expect(throws: SystemFailure(ELOOP)) { try read(root.systemOwner) }
                 #expect(try AnchoredFileIO.removeFileIfPresent(in: dir, name: name))
-                try FileIO.checked(mkfifo(root.stateDirectory.appending(path: name).path, 0o600))
+                try FileIO.checked(mkfifo(root.stateDirectory.appending(path: name).path(percentEncoded: false), 0o600))
                 #expect(throws: SystemFailure(EFTYPE)) { try read(root.systemOwner) }
                 #expect(try Set(AnchoredFileIO.names(in: dir, maximumEntries: 2)) == ["other", name])
                 let prefix = try AnchoredFileIO.names(in: dir, maximumEntries: 1)
@@ -205,13 +206,13 @@ struct AnchoredFileTests {
                 let owner = root.systemOwner, attribute = "com.example.cwru-test"
                 try AnchoredFileIO.writeOwnedRegularFileAtomically(Data([2]), in: dir, name: "rc", owner: owner, mode: 0o640)
                 var value: UInt8 = 42
-                try FileIO.checked(setxattr(root.stateDirectory.appending(path: "rc").path, attribute, &value, 1, 0, 0))
+                try FileIO.checked(setxattr(root.stateDirectory.appending(path: "rc").path(percentEncoded: false), attribute, &value, 1, 0, 0))
                 let data = Data([3])
                 let staged = try AnchoredFileIO.stageReplacement(data, in: dir, of: "rc", owner: owner)
                 #expect(try SecureFile.readRegularFile(in: dir, name: "rc", owner: owner, mode: 0o640, maximumBytes: 1) == Data([2]))
                 #expect(try SecureFile.readRegularFile(in: dir, name: staged, owner: owner, mode: 0o640, maximumBytes: 1) == data)
                 var copied: UInt8 = 0
-                #expect(getxattr(root.stateDirectory.appending(path: staged).path, attribute, &copied, 1, 0, 0) == 1 && copied == value)
+                #expect(getxattr(root.stateDirectory.appending(path: staged).path(percentEncoded: false), attribute, &copied, 1, 0, 0) == 1 && copied == value)
             }
         }
     }

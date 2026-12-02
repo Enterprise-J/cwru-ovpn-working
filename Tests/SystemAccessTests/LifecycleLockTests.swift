@@ -35,7 +35,7 @@ struct ProcessTests {
             }
             try Fixtures.withRoot { root, _ in
                 _ = try LifecycleLock(in: root)
-                let original = try FileIO.checked(open(root.lockFile.path, O_RDWR | O_CLOEXEC))
+                let original = try FileIO.checked(open(root.lockFile.path(percentEncoded: false), O_RDWR | O_CLOEXEC))
                 let unlocked = try FileIO.checked(fcntl(original, F_DUPFD_CLOEXEC, 181))
                 close(original)
                 #expect(throws: SystemFailure.self) { try LifecycleLock(adopting: unlocked, in: root) }
@@ -46,7 +46,7 @@ struct ProcessTests {
         @Test func hardlinkedLock() throws {
             try Fixtures.withRoot { root, _ in
                 _ = try LifecycleLock(in: root)
-                try FileIO.checked(link(root.lockFile.path, root.lockFile.appendingPathExtension("alias").path))
+                try FileIO.checked(link(root.lockFile.path(percentEncoded: false), root.lockFile.appendingPathExtension("alias").path(percentEncoded: false)))
                 #expect(throws: SystemFailure(EMLINK)) { try LifecycleLock(in: root) }
             }
         }

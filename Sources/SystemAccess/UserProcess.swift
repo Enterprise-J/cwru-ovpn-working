@@ -16,6 +16,14 @@ package enum UserProcess {
         source.activate()
     }
 
+    static func environment(for account: Account) -> [String: String] {
+        var environment = CommandRunner.environment
+        environment["HOME"] = directoryPath(account.home)
+        environment["USER"] = account.name
+        environment["LOGNAME"] = account.name
+        return environment
+    }
+
     package static func enterInterface(uid: uid_t?) throws {
         guard let uid else {
             guard getuid() != 0, getgid() != 0, geteuid() == getuid(), getegid() == getgid() else { throw SystemFailure(EPERM) }
@@ -27,11 +35,7 @@ package enum UserProcess {
         let executable = try Invoker.executablePath()
         let arguments = try CStringVector([executable, "ui"])
         defer { arguments.release() }
-        var environment = CommandRunner.environment
-        environment["HOME"] = account.home.path
-        environment["USER"] = account.name
-        environment["LOGNAME"] = account.name
-        let variables = try CStringVector(environment.map { "\($0.key)=\($0.value)" })
+        let variables = try CStringVector(environment(for: account).map { "\($0.key)=\($0.value)" })
         defer { variables.release() }
         try FileIO.checked(initgroups(account.name, Int32(bitPattern: account.gid)))
         try FileIO.checked(setgid(account.gid))

@@ -14,6 +14,14 @@ package struct Account: Sendable, Equatable {
     }
 }
 
+package func directoryPath(_ url: URL) -> String {
+    var bytes = url.path(percentEncoded: false).utf8[...]
+    while bytes.count > 1, bytes.last == 0x2F {
+        bytes = bytes.dropLast()
+    }
+    return String(decoding: bytes, as: UTF8.self)
+}
+
 package enum Invoker {
     package static var isPrivileged: Bool { geteuid() == 0 && getuid() == 0 }
 
@@ -73,16 +81,16 @@ package enum Invoker {
         var buffer = [CChar](repeating: 0, count: Int(size))
         guard _NSGetExecutablePath(&buffer, &size) == 0 else { throw AccessFailure("Could not determine the current executable path.") }
         let path = buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
-        return URL(filePath: path, directoryHint: .notDirectory).resolvingSymlinksInPath().standardizedFileURL.path
+        return URL(filePath: path, directoryHint: .notDirectory).resolvingSymlinksInPath().standardizedFileURL.path(percentEncoded: false)
     }
 
     package static func expand(_ path: String, home: URL) -> String {
         let bytes = path.utf8
         guard bytes.first == 126 else { return path }
         let suffix = bytes.dropFirst()
-        if suffix.isEmpty { return home.path }
+        if suffix.isEmpty { return directoryPath(home) }
         guard suffix.first == 47 else { return path }
-        let base = home.path
+        let base = directoryPath(home)
         return (base.utf8.elementsEqual("/".utf8) ? "" : base) + String(decoding: suffix, as: UTF8.self)
     }
 

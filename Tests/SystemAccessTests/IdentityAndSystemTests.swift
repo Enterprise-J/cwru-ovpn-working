@@ -10,11 +10,8 @@ struct IdentityAndSystemTests {
         let tuple = ["SUDO_USER": account.name, "SUDO_UID": String(account.uid), "SUDO_GID": String(account.gid)]
         #expect(try Invoker.current(privileged: true, environment: tuple) == account)
         let owner = Account(uid: account.uid, gid: account.gid, name: "user\u{212A}", home: account.home, shell: account.shell)
-        #expect {
-            try Invoker.validateSudoIdentity(owner, name: "userK", gid: owner.gid)
-        } throws: {
-            ($0 as? AccessFailure)?.message == "Refusing to use a mismatched sudo identity. SUDO_USER does not match the passwd entry for SUDO_UID."
-        }
+        let mismatch = #expect(throws: AccessFailure.self) { try Invoker.validateSudoIdentity(owner, name: "userK", gid: owner.gid) }
+        #expect(mismatch?.message == "Refusing to use a mismatched sudo identity. SUDO_USER does not match the passwd entry for SUDO_UID.")
         try Invoker.validateSudoIdentity(owner, name: "user\u{212A}", gid: owner.gid)
         let keys = Array(tuple.keys)
         for mask in 1..<7 {
@@ -35,7 +32,7 @@ struct IdentityAndSystemTests {
         var buffer = [CChar](repeating: 0, count: 65536)
         try buffer.withUnsafeMutableBufferPointer { bytes in
             try #require(getpwuid_r(account.uid, &record, bytes.baseAddress!, bytes.count, &match) == 0 && match != nil)
-            #expect(account.home.path == String(cString: record.pw_dir))
+            #expect(directoryPath(account.home) == String(cString: record.pw_dir))
             #expect(account.shell == String(cString: record.pw_shell))
         }
     }
@@ -45,10 +42,20 @@ struct IdentityAndSystemTests {
             ("~", "/Users/x", "/"), ("~/", "/Users/x/", "/"), ("~/a", "/Users/x/a", "/a"),
             ("~/\u{0301}", "/Users/x/\u{0301}", "/\u{0301}"), ("~a", "~a", "~a"), ("a/~", "a/~", "a/~"), ("/a", "/a", "/a")
         ] {
-            for (home, expected) in [("/Users/x", userResult), ("/", rootResult)] {
+            for (home, expected) in [("/Users/x", userResult), ("/Users/x///", userResult), ("/", rootResult)] {
                 let result = Invoker.expand(path, home: URL(filePath: home, directoryHint: .isDirectory))
                 #expect(result.utf8.elementsEqual(expected.utf8))
             }
+        }
+        let empty = URL(filePath: "", directoryHint: .isDirectory)
+        #expect(Invoker.expand("~", home: empty).utf8.elementsEqual(FileManager.default.currentDirectoryPath.utf8))
+    }
+
+    @Test func interfaceEnvironment() throws {
+        for (spelling, expected) in [("/Users/x///", "/Users/x"), ("/", "/")] {
+            let owner = Account(uid: 501, gid: 20, name: "x", home: URL(filePath: spelling, directoryHint: .isDirectory), shell: "/bin/sh")
+            let home = try #require(UserProcess.environment(for: owner)["HOME"])
+            #expect(home.utf8.elementsEqual(expected.utf8))
         }
     }
 

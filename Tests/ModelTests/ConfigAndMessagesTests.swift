@@ -19,15 +19,17 @@ struct ConfigAndMessagesTests {
         #expect(config.tunnelMode == .full && !config.preventSleep)
         #expect(config.webAuthSessionMode == .ephemeral)
         #expect(config.dnsBootstrapServers == ["::1", "1.2.3.4"])
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        #expect(try Data(contentsOf: root.appendingPathComponent("examples/cwru-ovpn.config.example.json")) == AppConfig.initialFileContents)
+        let root = URL(filePath: #filePath, directoryHint: .notDirectory).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        #expect(try Data(contentsOf: root.appending(path: "examples/cwru-ovpn.config.example.json", directoryHint: .notDirectory)) == AppConfig.initialFileContents)
         #expect(try AppConfig(data: AppConfig.initialFileContents).dnsBootstrapServers == ["1.1.1.1", "8.8.8.8"])
         #expect(try AppConfig(data: Data(("{}" + String(repeating: " ", count: 65_534)).utf8)) == .defaults)
         expectConfigurationFault(Data(repeating: 32, count: 65_535) + Data("{}".utf8), "Configuration exceeds 64 KiB.")
     }
 
     private func expectConfigurationFault(_ input: Data, _ text: String) {
-        #expect { try AppConfig(data: input) } throws: { Message($0).text == "Invalid configuration: " + text }
+        if let error = #expect(throws: (any Error).self, performing: { try AppConfig(data: input) }) {
+            #expect(Message(error).text == "Invalid configuration: " + text)
+        }
     }
 
     @Test func malformedJSON() throws {
@@ -79,11 +81,15 @@ struct ConfigAndMessagesTests {
         let overflow = try StrictJSON.encode(["dnsBootstrapServers": distinct + ["192.0.2.17"]])
         let countFault = "dnsBootstrapServers contains 17 entries. The maximum is 16."
         expectConfigurationFault(overflow, countFault)
-        #expect { try StrictJSON.decode(AppConfig.self, from: overflow) } throws: { Message($0).text == countFault }
+        if let error = #expect(throws: (any Error).self, performing: { try StrictJSON.decode(AppConfig.self, from: overflow) }) {
+            #expect(Message(error).text == countFault)
+        }
         let invalid = try StrictJSON.encode(["dnsBootstrapServers": ["::1", " ::1 ", "example.edu"]])
         let entryFault = "dnsBootstrapServers entry 3 is not an IP address."
         expectConfigurationFault(invalid, entryFault)
-        #expect { try StrictJSON.decode(AppConfig.self, from: invalid) } throws: { Message($0).text == entryFault }
+        if let error = #expect(throws: (any Error).self, performing: { try StrictJSON.decode(AppConfig.self, from: invalid) }) {
+            #expect(Message(error).text == entryFault)
+        }
     }
 
     private func decodedFrame<T: Codable>(_ value: T) throws -> T {

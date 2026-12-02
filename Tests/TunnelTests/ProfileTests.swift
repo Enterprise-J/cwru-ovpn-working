@@ -35,7 +35,7 @@ enum ChildCheck {
         let bundleFlag = try #require(args.firstIndex(of: "--test-bundle-path"))
         let bundle = args[bundleFlag + 1]
         let child = Process()
-        child.executableURL = URL(fileURLWithPath: args[0])
+        child.executableURL = URL(filePath: args[0], directoryHint: .notDirectory)
         child.arguments = arguments(test: test, bundle: bundle)
         var environment = ProcessInfo.processInfo.environment
         environment["CWRU_S5_CHILD"] = name

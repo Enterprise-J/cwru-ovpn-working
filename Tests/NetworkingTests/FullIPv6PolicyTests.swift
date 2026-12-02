@@ -28,7 +28,7 @@ struct FullIPv6PolicyTests {
                 let before = try f.journal
                 guard case .failed = await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) else { Issue.record("Unsupported uplink accepted"); return }
                 #expect(try f.journal == before)
-                #expect(f.system.snapshot.routes.count == 1 && !FileManager.default.fileExists(atPath: f.root.resolverDirectory.path))
+                #expect(f.system.snapshot.routes.count == 1 && !FileManager.default.fileExists(atPath: directoryPath(f.root.resolverDirectory)))
             }
         }
     }

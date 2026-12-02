@@ -116,7 +116,7 @@ struct EngineTests {
             #expect(!f.system.log.contains { if case .add = $0.operation { true } else { false } })
             try FileManager.default.removeItem(at: url)
             try old.write(to: url)
-            #expect(chmod(url.path, 0o600) == 0)
+            #expect(chmod(url.path(percentEncoded: false), 0o600) == 0)
             #expect(try await f.enforce(.split).transportAddresses.isEmpty)
             #expect(try f.journal.transportRoutes.isEmpty)
             _ = try await ready(f.engine.protectTransport("8.8.8.8"))
@@ -141,7 +141,7 @@ struct EngineTests {
             @Sendable func sample() throws -> Journal {
                 let j = try f.journal
                 var info = stat()
-                guard stat(path.path, &info) == 0 else { throw SystemFailure() }
+                guard stat(path.path(percentEncoded: false), &info) == 0 else { throw SystemFailure() }
                 versions.withLock { if $0.last?.0 != info.st_ino { $0.append((info.st_ino, j)) } }
                 return j
             }
@@ -315,7 +315,7 @@ struct EngineTests {
                     _ = try await engine.open(session: UUID(), owner: owner.uid, mode: .split)
                     Issue.record("Opened a session on an invalid physical network")
                 } catch let error as NetworkFailure { #expect(error.message == NetworkFailure.physical.message) }
-                #expect(!FileManager.default.fileExists(atPath: root.stateDirectory.appending(path: StateRoot.journalName).path))
+                #expect(!FileManager.default.fileExists(atPath: root.stateDirectory.appending(path: StateRoot.journalName).path(percentEncoded: false)))
             }
         }
     }
@@ -679,7 +679,7 @@ extension EngineTests {
                 var disk = old
                 if replacementVisible { disk.transportRoutes = [.init(address: other, gateway: "192.168.1.1", interface: "en0")] }
                 try JournalStore.write(disk, durable: true, in: f.root, holding: f.lock)
-                let descriptor = open(url.path, O_RDONLY)
+                let descriptor = open(url.path(percentEncoded: false), O_RDONLY)
                 guard descriptor != -1 else { throw SystemFailure() }
                 defer { close(descriptor) }
                 var previous = stat()
@@ -688,7 +688,7 @@ extension EngineTests {
                 f.system.record { point in
                     guard case .add = point.operation, !point.after else { return }
                     var info = stat()
-                    guard stat(url.path, &info) == 0 else { throw SystemFailure() }
+                    guard stat(url.path(percentEncoded: false), &info) == 0 else { throw SystemFailure() }
                     #expect(info.st_ino != inode)
                     #expect(try f.journal == old)
                 }
@@ -985,7 +985,7 @@ extension EngineTests {
                     await #expect(throws: NetworkFailure.self) { try await engine.open(session: UUID(), owner: owner.uid, mode: .split) }
                 }
                 try await engine.retire(keepingEmptyJournal: false)
-                #expect(!FileManager.default.fileExists(atPath: root.stateDirectory.path))
+                #expect(!FileManager.default.fileExists(atPath: directoryPath(root.stateDirectory)))
             }
         }
     }

@@ -35,7 +35,7 @@ package struct SystemJobLauncher: JobLaunching {
             try FileIO.withCleanup {
                 try AnchoredFileIO.writeOwnedRegularFileAtomically(job.definition(arguments: arguments), in: directory,
                                                                   name: name, owner: root.systemOwner)
-                try runner.run("/bin/launchctl", ["bootstrap", "system", root.stateDirectory.appending(path: name, directoryHint: .notDirectory).path],
+                try runner.run("/bin/launchctl", ["bootstrap", "system", root.stateDirectory.appending(path: name, directoryHint: .notDirectory).path(percentEncoded: false)],
                                until: deadline)
             } cleanup: {
                 try AnchoredFileIO.removeFileIfPresent(in: directory, name: name)

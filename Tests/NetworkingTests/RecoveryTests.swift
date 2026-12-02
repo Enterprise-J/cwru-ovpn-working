@@ -56,7 +56,7 @@ struct RecoveryTests {
                     f.stopTunnel()
                     #expect(await f.recover() == .restored(owner: f.owner.uid))
                     #expect(f.system.snapshot.routes == initial.routes && f.system.snapshot.configs == initial.configs)
-                    #expect(try FileManager.default.contentsOfDirectory(atPath: f.root.resolverDirectory.path) == ["printer.test"])
+                    #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(f.root.resolverDirectory)) == ["printer.test"])
                     #expect(try Data(contentsOf: f.root.resolverDirectory.appending(path: "printer.test")) == bytes)
                 }
             }
@@ -101,7 +101,7 @@ struct RecoveryTests {
             try JournalStore.write(j, durable: true, in: f.root, holding: f.lock)
             #expect(await f.recover() == .restored(owner: j.owner))
             #expect(!f.system.log.contains { $0.operation == .replace("gone", .dns) })
-            #expect(!FileManager.default.fileExists(atPath: f.root.userState(of: f.owner).path))
+            #expect(!FileManager.default.fileExists(atPath: directoryPath(f.root.userState(of: f.owner))))
         }
     }
 
@@ -154,7 +154,7 @@ struct RecoveryTests {
             #expect(f.system.snapshot.routes.contains(foreign))
             #expect(f.system.snapshot.routes.filter { $0.flags.contains(.reject) } == [foreign])
             #expect(f.system.snapshot.routes.contains { $0.destination == .ipv4(IPRoute.canonicalIPv4("8.8.8.8")!) })
-            #expect(try FileManager.default.contentsOfDirectory(atPath: f.root.resolverDirectory.path) == ["home.test"])
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(f.root.resolverDirectory)) == ["home.test"])
             guard case .absent = JournalStore.read(in: f.root) else { Issue.record("Journal survived sweep"); return }
         }
     }
@@ -290,11 +290,11 @@ extension RecoveryTests {
             #expect(throws: SystemFailure(ENOENT)) { try StatusStore.write(status, for: owner, in: root) }
             guard case .absent = StatusStore.read(for: owner, in: root) else { Issue.record("Missing state was visible"); return }
             StatusStore.remove(for: owner, in: root)
-            #expect(!FileManager.default.fileExists(atPath: dir.path))
+            #expect(!FileManager.default.fileExists(atPath: directoryPath(dir)))
             _ = try root.withUserState(of: owner, create: true) { _ in () }
             let tooBig = StatusProjection(session: status.session, phase: .connected, configFilePath: String(repeating: "a", count: 16384))
             #expect(throws: NetworkFailure.self) { try StatusStore.write(tooBig, for: owner, in: root) }
-            #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(dir)).isEmpty)
             try StatusStore.write(status, for: owner, in: root)
             let bytes = try Data(contentsOf: url)
             func invalid() {
@@ -303,13 +303,13 @@ extension RecoveryTests {
             try (bytes + Data(repeating: 32, count: 16385 - bytes.count)).write(to: url)
             invalid()
             try bytes.write(to: url)
-            #expect(chmod(url.path, 0o620) == 0)
+            #expect(chmod(url.path(percentEncoded: false), 0o620) == 0)
             invalid()
             try FileManager.default.removeItem(at: url)
-            #expect(mkfifo(url.path, 0o600) == 0)
+            #expect(mkfifo(url.path(percentEncoded: false), 0o600) == 0)
             invalid()
             try FileManager.default.removeItem(at: url)
-            #expect(symlink("missing", url.path) == 0)
+            #expect(symlink("missing", url.path(percentEncoded: false)) == 0)
             invalid()
         }
     }

@@ -48,7 +48,7 @@ package enum LocalSocket {
         guard lock.root == root else { throw SystemFailure(EPERM) }
         return try root.withStateDirectory(create: true) { directory in
             try AnchoredFileIO.removeFileIfPresent(in: directory, name: name)
-            return try addressed(root.stateDirectory.appending(path: name, directoryHint: .notDirectory).path) { address, length in
+            return try addressed(root.stateDirectory.appending(path: name, directoryHint: .notDirectory).path(percentEncoded: false)) { address, length in
                 try makeSocket { fd in
                     try FileIO.checked(bind(fd, address, length))
                     do { try FileIO.checked(Darwin.listen(fd, SOMAXCONN)) }
@@ -81,7 +81,7 @@ package enum LocalSocket {
     package static func connect(name: String, in root: StateRoot) throws -> Int32 {
         try AnchoredFileIO.validateComponent(name)
         return try root.withStateDirectory(create: false) { _ in
-            try addressed(root.stateDirectory.appending(path: name, directoryHint: .notDirectory).path) { address, length in
+            try addressed(root.stateDirectory.appending(path: name, directoryHint: .notDirectory).path(percentEncoded: false)) { address, length in
                 try makeSocket { fd in _ = try FileIO.checked(Darwin.connect(fd, address, length)) }
             }
         }

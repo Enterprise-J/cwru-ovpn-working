@@ -2,6 +2,7 @@ import Foundation
 import Model
 @testable import Networking
 import Synchronization
+import SystemAccess
 import TestSupport
 import Testing
 
@@ -10,7 +11,7 @@ struct SplitPolicyTests {
         try await withNetwork { f in
             let seen = Mutex(Set<String>()), firstPublished = Mutex(false)
             f.system.record { point in
-                if !FileManager.default.fileExists(atPath: f.root.resolverDirectory.path) {
+                if !FileManager.default.fileExists(atPath: directoryPath(f.root.resolverDirectory)) {
                     if case .lookup(let ip) = point.operation, point.after, CampusNetworkPolicy.fixedDNSServers.contains(ip),
                        f.system.snapshot.routes.contains(where: { $0.interface == f.tunnel.name && $0.destination == .ipv4(IPRoute.canonicalIPv4("129.22/16")!) }) {
                         seen.withLock { _ = $0.insert(ip) }
@@ -31,7 +32,7 @@ struct SplitPolicyTests {
             _ = try await f.enforce(.split)
             #expect(!f.system.snapshot.routes.contains { $0.destination == .ipv4(IPRoute.canonicalIPv4("8/8")!) })
             #expect(try files.status(of: "case.edu", expecting: files.contents(domain: "case.edu", nameServers: CampusNetworkPolicy.fixedDNSServers)) == .matching)
-            #expect(!FileManager.default.fileExists(atPath: f.root.resolverDirectory.appending(path: "old.test").path))
+            #expect(!FileManager.default.fileExists(atPath: f.root.resolverDirectory.appending(path: "old.test").path(percentEncoded: false)))
         }
     }
 
@@ -85,7 +86,7 @@ struct SplitPolicyTests {
                     guard case .ok = result else { Issue.record("Scoped competitor blocked split"); return }
                 } else {
                     guard case .failed = result else { Issue.record("Unsafe split was accepted"); return }
-                    #expect(!FileManager.default.fileExists(atPath: f.root.resolverDirectory.path))
+                    #expect(!FileManager.default.fileExists(atPath: directoryPath(f.root.resolverDirectory)))
                 }
                 #expect((f.system.snapshot.routes + f.system.snapshot.invalidIPv4 + f.system.snapshot.invalidIPv6).contains(entry))
             }

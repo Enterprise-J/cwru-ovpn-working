@@ -174,7 +174,9 @@ import Testing
         for text in [section + "nameserver[0", section + "port : x",
                      "DNS configuration\n" + String(repeating: "resolver #1\n", count: 257)] {
             let backend = DarwinNetwork(root: .system, runner: CommandRunner { _, _, _, _ in .init(termination: .exited(0), stdout: text) })
-            #expect { try backend.resolvers() } throws: { Message($0).text == "The system DNS configuration could not be parsed." }
+            if let error = #expect(throws: (any Error).self, performing: { try backend.resolvers() }) {
+                #expect(Message(error).text == "The system DNS configuration could not be parsed.")
+            }
         }
     }
 
@@ -410,7 +412,7 @@ import Testing
     }
 
     @Test func capturedDump() async throws {
-        let exists = FileManager.default.fileExists(atPath: fixture.path)
+        let exists = FileManager.default.fileExists(atPath: fixture.path(percentEncoded: false))
         if exists || geteuid() != 0 {
             let saved = try FixtureDump(Data(contentsOf: fixture))
             try saved.checkOutputAddresses()
@@ -504,7 +506,7 @@ import Testing
 
     @Test func tunnelRouteDelete() async throws {
         let root = geteuid() == 0
-        if !root || FileManager.default.fileExists(atPath: fixture.path) { try checkTunnelDeleteCondition() }
+        if !root || FileManager.default.fileExists(atPath: fixture.path(percentEncoded: false)) { try checkTunnelDeleteCondition() }
         guard root else { return }
         try await withTunnel { name in
             let peer = RouteDestination.ipv4(IPRoute.canonicalIPv4("198.51.100.1/32")!)

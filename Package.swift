@@ -7,12 +7,12 @@ import PackageDescription
 #endif
 
 let environment = ProcessInfo.processInfo.environment
-let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let repository = URL(filePath: #filePath, directoryHint: .notDirectory).deletingLastPathComponent()
 let deploymentTarget = environment["CWRU_OVPN_MACOS_DEPLOYMENT_TARGET"] ?? "26.0"
 let minimumSupportedMacOSMajor = 26
 
 func appIdentityVersion() -> String {
-    let source = repository.appendingPathComponent("Sources/Model/AppIdentity.swift")
+    let source = repository.appending(path: "Sources/Model/AppIdentity.swift", directoryHint: .notDirectory)
     guard let contents = try? String(contentsOf: source, encoding: .utf8) else { return "unknown" }
     var version = "unknown"
     contents.enumerateLines { line, stop in
@@ -33,7 +33,16 @@ guard major >= minimumSupportedMacOSMajor else {
     fatalError("cwru-ovpn \(appIdentityVersion()) supports macOS \(minimumSupportedMacOSMajor) or later.")
 }
 
-let parent = repository.deletingLastPathComponent().path
+func directoryPath(_ url: URL) -> String {
+    var bytes = url.path(percentEncoded: false).utf8[...]
+    while bytes.count > 1, bytes.last == 0x2F {
+        bytes = bytes.dropLast()
+    }
+    return String(decoding: bytes, as: UTF8.self)
+}
+
+let repositoryPath = directoryPath(repository)
+let parent = directoryPath(repository.deletingLastPathComponent())
 
 func locate(_ candidates: [String?], _ label: String) -> String {
     let paths = candidates.compactMap { $0 }
@@ -43,14 +52,14 @@ func locate(_ candidates: [String?], _ label: String) -> String {
     return path
 }
 
-let core = locate([environment["OPENVPN3_DIR"], repository.path + "/openvpn3", parent + "/openvpn3"], "OpenVPN 3")
-let markerFile = URL(fileURLWithPath: core + "/openvpn/tun/mac/client/tunsetup.hpp")
+let core = locate([environment["OPENVPN3_DIR"], repositoryPath + "/openvpn3", parent + "/openvpn3"], "OpenVPN 3")
+let markerFile = URL(filePath: core + "/openvpn/tun/mac/client/tunsetup.hpp", directoryHint: .notDirectory)
 let marker = Data("#define CWRU_OVPN_NATIVE_DNS_DISABLED 1".utf8)
 guard let header = try? Data(contentsOf: markerFile), header.split(separator: 10).contains(where: { $0.elementsEqual(marker) }) else {
     fatalError("Apply scripts/patches/openvpn3-cwru-policy.patch to the pinned OpenVPN 3 checkout.")
 }
-let asio = locate([environment["ASIO_DIR"], parent + "/asio", parent + "/asio/asio", repository.path + "/asio",
-                   repository.path + "/asio/asio"], "Asio")
+let asio = locate([environment["ASIO_DIR"], parent + "/asio", parent + "/asio/asio", repositoryPath + "/asio",
+                   repositoryPath + "/asio/asio"], "Asio")
 let asioHeaders = locate([asio + "/include", asio + "/asio/include"], "Asio headers")
 let prefix = environment["CWRU_OVPN_THIRD_PARTY_PREFIX"]
 let brew = [environment["HOMEBREW_PREFIX"], "/opt/homebrew"].compactMap { $0 }

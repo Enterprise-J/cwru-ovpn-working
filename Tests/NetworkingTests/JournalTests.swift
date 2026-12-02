@@ -62,12 +62,12 @@ struct JournalTests {
             do { try JournalStore.writeEncoded(over, durable: true, in: root, holding: lock); Issue.record("Accepted oversized encoding") }
             catch let e as NetworkFailure { #expect(e.message == NetworkFailure.capacity.message) }
             #expect(try Data(contentsOf: path) == before)
-            #expect(try FileManager.default.contentsOfDirectory(atPath: root.stateDirectory.path) == [StateRoot.journalName])
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(root.stateDirectory)) == [StateRoot.journalName])
             func refused(_ value: Journal) throws {
                 do { try write(value); Issue.record("Accepted oversized or invalid journal") }
                 catch let e as NetworkFailure { #expect(e.message == NetworkFailure.capacity.message) }
                 #expect(try Data(contentsOf: path) == before)
-                #expect(try FileManager.default.contentsOfDirectory(atPath: root.stateDirectory.path) == [StateRoot.journalName])
+                #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(root.stateDirectory)) == [StateRoot.journalName])
             }
             let mutations: [(inout Journal) -> Void] = [
                 { $0.physical = .init(interface: "en0", serviceID: String(repeating: "s", count: 257)) },
@@ -173,18 +173,18 @@ struct JournalTests {
             try Data([0xff]).write(to: root.stateDirectory.appending(path: ".journal.json.\(UUID()).tmp"))
             guard case .loaded(j, 0) = JournalStore.read(in: root) else { Issue.record("Stage changed journal selection"); return }
             func unreadable() { if case .unreadable = JournalStore.read(in: root) {} else { Issue.record("Accepted unsafe journal") } }
-            #expect(chmod(url.path, 0o620) == 0)
+            #expect(chmod(url.path(percentEncoded: false), 0o620) == 0)
             unreadable()
-            #expect(chmod(url.path, 0o600) == 0)
+            #expect(chmod(url.path(percentEncoded: false), 0o600) == 0)
             let other = FileOwner(uid: account.uid ^ 1, gid: account.gid)
             guard case .unreadable(SystemFailure(EPERM).message) = JournalStore.read(in: root, ownedBy: other) else {
                 Issue.record("Accepted a journal owned by a different UID"); return
             }
             try FileManager.default.removeItem(at: url)
-            #expect(mkfifo(url.path, 0o600) == 0)
+            #expect(mkfifo(url.path(percentEncoded: false), 0o600) == 0)
             unreadable()
             try FileManager.default.removeItem(at: url)
-            #expect(symlink("absent", url.path) == 0)
+            #expect(symlink("absent", url.path(percentEncoded: false)) == 0)
             unreadable()
         }
     }
