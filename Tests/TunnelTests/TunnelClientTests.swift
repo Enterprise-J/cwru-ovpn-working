@@ -333,17 +333,29 @@ struct TunnelClientTests {
     }
 
     @Test(CoreTest()) func unreachableRemote() async throws {
-        let log = EventLog()
-        let tunnel = TunnelClient(coreLogToStandardError: false, deliver: log.record)
+        let local = Fixtures.profile.replacingOccurrences(of: "192.0.2.1 1194 udp", with: "127.0.0.1 9 tcp")
+        let content = try OpenVPNProfile.prepare(Data((local + "\nserver-poll-timeout 1").utf8)).connectContent
         let loopback = if_nametoindex("lo0")
         try #require(loopback != 0)
-        tunnel.setPhysicalInterface(index: loopback)
-        let local = Fixtures.profile.replacingOccurrences(of: "192.0.2.1 1194 udp", with: "127.0.0.1 9 tcp")
-        try tunnel.start(instance: 3, profile: OpenVPNProfile.prepare(Data((local + "\nserver-poll-timeout 1").utf8)).connectContent,
-                         serverOverride: nil)
+        for cancel in [false, true] {
+            let log = EventLog(), tunnel = TunnelClient(coreLogToStandardError: false, deliver: log.record)
+            tunnel.setPhysicalInterface(index: loopback)
+            try tunnel.start(instance: 3, profile: content, serverOverride: nil)
+            if cancel {
+                let observation = Task { @MainActor in try await observeUnreachable(tunnel, log: log) }
+                observation.cancel()
+                await #expect(throws: CancellationError.self) { try await observation.value }
+                #expect(log.events.last.map { $0 == (3, .stopped) } == true)
+            } else {
+                try await observeUnreachable(tunnel, log: log)
+            }
+        }
+    }
+
+    private func observeUnreachable(_ tunnel: TunnelClient, log: EventLog) async throws {
         try await log.whileRunning(3, stop: { tunnel.stop(instance: 3) }) {
             var attempted = false, retried = false
-            for await (_, event) in log.stream {
+            events: for await (_, event) in log.stream {
                 switch event {
                 case .endpoint(let request, let address):
                     #expect(address == "127.0.0.1")
@@ -353,12 +365,13 @@ struct TunnelClientTests {
                     retried = true
                     tunnel.stop(instance: 3)
                 case .stopped:
-                    #expect(attempted && retried)
-                    #expect(log.events.filter { $0.1 == .stopped }.count == 1)
-                    return
+                    break events
                 default: break
                 }
             }
+            try Task.checkCancellation()
+            #expect(attempted && retried)
+            #expect(log.events.filter { $0 == (3, .stopped) }.count == 1)
         }
     }
 
@@ -386,21 +399,26 @@ struct TunnelClientTests {
         #expect(log.events.map(\.1) == [.info("first"), .info("marker"), .stopped])
     }
 
-    private func withParkedBorrower(_ client: TunnelClient, log: EventLog, content: String,
+    private struct BorrowRetired: Error {}
+
+    private func withParkedBorrower(_ client: TunnelClient, log: EventLog,
                                     body: () async throws -> Void) async throws {
-        try client.start(instance: 1, profile: content, serverOverride: nil)
         let release = DispatchSemaphore(value: 0)
         try await log.whileRunning(stop: { client.stop(instance: 1) }) {
-            await withCheckedContinuation { entered in
+            let borrowed = await withCheckedContinuation { entered in
                 DispatchQueue.global().async {
+                    var borrowed = false
                     client.withHandle(1) { pointer in
                         cwru_tunnel_stop(pointer)
-                        entered.resume()
+                        borrowed = true
+                        entered.resume(returning: true)
                         release.wait()
                         cwru_tunnel_resolve_endpoint(pointer, 1, true)
                     }
+                    if !borrowed { entered.resume(returning: false) }
                 }
             }
+            guard borrowed else { throw BorrowRetired() }
             defer { release.signal() }
             try await body()
         }
@@ -409,10 +427,26 @@ struct TunnelClientTests {
     @Test(CoreTest()) func retainedOperation() async throws {
         let log = EventLog()
         let client = TunnelClient(coreLogToStandardError: false, deliver: log.record)
-        try await withParkedBorrower(client, log: log, content: profile()) {
+        try client.start(instance: 1, profile: profile(), serverOverride: nil)
+        try await withParkedBorrower(client, log: log) {
             try await Task.sleep(for: .milliseconds(100))
             #expect(!log.events.contains { $0.1 == .stopped })
         }
+    }
+
+    @Test(CoreTest()) func borrowAfterRetirement() async throws {
+        let content = try profile(), log = EventLog()
+        let client = TunnelClient(coreLogToStandardError: false, deliver: log.record)
+        try client.start(instance: 1, profile: content + "\nfragment 1200", serverOverride: nil)
+        await log.untilStopped()
+        var calls = 0
+        await #expect(throws: BorrowRetired.self) {
+            try await withParkedBorrower(client, log: log) { calls += 1 }
+        }
+        #expect(calls == 0)
+        try client.start(instance: 2, profile: content, serverOverride: nil)
+        client.stop(instance: 2)
+        await log.untilStopped(2)
     }
 
     @Test(CoreTest()) func cancellationRetiresWorkers() async throws {
@@ -422,8 +456,9 @@ struct TunnelClientTests {
             withUnsafeCurrentTask { $0?.cancel() }
             try Task.checkCancellation()
         }
+        try client.start(instance: 1, profile: content, serverOverride: nil)
         let borrower = Task {
-            try await withParkedBorrower(client, log: log, content: content) { try cancel() }
+            try await withParkedBorrower(client, log: log) { try cancel() }
         }
         await #expect(throws: CancellationError.self) { try await borrower.value }
         #expect(log.events.last?.1 == .stopped)
@@ -537,7 +572,7 @@ struct TunnelClientTests {
     }
 
     private func connection(_ receiver: TunnelEventReceiver, _ fields: SnapshotText = .init(),
-                            addresses: Int = 1, search: Int = 1, serverDomains: Int = 0, lastServer: Bool = false) {
+                            addresses: Int = 1, search: Int = 1, serverDomains: Int = 0, lastServer: Bool = false, ipv4Only: Bool = false) {
         var raw = cwru_tunnel_connection_t()
         var server = cwru_tunnel_dns_server_t()
         raw.device_index = 9
@@ -552,7 +587,7 @@ struct TunnelClientTests {
                  fields.domain, fields.security, fields.transport, fields.sni]) { p in
             raw.device = p[0]
             raw.ipv4 = p[1]
-            raw.ipv6 = p[2]
+            raw.ipv6 = ipv4Only ? nil : p[2]
             raw.server_host = p[3]
             raw.server_ip = p[4]
             server.security = p[8]
@@ -588,7 +623,7 @@ struct TunnelClientTests {
         }
     }
 
-    @Test(CoreTest()) func snapshotAdmission() async throws {
+    @Test(CoreTest()) func snapshotAdmission() async {
         typealias Field = WritableKeyPath<SnapshotText, String>
         let identities: [(Field, String)] = [(\.device, "utunK"), (\.ipv4, "10.8.0"), (\.ipv6, "fe80::zz"),
                                              (\.host, "vpn..example"), (\.ip, "2001:db8::1")]
@@ -598,9 +633,9 @@ struct TunnelClientTests {
         let excess = TunnelEvent.rejected("The VPN server pushed more DNS settings than this client accepts.")
         let invalid = TunnelEvent.rejected("The VPN connection snapshot contains an invalid field.")
 
-        func events(_ text: SnapshotText, addresses: Int = 1, search: Int = 1, lastServer: Bool = false) async -> [TunnelEvent] {
+        func events(_ text: SnapshotText, addresses: Int = 1, search: Int = 1, lastServer: Bool = false, ipv4Only: Bool = false) async -> [TunnelEvent] {
             let log = EventLog(), receiver = log.receiver()
-            connection(receiver, text, addresses: addresses, search: search, serverDomains: 1, lastServer: lastServer)
+            connection(receiver, text, addresses: addresses, search: search, serverDomains: 1, lastServer: lastServer, ipv4Only: ipv4Only)
             Self.emit(CWRU_TUNNEL_INFO, info: "after", to: receiver)
             Self.emit(CWRU_TUNNEL_STOPPED, to: receiver)
             await log.untilStopped()
@@ -608,11 +643,16 @@ struct TunnelClientTests {
         }
 
         let accepted = await events(.init(), addresses: 16, search: 31)
-        guard case .connected(let snapshot) = try #require(accepted.first) else { Issue.record("Missing snapshot."); return }
+        guard case .connected(let snapshot)? = accepted.first else { Issue.record("Missing snapshot."); return }
         #expect(accepted.dropFirst().elementsEqual([after, .stopped]))
         #expect(snapshot.serverHost == "vpn.case.edu" && snapshot.dns.searchDomains == Array(repeating: "case.edu", count: 31))
         #expect(snapshot.dns.addresses == ["192.0.2.44"] && snapshot.name == "utun3")
         #expect(snapshot.dns.servers.first?.addresses.count == 16 && snapshot.dns.servers.first?.domains == ["case.edu"])
+
+        let ipv4Only = await events(.init(), ipv4Only: true)
+        guard case .connected(let v4)? = ipv4Only.first else { Issue.record("Missing IPv4 snapshot."); return }
+        #expect(v4.vpnIPv4 == "129.22.1.9" && v4.vpnIPv6 == nil)
+        #expect(ipv4Only.dropFirst().elementsEqual([after, .stopped]))
 
         var bounded: [(Field?, SnapshotText)] = [(nil, SnapshotText())]
         for (field, value) in identities {
@@ -636,6 +676,73 @@ struct TunnelClientTests {
                 #expect(await events(mixed) == [Self.overflow, .stopped])
             }
         }
+    }
+
+    private func budgetEvents(free: Int? = nil, send: (TunnelEventReceiver) -> Void) async -> [TunnelEvent] {
+        let log = EventLog(), receiver = log.receiver()
+        if let free {
+            let limit = Int(CWRU_TUNNEL_INFO_BYTES)
+            let full = String(repeating: "f", count: limit)
+            for _ in 0..<7 { Self.emit(CWRU_TUNNEL_INFO, info: full, to: receiver) }
+            Self.emit(CWRU_TUNNEL_INFO, info: String(repeating: "f", count: limit - free), to: receiver)
+        }
+        send(receiver)
+        Self.emit(CWRU_TUNNEL_STOPPED, to: receiver)
+        await log.untilStopped()
+        return log.events.dropFirst(free == nil ? 0 : 8).map(\.1)
+    }
+
+    @Test(CoreTest()) func discardedSnapshotBudget() async {
+        let invalid = TunnelEvent.rejected("The VPN connection snapshot contains an invalid field.")
+        let excess = TunnelEvent.rejected("The VPN server pushed more DNS settings than this client accepts.")
+        let long = String(repeating: "a", count: 1024)
+        func check(_ free: Int, _ expected: TunnelEvent, _ send: (TunnelEventReceiver) -> Void) async {
+            let events = await budgetEvents(free: free) { receiver in
+                send(receiver)
+                Self.emit(CWRU_TUNNEL_INFO, info: "after", to: receiver)
+            }
+            #expect(events == [expected, free == 0 ? Self.overflow : .info("after"), .stopped])
+        }
+        for free in [128, 0] {
+            for size in free == 0 ? [512] : [0, 512, 1024] {
+                await check(free, invalid) { connection($0, .init(device: "utunK", sni: String(repeating: "a", count: size))) }
+            }
+            await check(free, excess) { connection($0, .init(address: long), addresses: 17) }
+        }
+        await check(128, invalid) { connection($0, .init(device: "utunK", search: long), search: 32) }
+        await check(0, .localTransportFailure) { Self.emit(CWRU_TUNNEL_LOG, info: "ROUTE_GATEWAY_ERROR", to: $0) }
+    }
+
+    @Test(CoreTest()) func retainedSnapshotBudget() async {
+        func send(_ receiver: TunnelEventReceiver) {
+            connection(receiver, .init(search: "CASE.EDU.", sni: "dns.case.edu"), serverDomains: 1)
+        }
+        let clean = await budgetEvents(send: send)
+        guard case .connected(let snapshot)? = clean.first else { Issue.record("Missing budget snapshot."); return }
+        let identity = [snapshot.name, snapshot.serverHost, snapshot.serverIP] + [snapshot.vpnIPv4, snapshot.vpnIPv6].compactMap { $0 }
+        let dns = snapshot.dns.servers.flatMap { $0.addresses + $0.domains + [$0.security, $0.transport, $0.sni] }
+        let size = (identity + snapshot.dns.searchDomains + dns).reduce(0) { $0 + $1.utf8.count }
+        #expect(await budgetEvents(free: size, send: send) == [.connected(snapshot), .stopped])
+        #expect(await budgetEvents(free: size - 1, send: send) == [Self.overflow, .stopped])
+    }
+
+    @Test(CoreTest()) func retainedTextBudget() async {
+        for free in [64, 1] {
+            for size in [free, free + 1] {
+                let text = String(repeating: "a", count: size)
+                let kinds: [(cwru_tunnel_event_kind_t, TunnelEvent)] = [
+                    (CWRU_TUNNEL_INFO, .info(text)), (CWRU_TUNNEL_APP_CONTROL, .appControl(text)),
+                    (CWRU_TUNNEL_ENDPOINT, .endpoint(request: 0, address: text))
+                ]
+                for (kind, event) in kinds {
+                    let events = await budgetEvents(free: free) { Self.emit(kind, info: text, to: $0) }
+                    #expect(events == [size == free ? event : Self.overflow, .stopped])
+                }
+            }
+        }
+        let name = String(repeating: "A", count: 32), text = String(repeating: "i", count: 64)
+        let events = await budgetEvents(free: 64) { Self.emit(CWRU_TUNNEL_STATE, name: name, info: text, to: $0) }
+        #expect(events == [.state(.other, name: "\(event: name)", info: text, isError: false, isFatal: false), .stopped])
     }
 
     @Test(CoreTest()) func pushedDNSPolicy() async throws {

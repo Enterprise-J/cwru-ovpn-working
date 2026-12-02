@@ -223,17 +223,20 @@ private:
 
     void event(const api::Event &e) override
     {
-        if (has_nul(e.name) || has_nul(e.info))
-            emit({.kind = CWRU_TUNNEL_OVERFLOW});
-        else if (e.name == "CONNECTED") {
+        if (e.name == "CONNECTED") {
             DeviceRecord device;
             {
                 std::lock_guard lock(mutex_);
                 device = device_;
             }
             connected(device, connection_info(), [this](const cwru_tunnel_event_t &value) { emit(value); });
-        } else
-            emit({.kind = e.name == "INFO" ? CWRU_TUNNEL_INFO : CWRU_TUNNEL_STATE, .state = state_kind(e.name),
+            return;
+        }
+        const auto kind = e.name == "INFO" ? CWRU_TUNNEL_INFO : CWRU_TUNNEL_STATE;
+        if (has_nul(e.name) || has_nul(e.info))
+            emit({.kind = CWRU_TUNNEL_OVERFLOW});
+        else
+            emit({.kind = kind, .state = state_kind(e.name),
                   .name = e.name.c_str(), .info = e.info.c_str(), .is_error = e.error, .is_fatal = e.fatal});
     }
     void acc_event(const api::AppCustomControlMessageEvent &e) override

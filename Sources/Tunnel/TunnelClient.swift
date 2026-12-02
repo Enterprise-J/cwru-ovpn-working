@@ -132,7 +132,6 @@ final class TunnelEventReceiver: Sendable {
     }
 
     func receive(_ raw: cwru_tunnel_event_t) {
-        var reader = EventReader()
         let event: TunnelEvent?
         do {
             switch raw.kind {
@@ -148,20 +147,20 @@ final class TunnelEventReceiver: Sendable {
                 guard TransportLog.isLocalFailure(UnsafeBufferPointer(start: bytes, count: count)) else { return }
                 event = .localTransportFailure
             case CWRU_TUNNEL_CONNECTED:
-                event = .connected(try reader.snapshot(raw.connection!.pointee))
+                event = .connected(try EventReader.snapshot(raw.connection!.pointee))
             case CWRU_TUNNEL_STOPPED:
                 stopped(self)
                 return
             case CWRU_TUNNEL_OVERFLOW:
                 event = nil
             default:
-                let info = try reader.text(raw.info, limit: EventReader.infoLimit)
+                let info = try EventReader.text(raw.info, limit: EventReader.infoLimit)
                 switch raw.kind {
                 case CWRU_TUNNEL_ENDPOINT: event = .endpoint(request: raw.request, address: info)
                 case CWRU_TUNNEL_APP_CONTROL: event = .appControl(info)
                 case CWRU_TUNNEL_INFO: event = .info(info)
                 default:
-                    let name = try reader.text(raw.name, limit: 32)
+                    let name = try EventReader.text(raw.name, limit: 32)
                     event = .state(Self.state(raw.state), name: "\(event: name)", info: info, isError: raw.is_error, isFatal: raw.is_fatal)
                 }
             }
@@ -170,11 +169,11 @@ final class TunnelEventReceiver: Sendable {
         } catch {
             event = nil
         }
-        append(event, bytes: reader.bytes)
+        append(event)
     }
 
-    func append(_ event: TunnelEvent?, bytes: Int = 0) {
-        if buffer.withLock({ $0.append(event, bytes: bytes) }) {
+    func append(_ event: TunnelEvent?) {
+        if buffer.withLock({ $0.append(event) }) {
             DispatchQueue.main.async { [self] in
                 for pending in buffer.withLock({ $0.drain() }) { deliver(pending) }
             }
@@ -196,29 +195,26 @@ final class TunnelEventReceiver: Sendable {
     }
 }
 
-private struct EventReader {
+private enum EventReader {
     struct Overflow: Error {}
     static let infoLimit = Int(CWRU_TUNNEL_INFO_BYTES)
-    var bytes = 0
 
-    mutating func text(_ pointer: UnsafePointer<CChar>?, limit: Int = 1024) throws -> String {
+    static func text(_ pointer: UnsafePointer<CChar>?, limit: Int = 1024) throws -> String {
         guard let pointer else { return "" }
         let size = strnlen(pointer, limit + 1)
         guard size <= limit else { throw Overflow() }
         let value = String(decoding: UnsafeRawBufferPointer(start: pointer, count: size), as: UTF8.self)
-        let count = value.utf8.count
-        guard count <= limit else { throw Overflow() }
-        bytes += count
+        guard value.utf8.count <= limit else { throw Overflow() }
         return value
     }
 
-    mutating func domains(_ array: UnsafePointer<UnsafePointer<CChar>?>?, _ count: Int) throws -> [String] {
+    static func domains(_ array: UnsafePointer<UnsafePointer<CChar>?>?, _ count: Int) throws -> [String] {
         try UnsafeBufferPointer(start: array, count: count).map { pointer in
             try NetworkValidation.normalizedDomain(text(pointer))
         }
     }
 
-    mutating func snapshot(_ raw: cwru_tunnel_connection_t) throws -> TunnelSnapshot {
+    static func snapshot(_ raw: cwru_tunnel_connection_t) throws -> TunnelSnapshot {
         let excess = TunnelFailure("The VPN server pushed more DNS settings than this client accepts.")
         var remainingAddresses = 16, remainingDomains = 32
         guard raw.search_domain_count <= remainingDomains else { throw excess }

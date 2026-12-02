@@ -55,6 +55,16 @@ static void text_cases(api::OpenVPNClient &client, Capture &capture)
     check(capture.only(CWRU_TUNNEL_APP_CONTROL) && capture.info == "p:" + payload, "exact app-control limit");
     client.acc_event({"p", payload + "b"});
     check(capture.only(CWRU_TUNNEL_OVERFLOW), "one byte over app-control limit");
+    client.event({.name = "CONNECTED", .info = nul});
+    check(capture.only(CWRU_TUNNEL_CONNECTED), "unexported CONNECTED info");
+    client.event({.error = true, .fatal = true, .name = "CONNECTED", .info = "clean"});
+    check(capture.only(CWRU_TUNNEL_CONNECTED), "CONNECTED flags");
+    for (const auto &name : {std::string("CONNECTED\0", 10), std::string("INFO\0", 5), nul}) {
+        client.event({.name = name, .info = "clean"});
+        check(capture.only(CWRU_TUNNEL_OVERFLOW), "NUL in exported name");
+    }
+    client.event({.name = "RECONNECTING", .info = nul});
+    check(capture.only(CWRU_TUNNEL_OVERFLOW), "NUL state info");
     client.event({.name = "INFO", .info = nul});
     check(capture.only(CWRU_TUNNEL_OVERFLOW), "NUL info");
     client.event({.name = "INFO", .info = "ab"});
@@ -120,10 +130,23 @@ static void snapshot_cases()
         });
         check(events == 1, "one snapshot");
     }
-    info.dnsOptions.servers[4].domains.emplace_back(std::string("a\0b", 3));
+    const std::string nul("a\0b", 3);
+    auto &server = info.dnsOptions.servers[4];
+    server.domains.emplace_back("case.edu");
+    info.dnsOptions.search_domains.emplace_back("case.edu");
     Capture capture;
-    connected(device, info, [&](const cwru_tunnel_event_t &e) { Capture::receive(&capture, &e); });
-    check(capture.only(CWRU_TUNNEL_OVERFLOW), "NUL DNS domain");
+    auto compose = [&] { connected(device, info, [&](const cwru_tunnel_event_t &e) { Capture::receive(&capture, &e); }); };
+    for (auto field : {&device.name, &info.serverHost, &info.serverIp, &server.addresses[0].address,
+                       &server.domains[0].domain, &server.sni, &info.dnsOptions.search_domains[0].domain}) {
+        const auto clean = *field;
+        *field = nul;
+        compose();
+        check(capture.only(CWRU_TUNNEL_OVERFLOW), "NUL in exported snapshot field");
+        *field = clean;
+    }
+    info.user = info.vpnIp4 = nul;
+    compose();
+    check(capture.only(CWRU_TUNNEL_CONNECTED), "unexported connection strings");
 }
 
 int main()

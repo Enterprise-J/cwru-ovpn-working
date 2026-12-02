@@ -49,20 +49,30 @@ package enum OpenVPNProfile {
         guard let content = String(validating: data, as: UTF8.self) else {
             throw TunnelFailure("OpenVPN 3 could not parse the profile: the profile is not UTF-8 text.")
         }
-        let remote = try inspect(content, connection: false)
+        let remote = try decide(enumerate(content))
         let filtered = filters + content
         try checkEligibility(filtered)
         return PreparedProfile(connectContent: filtered, firstRemoteHost: remote)
     }
 
-    private static func inspect(_ content: String, connection: Bool) throws -> String? {
+    private static func enumerate(_ content: String) throws -> [(Option, Bool)] {
+        var result: [(Option, Bool)] = []
+        for option in try options(content, connection: false) {
+            if case .connection(let body) = option {
+                for nested in try options(body, connection: true) { result.append((nested, true)) }
+            } else {
+                result.append((option, false))
+            }
+        }
+        return result
+    }
+
+    private static func decide(_ entries: [(Option, Bool)]) throws -> String? {
         var directRemote: String?, blockRemote: String?
         let unsupported = TunnelFailure("OpenVPN profile directive is not supported by cwru-ovpn.")
-        for option in try options(content, connection: connection) {
+        for (option, connection) in entries {
             switch option {
-            case .connection(let body):
-                let remote = try inspect(body, connection: true)
-                if blockRemote == nil { blockRemote = remote }
+            case .connection: throw unsupported
             case .metadata(let key):
                 guard metadata.contains(key) else { throw unsupported }
             case .block(let name):
@@ -83,7 +93,9 @@ package enum OpenVPNProfile {
                     guard values.isEmpty else { throw refused("auth-user-pass") }
                 case "remote":
                     guard let host = values.first, let admitted = admittedHost(host) else { throw refused("remote") }
-                    if directRemote == nil { directRemote = admitted }
+                    if connection {
+                        if blockRemote == nil { blockRemote = admitted }
+                    } else if directRemote == nil { directRemote = admitted }
                 default:
                     guard directives.contains(name) else { throw unsupported }
                 }

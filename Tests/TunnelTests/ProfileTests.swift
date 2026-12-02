@@ -18,12 +18,12 @@ enum ChildCheck {
         ["--test-bundle-path", bundle, "--filter", test, bundle, "--testing-library", "swift-testing"]
     }
 
-    static func selected(test: String, modes: [String]) -> String? {
+    static func selected(test: String, modes: [String]) -> (mode: String, bundle: String)? {
         let args = ProcessInfo.processInfo.arguments
         guard args.count > 2, args[0].hasSuffix("/swiftpm-testing-helper"),
               args.dropFirst().elementsEqual(arguments(test: test, bundle: args[2])),
               let mode = ProcessInfo.processInfo.environment["CWRU_S5_CHILD"], modes.contains(mode) else { return nil }
-        return mode
+        return (mode, args[2])
     }
 
     static func completed(_ name: String) throws {
@@ -142,7 +142,7 @@ struct ProfileTests {
         }
     }
 
-    @Test(CoreTest()) func inputBytes() throws {
+    @Test(CoreTest()) func inputBytes() {
         let valid = Data(Fixtures.profile.utf8)
         let nul: Message = "OpenVPN 3 could not parse the profile: the profile contains a NUL byte."
         #expect(failure(valid + [0]) == nul)
@@ -167,6 +167,22 @@ struct ProfileTests {
         #expect(failure(oversized) == "The profile could not be parsed.")
     }
 
+    @Test(CoreTest()) func enumerationPrecedesDecision() {
+        let remote = "remote vpn..example 1194 udp", unknown = "unknown-fixture-marker v"
+        func block(_ text: String) -> String { "<connection>\n" + text + "\n</connection>" }
+        let bad = block("remote 192.0.2.9 1194 udp\n<ca>")
+        let inner = "<connection>\nremote 192.0.2.9 1194 udp"
+        let nested = [block(inner + "\n</connection>"), block(inner), block(block("")), "<connection>\n<connection>"]
+        let cases = [[bad], [remote, bad], [bad, remote], [unknown, bad], [bad, unknown],
+                     [block(remote), bad], [bad, block(remote)], [remote, "<connection>"]]
+        for lines in cases + nested.flatMap({ [[$0], [remote, $0], [$0, remote]] }) {
+            let text = ([Fixtures.profile] + lines).joined(separator: "\n")
+            #expect(failure(Data(text.utf8)) == "The profile could not be parsed.", "\(lines)")
+        }
+        #expect(failure(Data((Fixtures.profile + "\nauth-user-pass\n" + remote).utf8)) ==
+                "OpenVPN profile directive 'remote' is not supported by cwru-ovpn.")
+    }
+
     @Test(CoreTest()) func eligibility() {
         let cases: [(String, Message)] = [
             (Fixtures.profile + "\nauth-user-pass", "OpenVPN 3 could not parse the profile: Only autologin certificate profiles are supported."),
@@ -181,15 +197,13 @@ struct ProfileTests {
     @Test(CoreTest()) func opensslConfiguration() throws {
         let configuration = Data("invalid configuration without an equals sign\n".utf8)
         let test = "ProfileTests/opensslConfiguration", modes = ["explicit", "eligibility", "create"]
-        guard let mode = ChildCheck.selected(test: test, modes: modes) else {
+        guard let (mode, path) = ChildCheck.selected(test: test, modes: modes) else {
             for name in modes {
                 try ChildCheck.run(name, test: test, configuration: configuration)
             }
             return
         }
-        let args = ProcessInfo.processInfo.arguments
-        let flag = try #require(args.firstIndex(of: "--test-bundle-path"))
-        let bundle = try #require(dlopen(args[flag + 1], RTLD_NOLOAD | RTLD_LAZY))
+        let bundle = try #require(dlopen(path, RTLD_NOLOAD | RTLD_LAZY))
         defer { dlclose(bundle) }
         let symbol = try #require(dlsym(bundle, "OPENSSL_init_ssl"))
         let initialize = unsafeBitCast(symbol, to: (@convention(c) (UInt64, OpaquePointer?) -> Int32).self)

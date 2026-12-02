@@ -10,6 +10,25 @@ package enum TunnelEvent: Sendable, Equatable {
     case info(String), appControl(String)
     case endpoint(request: UInt64, address: String)
     case connected(TunnelSnapshot), rejected(Message), stopped
+
+    var charge: Int {
+        switch self {
+        case .state(_, _, let text, _, _), .info(let text), .appControl(let text), .endpoint(_, let text):
+            return text.utf8.count
+        case .connected(let snapshot):
+            var total = snapshot.name.utf8.count + snapshot.serverHost.utf8.count + snapshot.serverIP.utf8.count
+            total += (snapshot.vpnIPv4?.utf8.count ?? 0) + (snapshot.vpnIPv6?.utf8.count ?? 0)
+            for domain in snapshot.dns.searchDomains { total += domain.utf8.count }
+            for server in snapshot.dns.servers {
+                for address in server.addresses { total += address.utf8.count }
+                for domain in server.domains { total += domain.utf8.count }
+                total += server.security.utf8.count + server.transport.utf8.count + server.sni.utf8.count
+            }
+            return total
+        case .rejected, .localTransportFailure, .stopped:
+            return 0
+        }
+    }
 }
 
 package protocol TunnelControlling: Sendable {
@@ -30,13 +49,16 @@ struct TunnelEventBuffer {
     private var bytes = 0
     private var overflow = false
 
-    mutating func append(_ event: TunnelEvent?, bytes count: Int) -> Bool {
+    mutating func append(_ event: TunnelEvent?) -> Bool {
         let schedule = events.isEmpty
         if !overflow {
-            if let event, events.count < 256, count <= 8 * 1024 * 1024 - bytes {
-                events.append(event)
-                bytes += count
-                return schedule
+            if let event, events.count < 256 {
+                let charge = event.charge
+                if charge <= 8 * 1024 * 1024 - bytes {
+                    events.append(event)
+                    bytes += charge
+                    return schedule
+                }
             }
             overflow = true
             events.append(.state(.other, name: "EVENT_OVERFLOW",
