@@ -17,33 +17,40 @@ package struct DarwinNetwork: SystemNetwork {
     package func add(_ route: RouteSpec) throws { try RouteSocket.mutate(route, deleting: false) }
     package func delete(_ route: RouteSpec) throws { try RouteSocket.mutate(route, deleting: true) }
 
+    static func ipv4Address(_ sa: UnsafePointer<sockaddr>, mask: UnsafePointer<sockaddr>) throws -> (UInt32, Int) {
+        let size = MemoryLayout<sockaddr_in>.size
+        guard sa.pointee.sa_len >= size, mask.pointee.sa_len <= size else { throw RouteSocket.malformed }
+        let bytes = UnsafeRawBufferPointer(start: mask, count: Int(mask.pointee.sa_len))
+        let start = MemoryLayout<sockaddr_in>.offset(of: \.sin_addr)!
+        guard let prefix = RouteSocket.prefix(bytes.dropFirst(start).prefix(MemoryLayout<in_addr>.size)) else { throw RouteSocket.malformed }
+        let ip = UnsafeRawPointer(sa).loadUnaligned(as: sockaddr_in.self).sin_addr.s_addr
+        return (UInt32(bigEndian: ip), prefix)
+    }
+
     package func interfaces() throws -> [InterfaceInfo] {
         struct Addresses {
+            var index: UInt16?
             var ipv4 = [(address: UInt32, prefixLength: Int)](), hasIPv6 = false
         }
         var addresses = [[UInt8]: Addresses]()
         try RouteSocket.forEachInterface { item in
+            guard let sa = item.ifa_addr else { return }
             guard let text = String(validatingCString: item.ifa_name) else { throw SystemFailure(EILSEQ) }
             let name = Array(text.utf8)
-            var info = addresses[name, default: Addresses()]
-            if let sa = item.ifa_addr {
-                switch Int32(sa.pointee.sa_family) {
-                case AF_INET:
-                    guard let mask = item.ifa_netmask else { throw RouteSocket.malformed }
-                    let bits = UnsafeRawPointer(mask).loadUnaligned(as: sockaddr_in.self).sin_addr.s_addr
-                    guard let prefix = withUnsafeBytes(of: bits, RouteSocket.prefix) else { throw RouteSocket.malformed }
-                    let ip = UnsafeRawPointer(sa).loadUnaligned(as: sockaddr_in.self).sin_addr.s_addr
-                    info.ipv4.append((UInt32(bigEndian: ip), prefix))
-                case AF_INET6: info.hasIPv6 = true
-                default: break
-                }
+            switch Int32(sa.pointee.sa_family) {
+            case AF_LINK:
+                let bytes = UnsafeRawBufferPointer(start: sa, count: Int(sa.pointee.sa_len))
+                addresses[name, default: Addresses()].index = try RouteSocket.linkHeader(bytes).sdl_index
+            case AF_INET:
+                guard let mask = item.ifa_netmask else { throw RouteSocket.malformed }
+                addresses[name, default: Addresses()].ipv4.append(try Self.ipv4Address(sa, mask: mask))
+            case AF_INET6: addresses[name, default: Addresses()].hasIPv6 = true
+            default: break
             }
-            addresses[name] = info
         }
-        return try addresses.map { bytes, info in
-            let name = String(decoding: bytes, as: UTF8.self)
-            let index = try RouteSocket.index(name)
-            return .init(name: name, index: index, ipv4: info.ipv4, hasIPv6: info.hasIPv6)
+        return addresses.compactMap { bytes, info in
+            guard let index = info.index else { return nil }
+            return .init(name: String(decoding: bytes, as: UTF8.self), index: UInt32(index), ipv4: info.ipv4, hasIPv6: info.hasIPv6)
         }
     }
 

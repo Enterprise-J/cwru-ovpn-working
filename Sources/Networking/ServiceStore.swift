@@ -19,37 +19,38 @@ struct ServiceStore {
         return store
     }
 
-    private var globalIPv4: CFString {
-        SCDynamicStoreKeyCreateNetworkGlobalEntity(nil, kSCDynamicStoreDomainState, kSCEntNetIPv4)
-    }
+    private static let globalIPv4 = SCDynamicStoreKeyCreateNetworkGlobalEntity(nil, kSCDynamicStoreDomainState, kSCEntNetIPv4) as String
 
     func primaryInterface() throws -> String? {
-        guard let value = SCDynamicStoreCopyValue(try store(), globalIPv4) else {
+        guard let value = SCDynamicStoreCopyValue(try store(), Self.globalIPv4 as CFString) else {
             guard SCError() == kSCStatusNoKey else { throw failure() }
             return nil
         }
-        guard let fields = value as? [String: Any] else { throw failure() }
+        guard let fields = value as? [String: Any] else { throw SystemFailure(EINVAL) }
         return fields[kSCDynamicStorePropNetPrimaryInterface as String] as? String
     }
 
     func activeService(on interface: String) throws -> PhysicalService? {
         guard let set = SCNetworkSetCopyCurrent(try preferences()),
-              let services = SCNetworkSetCopyServices(set) as? [SCNetworkService] else { throw failure() }
-        let global = globalIPv4 as String
-        guard let snapshot = SCDynamicStoreCopyMultiple(try store(), [global] as CFArray, ["State:/Network/Service/[^/]+/IPv4"] as CFArray)
+              let items = SCNetworkSetCopyServices(set) else { throw failure() }
+        guard let services = items as? [SCNetworkService] else { throw SystemFailure(EINVAL) }
+        guard let snapshot = SCDynamicStoreCopyMultiple(try store(), [Self.globalIPv4] as CFArray, ["State:/Network/Service/[^/]+/IPv4"] as CFArray)
         else { throw failure() }
+        return try activeService(on: interface, services: services, snapshot: snapshot)
+    }
+
+    func activeService(on interface: String, services: [SCNetworkService], snapshot: CFDictionary) throws -> PhysicalService? {
         var state = [[UInt8]: [String: Any]]()
         for (key, value) in snapshot as NSDictionary {
-            guard let key = key as? String, let fields = value as? [String: Any] else { throw failure() }
+            guard let key = key as? String, let fields = value as? [String: Any] else { throw SystemFailure(EINVAL) }
             state[Array(key.utf8)] = fields
         }
-        let primary = state[Array(global.utf8)]?[kSCDynamicStorePropNetPrimaryService as String] as? String
+        let primary = state[Array(Self.globalIPv4.utf8)]?[kSCDynamicStorePropNetPrimaryService as String] as? String
         var candidates = [(String, SCNetworkService)]()
         for service in services where SCNetworkServiceGetEnabled(service) {
-            guard let id = SCNetworkServiceGetServiceID(service) as String? else { throw failure() }
-            guard let active = state[Array("State:/Network/Service/\(id)/IPv4".utf8)],
+            guard let id = SCNetworkServiceGetServiceID(service) as String?, let link = SCNetworkServiceGetInterface(service),
+                  let active = state[Array("State:/Network/Service/\(id)/IPv4".utf8)],
                   let addresses = active[kSCPropNetIPv4Addresses as String] as? [String], !addresses.isEmpty else { continue }
-            guard let link = SCNetworkServiceGetInterface(service) else { throw failure() }
             let name = active[kSCPropInterfaceName as String] as? String ?? SCNetworkInterfaceGetBSDName(link) as String?
             if name?.utf8.elementsEqual(interface.utf8) == true { candidates.append((id, service)) }
         }
@@ -83,7 +84,8 @@ struct ServiceStore {
             return (Self.servers(option(6)), Self.searchList(option(119)) + Self.domain(option(15)))
         }
         let key = SCDynamicStoreKeyCreateNetworkServiceEntity(nil, kSCDynamicStoreDomainState, serviceID as CFString, kSCEntNetDNS) as String
-        guard let values = SCDynamicStoreCopyMultiple(store, [key] as CFArray, nil) as? [String: [String: Any]] else { throw failure() }
+        guard let snapshot = SCDynamicStoreCopyMultiple(store, [key] as CFArray, nil) else { throw failure() }
+        guard let values = snapshot as? [String: [String: Any]] else { throw SystemFailure(EINVAL) }
         return try (list(kSCPropNetDNSServerAddresses, in: values[key]), list(kSCPropNetDNSSearchDomains, in: values[key]))
     }
 
@@ -140,17 +142,16 @@ struct ServiceStore {
         return names
     }
 
-    private func read(_ service: SCNetworkService, _ kind: ServiceProtocol) throws -> ProtocolConfiguration {
+    func read(_ service: SCNetworkService, _ kind: ServiceProtocol) throws -> ProtocolConfiguration {
         guard let proto = SCNetworkServiceCopyProtocol(service, kind.rawValue as CFString) else {
             guard SCError() == kSCStatusNoKey else { throw failure() }
             return try .init(enabled: nil, fields: nil)
         }
-        let fields = SCNetworkProtocolGetConfiguration(proto)
-        if fields == nil {
-            let code = SCError()
-            guard code == kSCStatusOK || code == kSCStatusNoKey else { throw failure(code) }
+        let fields = try SCNetworkProtocolGetConfiguration(proto).map { value in
+            guard let fields = value as? [String: Any] else { throw SystemFailure(EINVAL) }
+            return fields
         }
-        return try .init(enabled: SCNetworkProtocolGetEnabled(proto), fields: fields as? [String: Any])
+        return try .init(enabled: SCNetworkProtocolGetEnabled(proto), fields: fields)
     }
 
     func configuration(serviceID: String, kind: ServiceProtocol) throws -> ProtocolConfiguration? {
@@ -161,20 +162,30 @@ struct ServiceStore {
         return try read(service, kind)
     }
 
-    func replace(serviceID: String, kind: ServiceProtocol, expected: ProtocolConfiguration, desired: ProtocolConfiguration) throws {
-        let prefs = try preferences()
-        let deadline = ContinuousClock.now + .seconds(2)
-        while !SCPreferencesLock(prefs, false) {
+    func withPreferencesLock(now: () -> ContinuousClock.Instant = { .now }, acquire: () -> Bool,
+                             release: () throws -> Void, operation: () throws -> Void) throws {
+        let deadline = now() + .seconds(2)
+        while !acquire() {
             let code = SCError()
-            guard code == kSCStatusPrefsBusy, ContinuousClock.now < deadline else { throw failure(code) }
-            let next = min(ContinuousClock.now + .milliseconds(50), deadline)
-            while ContinuousClock.now < next {
-                let ms = ContinuousClock.now.duration(to: next) / .milliseconds(1)
+            guard code == kSCStatusPrefsBusy, now() < deadline else { throw failure(code) }
+            let next = min(now() + .milliseconds(50), deadline)
+            while now() < next {
+                let ms = now().duration(to: next) / .milliseconds(1)
                 if poll(nil, 0, Int32(max(0, ms.rounded(.up)))) < 0 && errno != EINTR { throw SystemFailure() }
             }
-            guard ContinuousClock.now < deadline else { throw failure(code) }
+            guard now() < deadline else { throw failure(code) }
         }
         try FileIO.withCleanup {
+            guard now() < deadline else { throw SystemFailure(ETIMEDOUT) }
+            try operation()
+        } cleanup: { try release() }
+    }
+
+    func replace(serviceID: String, kind: ServiceProtocol, expected: ProtocolConfiguration, desired: ProtocolConfiguration) throws {
+        let prefs = try preferences()
+        try withPreferencesLock(acquire: { SCPreferencesLock(prefs, false) }, release: {
+            guard SCPreferencesUnlock(prefs) else { throw failure() }
+        }) {
             SCPreferencesSynchronize(prefs)
             guard let service = SCNetworkServiceCopy(prefs, serviceID as CFString) else { throw failure() }
             let live = try read(service, kind)
@@ -195,8 +206,6 @@ struct ServiceStore {
             guard SCPreferencesApplyChanges(prefs) else { throw failure() }
             guard let saved = try configuration(serviceID: serviceID, kind: kind), saved.enabled == merged.enabled,
                   try saved.fields() as NSDictionary? == fields else { throw NetworkFailure.conflict }
-        } cleanup: {
-            guard SCPreferencesUnlock(prefs) else { throw failure() }
         }
     }
 

@@ -35,6 +35,30 @@ struct SplitPolicyTests {
         }
     }
 
+    @Test func removesKernelPeerAndBlockingTunnelRoute() async throws {
+        try await withNetwork { f in
+            let name = f.tunnel.name
+            let peer = RouteEntry(destination: .ipv4(IPRoute.canonicalIPv4("198.51.100.1/32")!), gateway: .address("198.51.100.2"),
+                                  flags: [.host], interface: name)
+            let reject = RouteEntry(destination: .ipv4(IPRoute.canonicalIPv4("203.0.113.0/24")!), gateway: .interface(f.tunnel.index),
+                                    flags: [.isStatic, .reject], interface: name)
+            f.system.edit { $0.routes.append(contentsOf: [peer, reject]) }
+            guard case .ok = await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) else {
+                Issue.record("Split enforcement failed to remove the tunnel routes")
+                return
+            }
+            let deletes = f.system.log.compactMap { point -> RouteSpec? in
+                guard !point.after, case .delete(let route) = point.operation else { return nil }
+                return route
+            }
+            for entry in [peer, reject] {
+                let spec = RouteSpec(destination: entry.destination, target: .interface(name), scopedTo: nil)
+                #expect(!f.system.snapshot.routes.contains { $0.occupies(spec) })
+                #expect(deletes.filter { $0.destination == entry.destination } == [spec])
+            }
+        }
+    }
+
     @Test func competitorsAndRefusals() async throws {
         for scenario in ["scoped", "override", "blocked", "mask-on-tunnel", "mask-off-tunnel", "DNS"] {
             try await withNetwork { f in

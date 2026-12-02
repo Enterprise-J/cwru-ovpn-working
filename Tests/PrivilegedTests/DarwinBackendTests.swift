@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Model
 import SystemAccess
+import SystemConfiguration
 import Testing
 @testable import Networking
 
@@ -13,14 +14,18 @@ import Testing
         ip.sin_len = UInt8(MemoryLayout.size(ofValue: ip))
         ip.sin_family = UInt8(AF_INET)
         let address = withUnsafeBytes(of: ip) { Data($0) }
-        func decode(destination: Data, mask: Data) throws -> [RouteEntry] {
+        func record(destination: Data, mask: Data, clone: Bool = false) -> Data {
             let parts = destination + address + mask
             var header = rt_msghdr2()
             header.rtm_version = UInt8(RTM_VERSION)
             header.rtm_msglen = UInt16(MemoryLayout.size(ofValue: header) + parts.count)
             header.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK
-            let bytes = withUnsafeBytes(of: header) { Data($0) } + parts
-            return try RouteSocket.decode(bytes, family: AF_INET) { _ in "lo0" }
+            header.rtm_flags = clone ? RTF_WASCLONED : 0
+            header.rtm_parentflags = clone ? RTF_PRCLONING : 0
+            return withUnsafeBytes(of: header) { Data($0) } + parts
+        }
+        func decode(destination: Data, mask: Data) throws -> [RouteEntry] {
+            try RouteSocket.decode(record(destination: destination, mask: mask), family: AF_INET) { _ in "lo0" }
         }
         let zeroMask = Data(repeating: 0, count: 4)
         #expect(try decode(destination: address, mask: zeroMask).first?.destination == .ipv4(IPRoute.canonicalIPv4("0/0")!))
@@ -32,6 +37,117 @@ import Testing
         var longMask = address + zeroMask
         longMask[0] = UInt8(longMask.count)
         #expect(throws: NetworkFailure.self) { try decode(destination: address, mask: longMask) }
+        func missingName(_ bytes: Data) throws -> [RouteEntry] {
+            try RouteSocket.decode(bytes, family: AF_INET) { _ in throw SystemFailure(ENXIO) }
+        }
+        #expect(try missingName(record(destination: address, mask: zeroMask, clone: true)).isEmpty)
+        #expect(throws: NetworkFailure.self) { try missingName(record(destination: address, mask: longMask, clone: true)) }
+        #expect(throws: SystemFailure(ENXIO)) { try missingName(record(destination: address, mask: zeroMask)) }
+    }
+
+    @Test func interfaceSockaddrs() throws {
+        var ip = sockaddr_in()
+        ip.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        ip.sin_family = UInt8(AF_INET)
+        ip.sin_addr.s_addr = UInt32(0xc0000201).bigEndian
+        func parse(_ mask: [UInt8]) throws -> (UInt32, Int) {
+            try withUnsafePointer(to: &ip) { address in
+                try mask.withUnsafeBytes { bytes in
+                    try DarwinNetwork.ipv4Address(UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr.self),
+                                                 mask: bytes.baseAddress!.assumingMemoryBound(to: sockaddr.self))
+                }
+            }
+        }
+        let compact: [UInt8] = [7, 0, 0, 0, 255, 255, 254, 255]
+        let parsed = try parse(compact)
+        #expect(parsed == (0xc0000201, 23))
+        #expect(throws: NetworkFailure.self) { try parse([7, 0, 0, 0, 255, 253, 0]) }
+        #expect(throws: NetworkFailure.self) { try parse([17] + Array(repeating: 0, count: 16)) }
+        ip.sin_len -= 1
+        #expect(throws: NetworkFailure.self) { try parse(compact) }
+
+        for link: [UInt8] in [[4, UInt8(AF_LINK), 1, 0], [8, UInt8(AF_LINK), 1, 0, 0, 0, 0, 1]] {
+            #expect(throws: NetworkFailure.self) { try link.withUnsafeBytes(RouteSocket.linkHeader) }
+        }
+    }
+
+    @Test func absentRouteInterfaces() throws {
+        let name = "utun4294967295"
+        try requireLive(try !network.interfaces().contains { $0.name == name })
+        let host = RouteDestination.ipv4(IPRoute.canonicalIPv4("203.0.113.10/32")!)
+        try network.delete(RouteSpec(destination: host, target: .interface(name), scopedTo: nil))
+        try network.delete(RouteSpec(destination: host, target: .gateway("192.0.2.1"), scopedTo: name))
+    }
+
+    @Test func routeDrainPreservesChanges() async {
+        let (stream, changes) = AsyncStream<NetworkChange>.makeStream()
+        var failedReads = 0
+        RouteSocket.drain(changes: changes) { _ in
+            failedReads += 1
+            errno = ENOBUFS
+            return -1
+        }
+        #expect(failedReads == 1)
+        var header = rt_msghdr()
+        header.rtm_msglen = UInt16(MemoryLayout<rt_msghdr>.size)
+        header.rtm_version = UInt8(RTM_VERSION)
+        header.rtm_type = UInt8(RTM_CHANGE)
+        var reads = 0
+        RouteSocket.drain(changes: changes) { buffer in
+            reads += 1
+            switch reads {
+            case 1: errno = EINTR; return -1
+            case 2:
+                withUnsafeBytes(of: header) { buffer.copyMemory(from: $0) }
+                return Int(header.rtm_msglen)
+            default: return 0
+            }
+        }
+        changes.yield(.configuration)
+        changes.finish()
+        var events = [NetworkChange]()
+        for await event in stream { events.append(event) }
+        #expect(events == [.routes, .configuration])
+    }
+
+    @Test func serviceSnapshot() throws {
+        let store = ServiceStore(clientName: "S4 test")
+        let prefs = try #require(SCPreferencesCreate(nil, "S4 test" as CFString, "cwru-ovpn-s4-test.plist" as CFString))
+        let settings: [String: [String: Any]] = [
+            "valid": ["Interface": ["Type": "Ethernet", "DeviceName": "en0"], "DNS": [String: Any]()],
+            "linkless": ["Interface": [String: Any]()]
+        ]
+        try #require(SCPreferencesSetValue(prefs, kSCPrefNetworkServices, settings as CFDictionary))
+        let valid = try #require(SCNetworkServiceCopy(prefs, "valid" as CFString))
+        let linkless = try #require(SCNetworkServiceCopy(prefs, "linkless" as CFString))
+        try #require(SCNetworkServiceGetInterface(linkless) == nil)
+        let proto = try #require(SCNetworkServiceCopyProtocol(valid, kSCEntNetDNS))
+        try #require(SCNetworkProtocolSetConfiguration(proto, nil))
+        let enabled = SCNetworkProtocolGetEnabled(proto)
+        try #require(!SCPreferencesUnlock(prefs))
+        try #require(SCError() != kSCStatusOK && SCError() != kSCStatusNoKey)
+        let empty = try store.read(valid, .dns)
+        #expect(empty.enabled == enabled && empty.propertyList == nil)
+
+        let active: [String: Any] = ["InterfaceName": "en0", "Addresses": ["192.0.2.1"]]
+        let state: [String: Any] = ["State:/Network/Global/IPv4": ["PrimaryService": "linkless"],
+                                    "State:/Network/Service/linkless/IPv4": active, "State:/Network/Service/valid/IPv4": active]
+        let selected = try store.activeService(on: "en0", services: [linkless, valid], snapshot: state as CFDictionary)
+        #expect(selected?.serviceID == "valid")
+        #expect(throws: SystemFailure(EINVAL)) {
+            try store.activeService(on: "en0", services: [valid], snapshot: ["State:/Network/Global/IPv4": 1] as CFDictionary)
+        }
+    }
+
+    @Test func latePreferencesLock() {
+        var instant = ContinuousClock.now, releases = 0, mutations = 0
+        #expect(throws: SystemFailure(ETIMEDOUT)) {
+            try ServiceStore(clientName: "S4 test").withPreferencesLock(now: { instant }, acquire: {
+                instant += .seconds(2)
+                return true
+            }, release: { releases += 1 }) { mutations += 1 }
+        }
+        #expect(releases == 1 && mutations == 0)
     }
 
     @Test func malformedDHCPOptions() {
@@ -109,7 +225,7 @@ import Testing
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { throw SystemFailure() }
         defer { close(fd) }
-        var index = if_nametoindex(interface)
+        var index = try RouteSocket.index(interface)
         guard setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, socklen_t(MemoryLayout.size(ofValue: index))) == 0 else { throw SystemFailure() }
         var dst = sockaddr_in()
         dst.sin_len = UInt8(MemoryLayout.size(ofValue: dst))
@@ -146,13 +262,13 @@ import Testing
         try requireLive(try !network.routes(family).contains { $0.occupies(spec) })
     }
 
-    private func liveDump() async throws -> Data {
+    private func liveDump() async throws -> (Data, UInt32) {
         let v4 = RouteDestination.ipv4(IPRoute.canonicalIPv4("198.51.100.0/24")!)
         let v6 = RouteDestination.ipv6(IPRoute.canonicalIPv6("2001:db8:1::/48")!)
         let reject = RouteSpec.reject("2001:db8:ffff::/48")
         try requireLive(try !network.routes(AF_INET6).contains { $0.occupies(reject) })
         try routeCheck(reject, family: AF_INET6, address: "2001:db8:ffff::1", interface: "lo0")
-        let (interface, dump) = try await withTunnel { name in
+        let (interface, dump, index) = try await withTunnel { name in
             let v4Spec = RouteSpec(destination: v4, target: .interface(name), scopedTo: nil)
             let v6Spec = RouteSpec(destination: v6, target: .interface(name), scopedTo: nil)
             try requireLive(try !network.routes(AF_INET).contains { $0.occupies(v4Spec) })
@@ -176,12 +292,12 @@ import Testing
             let flowAddress = "198.51.100.123"
             try flow(to: flowAddress, on: name)
             let dump = try RouteSocket.dump(AF_INET)
-            return (name, dump)
+            return (name, dump, try RouteSocket.index(name))
         }
         try requireLive(try !network.interfaces().contains { $0.name == interface })
         try requireLive(try !network.routes(AF_INET).contains { $0.interface == interface || $0.destination == v4 })
         try requireLive(try !network.routes(AF_INET6).contains { $0.interface == interface || $0.destination == v6 })
-        return dump
+        return (dump, index)
     }
 
     @Test func scrubbedRoutingRecords() throws {
@@ -194,12 +310,12 @@ import Testing
             let padding = Array(repeating: UInt8(0xa5), count: (4 - length % 4) % 4)
             return Data(header + [101, 110, 55] + mac + [0xab, 0xcd] + padding)
         }
-        func record(_ slots: [Data?], clone: Bool = false) -> Data {
+        func record(_ slots: [Data?], clone: Bool = false, index: UInt16 = 42, flags: Int32 = RTF_STATIC) -> Data {
             var h = rt_msghdr2(), payload = Data()
             h.rtm_version = UInt8(RTM_VERSION)
             h.rtm_type = UInt8(RTM_GET2)
-            h.rtm_index = 42
-            h.rtm_flags = clone ? RTF_HOST | RTF_WASCLONED : RTF_STATIC
+            h.rtm_index = index
+            h.rtm_flags = RTF_UP | (clone ? RTF_HOST | RTF_WASCLONED : flags)
             h.rtm_parentflags = clone ? RTF_PRCLONING : 0
             h.rtm_use = 17
             for (slot, address) in slots.enumerated() {
@@ -247,37 +363,71 @@ import Testing
         for slot in [a, mac, ip(203, 0, 113, 255), link([3, 0, 0, 0, 0, 0])] {
             #expect(throws: FixtureFailure.self) { try FixtureDump(record([peer, mac2, nil, nil, slot], clone: true)).checkOutputAddresses() }
         }
-        let unclassified = record([peer, link([]), nil, nil, ip(169, 254, 17, 19)], clone: true)
+        let localEndpoint = ip(198, 51, 100, 2)
+        let subnetSlots: [Data?] = [subnet, link([]), mask, nil, nil, localEndpoint]
+        let peerRoute = record([ip(198, 51, 100, 1), localEndpoint, nil, nil, nil, localEndpoint], flags: RTF_HOST)
+        let flowClone = record([peer, link([]), nil, nil, nil, localEndpoint], clone: true)
+        let knownRoutes = try FixtureDump(record(subnetSlots) + peerRoute + flowClone)
+        try knownRoutes.checkKeptEndpointsForPublication(tunnelIndex: 42)
+        #expect(throws: FixtureFailure.self) { try knownRoutes.checkKeptEndpointsForPublication(tunnelIndex: 43) }
+        for unrelated in [record([ip(192, 0, 2, 1), link([]), nil, nil, nil, ip(198, 51, 100, 255)], index: 43),
+                          record(subnetSlots + [localEndpoint])] {
+            #expect(throws: FixtureFailure.self) { try FixtureDump(unrelated).checkKeptEndpointsForPublication(tunnelIndex: 42) }
+        }
+        let unclassified = record([ip(169, 254, 17, 19), link([])])
         let keptEndpoint = try FixtureDump(unclassified).scrubbedBytes()
         let keptVerbatim = keptEndpoint == unclassified
         try #require(keptVerbatim)
         let ineligible = try FixtureDump(keptEndpoint)
         try ineligible.checkOutputAddresses()
-        #expect(throws: FixtureFailure.self) { try ineligible.checkKeptEndpointsForPublication() }
+        #expect(throws: FixtureFailure.self) { try ineligible.checkKeptEndpointsForPublication(tunnelIndex: 42) }
 
         var exhausted = Data()
         for n in 0...254 { exhausted += record([ip(10, 0, 0, UInt8(n)), link([])]) }
         #expect(throws: FixtureFailure.self) { _ = try FixtureDump(exhausted).scrubbedBytes() }
     }
 
+    private var fixture: URL {
+        URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appending(path: "Gates/route-dump-v4.bin")
+    }
+
+    private func checkTunnelDeleteCondition() throws {
+        let entries = try RouteSocket.decode(Data(contentsOf: fixture), family: AF_INET) { String($0) }
+        let destination = RouteDestination.ipv4(IPRoute.canonicalIPv4("198.51.100.1/32")!)
+        let peer = try #require(entries.first { $0.destination == destination && $0.gateway == .address("198.51.100.2") })
+        func mutation(on name: String, scopedTo scope: String? = nil) throws -> RouteSocket.Mutation {
+            try .init(RouteSpec(destination: destination, target: .interface(name), scopedTo: scope))
+        }
+        let remove = try mutation(on: peer.interface)
+        #expect(remove.matchesDelete(peer))
+        #expect(try !mutation(on: "lo0").matchesDelete(peer))
+        #expect(try !mutation(on: peer.interface, scopedTo: peer.interface).matchesDelete(peer))
+        let blocked = RouteEntry(destination: destination, gateway: peer.gateway, flags: peer.flags.union(.reject), interface: peer.interface)
+        let index = try #require(UInt32(peer.interface))
+        let added = RouteEntry(destination: destination, gateway: .interface(index), flags: peer.flags.union(.isStatic), interface: peer.interface)
+        #expect(remove.matchesDelete(blocked))
+        #expect(remove.matchesDelete(added))
+    }
+
     @Test func capturedDump() async throws {
-        let fixture = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appending(path: "Gates/route-dump-v4.bin")
+        let exists = FileManager.default.fileExists(atPath: fixture.path)
+        if exists || geteuid() != 0 {
+            let saved = try FixtureDump(Data(contentsOf: fixture))
+            try saved.checkOutputAddresses()
+            try saved.checkCuts()
+        }
         if geteuid() == 0 {
-            let original = try FixtureDump(await liveDump())
+            let (bytes, index) = try await liveDump()
+            let original = try FixtureDump(bytes)
             try original.checkCuts()
             let scrubbed = try FixtureDump(original.scrubbedBytes())
             guard scrubbed.ends == original.ends else { throw FixtureFailure.recordBoundaries }
             try scrubbed.checkOutputAddresses()
             try scrubbed.checkCuts()
-            if !FileManager.default.fileExists(atPath: fixture.path) {
-                try scrubbed.checkKeptEndpointsForPublication()
+            if !exists {
+                try scrubbed.checkKeptEndpointsForPublication(tunnelIndex: index)
                 print("CWRU_T3_DUMP_V4 " + scrubbed.bytes.base64EncodedString())
             }
-        } else {
-            let saved = try FixtureDump(Data(contentsOf: fixture))
-            try saved.checkOutputAddresses()
-            try saved.checkCuts()
         }
     }
 
@@ -304,34 +454,131 @@ import Testing
         #expect(try files.status(of: domain, expecting: files.contents(domain: domain, nameServers: servers)) == .missing)
     }
 
+    private func defaults() throws -> Set<RouteEntry> {
+        let destination = RouteDestination.ipv4(IPRoute.canonicalIPv4("0/0")!)
+        return try Set(network.routes(AF_INET).filter { $0.destination == destination })
+    }
+
+    @Test func physicalDefaultWithHalfDefaults() async throws {
+        try #require(geteuid() == 0)
+        let fd = try RouteSocket.openSocket()
+        defer { close(fd) }
+        let flags = fcntl(fd, F_GETFD)
+        try #require(flags >= 0 && flags & FD_CLOEXEC != 0)
+        let before = try defaults()
+        let physical = before.filter { !$0.flags.contains(.interfaceScope) && !$0.flags.blocksTraffic &&
+            $0.flags.contains(.gateway) && Journal.physicalInterface($0.interface) }
+        try requireLive(physical.count == 1)
+        guard let entry = physical.first, case .address(let ip) = entry.gateway else { throw FixtureFailure.testRoute }
+        let expected = RouteLookup(gateway: ip, interface: entry.interface, isRejected: false)
+        try requireLive(try network.lookup("default") == expected)
+        try await checked {
+            try await withTunnel { name in
+                let index = try RouteSocket.index(name)
+                func half(_ prefix: String) -> RouteSpec {
+                    .init(destination: .ipv4(IPRoute.canonicalIPv4(prefix)!), target: .interface(name), scopedTo: nil)
+                }
+                let low = half("0.0.0.0/1"), high = half("128.0.0.0/1")
+                let halves = [low, high]
+                let table = try network.routes(AF_INET)
+                try requireLive(halves.allSatisfy { spec in !table.contains { $0.occupies(spec) } })
+                try network.add(low)
+                try FileIO.withCleanup {
+                    try network.add(high)
+                    try FileIO.withCleanup {
+                        let live = try network.routes(AF_INET)
+                        try requireLive(halves.allSatisfy { spec in
+                            live.contains { $0.matches(spec) && $0.flags.contains(.isStatic) && $0.gateway == .interface(index) }
+                        })
+                        try requireLive(try network.lookup("default") == expected)
+                    } cleanup: { try network.delete(high) }
+                } cleanup: { try network.delete(low) }
+                let after = try network.routes(AF_INET)
+                try requireLive(halves.allSatisfy { spec in !after.contains { $0.occupies(spec) } })
+            }
+        } cleanup: {
+            try requireLive(try defaults() == before)
+            try requireLive(try network.lookup("default") == expected)
+        }
+    }
+
+    @Test func tunnelRouteDelete() async throws {
+        let root = geteuid() == 0
+        if !root || FileManager.default.fileExists(atPath: fixture.path) { try checkTunnelDeleteCondition() }
+        guard root else { return }
+        try await withTunnel { name in
+            let peer = RouteDestination.ipv4(IPRoute.canonicalIPv4("198.51.100.1/32")!)
+            func peers() throws -> [RouteEntry] { try network.routes(AF_INET).filter { $0.destination == peer } }
+            let initial = try peers()
+            try requireLive(initial.count == 1)
+            let entry = initial[0]
+            try requireLive(entry.interface.utf8.elementsEqual(name.utf8) && entry.flags.contains(.host) &&
+                            entry.flags.intersection([.interfaceScope, .isStatic, .gateway]).isEmpty &&
+                            entry.gateway == .address("198.51.100.2"))
+
+            let block = IPRoute.canonicalIPv6("2001:db8::/32")!
+            let ipv6 = try network.routes(AF_INET6).filter { route in
+                guard route.interface.utf8.elementsEqual(name.utf8), case .ipv6(let prefix) = route.destination else { return false }
+                return IPRoute.ipv6Route(block, contains: prefix)
+            }
+            try requireLive(!ipv6.isEmpty && ipv6.allSatisfy { !$0.flags.contains(.isStatic) })
+            try network.delete(RouteSpec(destination: peer, target: .interface("lo0"), scopedTo: nil))
+            try requireLive(try peers() == initial)
+            func removeTwice(_ spec: RouteSpec, family: Int32, occupied: (RouteEntry) -> Bool) throws {
+                try network.delete(spec)
+                try requireLive(try !network.routes(family).contains(where: occupied))
+                try network.delete(spec)
+            }
+            try removeTwice(RouteSpec(destination: peer, target: .interface(name), scopedTo: nil), family: AF_INET) { $0.destination == peer }
+            for route in ipv6 {
+                let scope = route.flags.contains(.interfaceScope) ? name : nil
+                let spec = RouteSpec(destination: route.destination, target: .interface(name), scopedTo: scope)
+                try removeTwice(spec, family: AF_INET6) { $0.occupies(spec) }
+            }
+            let address = IPRoute.canonicalIPv4Address("198.51.100.2")!
+            try requireLive(try network.interfaces().contains { $0.name.utf8.elementsEqual(name.utf8) && $0.ipv4.contains { $0.address == address } })
+        }
+    }
+
     @Test func scopedTransport() throws {
         try #require(geteuid() == 0)
         let ip = "203.0.113.10", dst = RouteDestination.ipv4(IPRoute.canonicalIPv4(ip)!)
         let lookup = try #require(try network.lookup(ip))
         let reportedGateway = lookup.gateway
         let gateway = try #require(reportedGateway)
-        let scoped = RouteSpec(destination: dst, target: .gateway(gateway), scopedTo: lookup.interface)
+        let scopedRoute = RouteSpec(destination: dst, target: .gateway(gateway), scopedTo: lookup.interface)
         let unscoped = RouteSpec(destination: dst, target: .gateway(gateway), scopedTo: nil)
-        let defaultRoute = RouteDestination.ipv4(IPRoute.canonicalIPv4("0/0")!)
-        func defaults() throws -> Set<RouteEntry> { try Set(network.routes(AF_INET).filter { $0.destination == defaultRoute }) }
         func pair() throws -> [RouteEntry] { try network.routes(AF_INET).filter { $0.destination == dst } }
         let before = try defaults()
+        try requireLive(!before.isEmpty)
+        func exact(_ entry: RouteEntry, scoped: Bool) -> Bool {
+            let flags = RouteFlags(rawValue: RTF_UP | RTF_STATIC | RTF_HOST | RTF_GATEWAY)
+            return entry.occupies(scoped ? scopedRoute : unscoped) && entry.interface == lookup.interface &&
+                entry.gateway == .address(gateway) && entry.flags.contains(flags) &&
+                entry.flags.intersection([.reject, .blackhole, .wasCloned]).isEmpty
+        }
+        func requireBoth() throws {
+            let entries = try pair()
+            try requireLive(entries.count == 2 && entries.contains { exact($0, scoped: true) } && entries.contains { exact($0, scoped: false) })
+        }
         try requireLive(try pair().isEmpty)
-        try network.add(scoped)
+        try network.add(scopedRoute)
         try FileIO.withCleanup {
             let first = try pair()
-            try requireLive(first.count == 1 && first[0].matches(scoped))
+            try requireLive(first.count == 1 && exact(first[0], scoped: true))
             try network.add(unscoped)
             try FileIO.withCleanup {
-                try network.delete(scoped)
+                try requireBoth()
+                try network.delete(scopedRoute)
                 let single = try pair()
-                try requireLive(single.count == 1 && single[0].occupies(unscoped) && single[0].gateway == .address(gateway))
-                try network.add(scoped)
+                try requireLive(single.count == 1 && exact(single[0], scoped: false))
+                try network.add(scopedRoute)
+                try requireBoth()
                 try network.delete(unscoped)
                 let reverse = try pair()
-                try requireLive(reverse.count == 1 && reverse[0].matches(scoped))
+                try requireLive(reverse.count == 1 && exact(reverse[0], scoped: true))
             } cleanup: { try network.delete(unscoped) }
-        } cleanup: { try network.delete(scoped) }
+        } cleanup: { try network.delete(scopedRoute) }
         try requireLive(try pair().isEmpty)
         try requireLive(try defaults() == before)
     }
@@ -371,6 +618,35 @@ private struct FixtureDump {
     private var fields: [(range: Range<Int>, address: Address)] = []
     private var hasFlowClone = false
 
+    private struct TestBlockRecord {
+        let index: UInt16
+        let flags: Int32
+        let clone: Bool
+        var endpoints = [Int32: UInt8]()
+        var linkGateway: UInt16?
+        var prefix: Int?
+
+        func belongs(to tunnelIndex: UInt32) -> Bool {
+            guard index == tunnelIndex, flags & (RTF_UP | RTF_GATEWAY | RTF_REJECT | RTF_BLACKHOLE) == RTF_UP,
+                  let destination = endpoints[RTAX_DST] else { return false }
+            switch destination {
+            case 0:
+                guard flags & (RTF_STATIC | RTF_HOST | RTF_WASCLONED | RTF_IFSCOPE) == RTF_STATIC,
+                      prefix == 24, linkGateway == index else { return false }
+            case 1:
+                guard flags & (RTF_STATIC | RTF_HOST | RTF_WASCLONED | RTF_IFSCOPE) == RTF_HOST,
+                      endpoints[RTAX_GATEWAY] == 2 else { return false }
+            case 123:
+                guard clone, flags & (RTF_STATIC | RTF_HOST) == RTF_HOST, linkGateway == index else { return false }
+            default: return false
+            }
+            return endpoints.allSatisfy { slot, host in
+                slot == RTAX_DST || (host == 2 && (slot == RTAX_IFA || (slot == RTAX_GATEWAY && destination == 1)))
+            }
+        }
+    }
+    private var testBlockRecords = [TestBlockRecord]()
+
     init(_ bytes: Data) throws {
         self.bytes = bytes
         let size = MemoryLayout<rt_msghdr2>.size
@@ -383,24 +659,38 @@ private struct FixtureDump {
             guard h.rtm_version == RTM_VERSION, (size...record.count).contains(length) else { throw FixtureFailure.malformedRecord }
             let end = start + length
             let clone = h.rtm_flags & RTF_WASCLONED != 0 && h.rtm_parentflags & RTF_PRCLONING != 0
+            var testBlock = TestBlockRecord(index: h.rtm_index, flags: h.rtm_flags, clone: clone)
             var pos = start + size
             for slot in 0..<UInt32.bitWidth where UInt32(bitPattern: h.rtm_addrs) & (1 << slot) != 0 {
                 guard pos < end else { throw FixtureFailure.malformedRecord }
                 let length = Int(bytes[pos]), stride = max(4, (length + 3) & ~3)
                 guard stride <= end - pos else { throw FixtureFailure.malformedRecord }
+                let sa = bytes[pos..<pos + length]
                 if slot == RTAX_NETMASK || slot == RTAX_GENMASK {
                     guard length <= MemoryLayout<sockaddr_in>.size else { throw FixtureFailure.unsupportedAddress }
-                } else if let range = try Self.addressRange(in: bytes[pos..<pos + length]) {
+                    if slot == RTAX_NETMASK {
+                        let start = MemoryLayout<sockaddr_in>.offset(of: \.sin_addr)!
+                        testBlock.prefix = RouteSocket.prefix(sa.dropFirst(start).prefix(MemoryLayout<in_addr>.size))
+                    }
+                } else if let range = try Self.addressRange(in: sa) {
                     let family = Int32(bytes[pos + 1])
                     let address = Address(family: family, octets: Array(bytes[range]))
                     fields.append((range, address))
+                    if family == AF_INET, address.octets.starts(with: [198, 51, 100]) {
+                        testBlock.endpoints[Int32(slot)] = address.octets[3]
+                    }
                     if clone && slot == RTAX_DST && h.rtm_flags & RTF_HOST != 0 && family == AF_INET && address.octets == [198, 51, 100, 123] {
                         hasFlowClone = true
+                    }
+                } else if slot == RTAX_GATEWAY {
+                    testBlock.linkGateway = sa.withUnsafeBytes {
+                        $0.loadUnaligned(fromByteOffset: MemoryLayout<sockaddr_dl>.offset(of: \.sdl_index)!, as: UInt16.self)
                     }
                 }
                 pos += stride
             }
             guard pos == end else { throw FixtureFailure.malformedRecord }
+            if !testBlock.endpoints.isEmpty { testBlockRecords.append(testBlock) }
             if !clone { surviving += 1 }
             ends[end - bytes.startIndex] = surviving
             start = end
@@ -455,9 +745,10 @@ private struct FixtureDump {
         guard fields.allSatisfy({ $0.address.permittedOutput }) else { throw FixtureFailure.unsafeAddress }
     }
 
-    func checkKeptEndpointsForPublication() throws {
+    func checkKeptEndpointsForPublication(tunnelIndex: UInt32) throws {
+        guard testBlockRecords.allSatisfy({ $0.belongs(to: tunnelIndex) }) else { throw FixtureFailure.unclassifiedKeptEndpoint }
         for (_, address) in fields where address.aliasPrefix == nil {
-            guard Self.knownKeptEndpoints.contains(address.octets) else { throw FixtureFailure.unclassifiedKeptEndpoint }
+            guard address.octets.starts(with: [198, 51, 100]) || Self.knownKeptEndpoints.contains(address.octets) else { throw FixtureFailure.unclassifiedKeptEndpoint }
         }
     }
 
@@ -465,8 +756,7 @@ private struct FixtureDump {
         [0, 0, 0, 0], [255, 255, 255, 255], [127, 0, 0, 0], [127, 0, 0, 1], [127, 255, 255, 255],
         [169, 254, 0, 0], [169, 254, 255, 255],
         [224, 0, 0, 0], [224, 0, 0, 1], [224, 0, 0, 2], [224, 0, 0, 22], [224, 0, 0, 251], [224, 0, 0, 252],
-        [239, 255, 255, 250], [198, 51, 100, 0], [198, 51, 100, 1], [198, 51, 100, 2], [198, 51, 100, 42],
-        [198, 51, 100, 123], [198, 51, 100, 255]
+        [239, 255, 255, 250]
     ]
 
     func checkCuts() throws {

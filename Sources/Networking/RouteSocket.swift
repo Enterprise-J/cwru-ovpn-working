@@ -18,10 +18,11 @@ enum RouteSocket {
             guard sysctl(&mib, 6, nil, &size, nil, 0) == 0 else { throw SystemFailure() }
             guard size <= 8 * 1024 * 1024 else { throw SystemFailure(EFBIG) }
             var bytes = Data(count: max(size, 1))
-            let result = bytes.withUnsafeMutableBytes { sysctl(&mib, 6, $0.baseAddress, &size, nil, 0) }
-            if result == 0 { return bytes.prefix(size) }
-            let error = SystemFailure()
-            if error.code != ENOMEM || attempts == 5 { throw error }
+            let code = bytes.withUnsafeMutableBytes {
+                sysctl(&mib, 6, $0.baseAddress, &size, nil, 0) == 0 ? 0 : errno
+            }
+            if code == 0 { return bytes.prefix(size) }
+            if code != ENOMEM || attempts == 5 { throw SystemFailure(code) }
         }
     }
 
@@ -51,6 +52,15 @@ enum RouteSocket {
 
     private static func rounded(_ length: Int) -> Int { max(4, (length + 3) & ~3) }
 
+    static func linkHeader(_ bytes: UnsafeRawBufferPointer) throws -> sockaddr_dl {
+        let start = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data)!
+        guard bytes.count >= start else { throw malformed }
+        var link = sockaddr_dl()
+        withUnsafeMutableBytes(of: &link) { $0.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes.prefix(start))) }
+        guard start + Int(link.sdl_nlen) + Int(link.sdl_alen) + Int(link.sdl_slen) <= bytes.count else { throw malformed }
+        return link
+    }
+
     private struct Addresses {
         var destination: Data?, gateway: Data?, mask: Data?
 
@@ -71,17 +81,13 @@ enum RouteSocket {
             }
         }
 
-        func entry(family: Int32, flags: RouteFlags, interface: String) throws -> RouteEntry {
+        func route(family: Int32, flags: RouteFlags) throws -> (destination: RouteDestination, gateway: RouteGateway) {
             guard let destination, destination.count >= 2, destination[1] == family,
                   let gateway, gateway.count >= 2 else { throw malformed }
             let address = try ip(destination, clearZone: true)
             let next: RouteGateway
             if gateway[1] == AF_LINK {
-                let start = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data)!
-                guard gateway.count >= start else { throw malformed }
-                var link = sockaddr_dl()
-                _ = withUnsafeMutableBytes(of: &link) { gateway.prefix(start).copyBytes(to: $0) }
-                guard start + Int(link.sdl_nlen) + Int(link.sdl_alen) + Int(link.sdl_slen) <= gateway.count else { throw malformed }
+                let link = try gateway.withUnsafeBytes(linkHeader)
                 next = link.sdl_alen == 0 ? .interface(UInt32(link.sdl_index)) : .linkLayer
             } else {
                 next = .address(try ip(gateway, clearZone: false))
@@ -102,7 +108,7 @@ enum RouteSocket {
             } else {
                 network = .unrepresentable
             }
-            return RouteEntry(destination: network, gateway: next, flags: flags, interface: interface)
+            return (network, next)
         }
 
         private func ip(_ data: Data, clearZone: Bool) throws -> String {
@@ -121,7 +127,7 @@ enum RouteSocket {
             default: throw malformed
             }
             var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-            guard inet_ntop(family, bytes, &buffer, socklen_t(buffer.count)) != nil else { throw SystemFailure() }
+            inet_ntop(family, bytes, &buffer, socklen_t(buffer.count))
             return buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
         }
     }
@@ -147,9 +153,12 @@ enum RouteSocket {
             let length = Int(header.rtm_msglen)
             guard header.rtm_version == RTM_VERSION, length >= headerSize, length <= record.count else { throw malformed }
             let addresses = try Addresses(record.prefix(length).dropFirst(headerSize), flags: header.rtm_addrs)
-            let entry = try addresses.entry(family: family, flags: .init(rawValue: header.rtm_flags),
-                                            interface: interfaceName(UInt32(header.rtm_index)))
-            if header.rtm_flags & RTF_WASCLONED == 0 || header.rtm_parentflags & RTF_PRCLONING == 0 { entries.append(entry) }
+            let flags = RouteFlags(rawValue: header.rtm_flags)
+            let route = try addresses.route(family: family, flags: flags)
+            if !flags.contains(.wasCloned) || header.rtm_parentflags & RTF_PRCLONING == 0 {
+                entries.append(try RouteEntry(destination: route.destination, gateway: route.gateway, flags: flags,
+                                              interface: interfaceName(UInt32(header.rtm_index))))
+            }
             cursor += length
         }
         return entries
@@ -190,28 +199,40 @@ enum RouteSocket {
         return withUnsafeBytes(of: header) { Data($0) } + payload
     }
 
-    private static func openSocket() throws -> Int32 {
+    static func openSocket() throws -> Int32 {
         let fd = socket(PF_ROUTE, SOCK_RAW, AF_UNSPEC)
         guard fd >= 0 else { throw SystemFailure() }
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
+            let code = errno
+            close(fd)
+            throw SystemFailure(code)
+        }
         return fd
     }
 
-    private static func send(_ data: Data, on fd: Int32) throws {
-        let n = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
-        guard n >= 0 else { throw SystemFailure() }
-        guard n == data.count else { throw SystemFailure(EIO) }
+    private static func writeError(_ data: Data, on fd: Int32) throws -> Int32? {
+        try data.withUnsafeBytes { bytes in
+            let n = Darwin.write(fd, bytes.baseAddress, bytes.count)
+            if n < 0 { return errno }
+            guard n == bytes.count else { throw SystemFailure(EIO) }
+            return nil
+        }
     }
 
     static func lookup(_ text: String) throws -> RouteLookup? {
         let family = text.utf8.contains(58) ? AF_INET6 : AF_INET
         let seq = sequence.withLock { $0 &+= 1; return $0 }
-        let packet = try request(type: RTM_GET, destination: address(text, family: family), sequence: seq)
+        let isDefault = text.utf8.elementsEqual("default".utf8)
+        let destination = try address(isDefault ? "0.0.0.0" : text, family: family)
+        let packet = request(type: RTM_GET, destination: destination, mask: isDefault ? destination : nil, sequence: seq)
         let fd = try openSocket()
         defer { close(fd) }
         guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw SystemFailure() }
         let deadline = ContinuousClock.now + .seconds(2)
-        do { try send(packet, on: fd) }
-        catch let error as SystemFailure where error.code == ESRCH { return nil }
+        if let code = try writeError(packet, on: fd) {
+            if code == ESRCH { return nil }
+            throw SystemFailure(code)
+        }
         var pollFD = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         var buffer = Data(count: Int(UInt16.max))
         while ContinuousClock.now < deadline {
@@ -229,76 +250,94 @@ enum RouteSocket {
             let length = Int(h.rtm_msglen)
             guard h.rtm_version == RTM_VERSION, length >= headerSize, length <= n else { throw malformed }
             guard h.rtm_errno == 0 else { throw SystemFailure(h.rtm_errno) }
-            let entry = try Addresses(buffer[headerSize..<length], flags: h.rtm_addrs)
-                .entry(family: family, flags: .init(rawValue: h.rtm_flags), interface: name(UInt32(h.rtm_index)))
-            let gateway: String? = if case .address(let ip) = entry.gateway { ip } else { nil }
-            return .init(gateway: gateway, interface: entry.interface, isRejected: entry.flags.blocksTraffic)
+            let flags = RouteFlags(rawValue: h.rtm_flags)
+            let route = try Addresses(buffer[headerSize..<length], flags: h.rtm_addrs).route(family: family, flags: flags)
+            let gateway: String? = if case .address(let ip) = route.gateway { ip } else { nil }
+            return try .init(gateway: gateway, interface: name(UInt32(h.rtm_index)), isRejected: flags.blocksTraffic)
         }
         throw SystemFailure(ETIMEDOUT)
     }
 
-    static func mutate(_ spec: RouteSpec, deleting: Bool) throws {
+    struct Mutation {
+        private let spec: RouteSpec
         let family: Int32, text: String, prefix: Int
-        switch spec.destination {
-        case .ipv4(let v4): (family, text, prefix) = (AF_INET, v4.addressString, v4.prefixLength)
-        case .ipv6(let v6): (family, text, prefix) = (AF_INET6, v6.addressString, v6.prefixLength)
-        case .unrepresentable: throw malformed
+        let flags: Int32
+        private let interfaceName: String?, gatewayAddress: String?
+
+        init(_ spec: RouteSpec) throws {
+            self.spec = spec
+            switch spec.destination {
+            case .ipv4(let v4): (family, text, prefix) = (AF_INET, v4.addressString, v4.prefixLength)
+            case .ipv6(let v6): (family, text, prefix) = (AF_INET6, v6.addressString, v6.prefixLength)
+            case .unrepresentable: throw malformed
+            }
+            let host = prefix == (family == AF_INET ? 32 : 128)
+            let base = RTF_UP | RTF_STATIC | (host ? RTF_HOST : 0) | (spec.scopedTo == nil ? 0 : RTF_IFSCOPE)
+            switch spec.target {
+            case .interface(let name): (flags, interfaceName, gatewayAddress) = (base, name, nil)
+            case .gateway(let ip): (flags, interfaceName, gatewayAddress) = (base | RTF_GATEWAY, spec.scopedTo, ip)
+            case .rejectLoopback: (flags, interfaceName, gatewayAddress) = (base | RTF_GATEWAY | RTF_REJECT, "lo0", "::1")
+            }
         }
-        let host = prefix == (family == AF_INET ? 32 : 128)
-        var flags = RTF_UP | RTF_STATIC | (host ? RTF_HOST : 0)
+
+        private func occupiesKey(_ entry: RouteEntry) -> Bool {
+            entry.occupies(spec) && (interfaceName.map { entry.interface.utf8.elementsEqual($0.utf8) } ?? true)
+        }
+
+        func matchesDelete(_ entry: RouteEntry) -> Bool {
+            guard let gatewayAddress else { return occupiesKey(entry) }
+            return matchesAdd(entry, gateway: .address(gatewayAddress))
+        }
+
+        fileprivate func matchesAdd(_ entry: RouteEntry, gateway: RouteGateway) -> Bool {
+            let relevant = RTF_UP | RTF_STATIC | RTF_GATEWAY | RTF_HOST | RTF_REJECT | RTF_BLACKHOLE | RTF_WASCLONED
+            return occupiesKey(entry) && entry.gateway == gateway && (entry.flags.rawValue & relevant) == (flags & relevant)
+        }
+    }
+
+    static func mutate(_ spec: RouteSpec, deleting: Bool) throws {
+        let mutation = try Mutation(spec)
+        let family = mutation.family
+        func table() throws -> [RouteEntry] { try decode(dump(family), family: family) }
+        if deleting, try !table().contains(where: mutation.matchesDelete) { return }
         let scope = try spec.scopedTo.map(index) ?? 0
-        if scope != 0 { flags |= RTF_IFSCOPE }
-        let gateway: Data, expected: RouteGateway, interfaceName: String?
+        let gateway: Data, expected: RouteGateway
         switch spec.target {
         case .interface(let interface):
-            var link: Data?
+            var target: (bytes: Data, index: UInt16)?
             try forEachInterface { item in
                 guard let sa = item.ifa_addr, sa.pointee.sa_family == AF_LINK,
                       strcmp(item.ifa_name, interface) == 0 else { return }
-                link = Data(bytes: sa, count: Int(sa.pointee.sa_len))
+                let bytes = UnsafeRawBufferPointer(start: sa, count: Int(sa.pointee.sa_len))
+                let link = try linkHeader(bytes)
+                target = (Data(bytes), link.sdl_index)
             }
-            guard let link else { throw SystemFailure(ENXIO) }
-            gateway = link
-            expected = .interface(try index(interface))
-            interfaceName = interface
+            guard let target else { throw SystemFailure(ENXIO) }
+            expected = .interface(UInt32(target.index))
+            gateway = target.bytes
         case .gateway(let ip):
-            flags |= RTF_GATEWAY
-            gateway = try address(ip, family: AF_INET)
             expected = .address(ip)
-            interfaceName = spec.scopedTo
+            gateway = try address(ip, family: AF_INET)
         case .rejectLoopback:
-            flags |= RTF_GATEWAY | RTF_REJECT
-            gateway = try address("::1", family: AF_INET6, scope: index("lo0"))
             expected = .address("::1")
-            interfaceName = "lo0"
+            gateway = try address("::1", family: AF_INET6, scope: index("lo0"))
         }
-        func installed() throws -> Bool {
-            let table = try decode(dump(family), family: family)
-            let relevant = RouteFlags(rawValue: RTF_UP | RTF_STATIC | RTF_GATEWAY | RTF_HOST | RTF_REJECT | RTF_BLACKHOLE | RTF_WASCLONED)
-            let expectedFlags = RouteFlags(rawValue: flags).intersection(relevant)
-            return table.contains { entry in
-                entry.occupies(spec) && entry.gateway == expected &&
-                entry.flags.intersection(relevant) == expectedFlags &&
-                (interfaceName.map { entry.interface.utf8.elementsEqual($0.utf8) } ?? true)
-            }
-        }
-        if deleting, try !installed() { return }
-        let destination = try address(text, family: family)
+        let destination = try address(mutation.text, family: family)
         var mask: Data?
-        if !host {
+        if mutation.flags & RTF_HOST == 0 {
             var value = try address(family == AF_INET ? "0.0.0.0" : "::", family: family)
             let start = family == AF_INET ? MemoryLayout<sockaddr_in>.offset(of: \.sin_addr)! : MemoryLayout<sockaddr_in6>.offset(of: \.sin6_addr)!
-            for bit in 0..<prefix { value[start + bit / 8] |= 0x80 >> (bit % 8) }
+            for bit in 0..<mutation.prefix { value[start + bit / 8] |= 0x80 >> (bit % 8) }
             mask = value
         }
-        guard let index = UInt16(exactly: scope) else { throw SystemFailure(EOVERFLOW) }
-        let packet = request(type: deleting ? RTM_DELETE : RTM_ADD, flags: flags, scope: index,
+        let packet = request(type: deleting ? RTM_DELETE : RTM_ADD, flags: mutation.flags, scope: UInt16(scope),
                              destination: destination, gateway: gateway, mask: mask)
         let fd = try openSocket()
         defer { close(fd) }
-        do { try send(packet, on: fd) }
-        catch let error as SystemFailure where error.code == (deleting ? ESRCH : EEXIST) {
-            if try installed() == deleting { throw error }
+        if let code = try writeError(packet, on: fd) {
+            guard code == (deleting ? ESRCH : EEXIST) else { throw SystemFailure(code) }
+            let present = try table().contains { deleting ? mutation.matchesDelete($0) : mutation.matchesAdd($0, gateway: expected) }
+            if present == deleting { throw SystemFailure(code) }
         }
     }
 
@@ -307,19 +346,24 @@ enum RouteSocket {
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source.setCancelHandler { close(fd) }
         source.setEventHandler {
-            var buffer = [UInt8](repeating: 0, count: 2048)
+            drain(changes: changes) { recv(fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }
+        }
+        source.activate()
+        return source
+    }
+
+    static func drain(changes: AsyncStream<NetworkChange>.Continuation, receive: (UnsafeMutableRawBufferPointer) -> Int) {
+        var storage = [UInt8](repeating: 0, count: 2048)
+        storage.withUnsafeMutableBytes { buffer in
             for _ in 0..<64 {
-                let n = recv(fd, &buffer, buffer.count, MSG_DONTWAIT)
+                let n = receive(buffer)
                 if n < 0 && errno == EINTR { continue }
-                if n < 0 && errno == EAGAIN { break }
-                guard n > 0 else { changes.finish(); break }
+                guard n > 0 else { return }
                 guard n >= 4 else { continue }
-                let length = Int(buffer.withUnsafeBytes { $0.loadUnaligned(as: UInt16.self) })
+                let length = Int(buffer.loadUnaligned(as: UInt16.self))
                 if length >= headerSize, length <= n, buffer[2] == RTM_VERSION,
                    [RTM_ADD, RTM_CHANGE, RTM_DELETE].contains(Int32(buffer[3])) { changes.yield(.routes) }
             }
         }
-        source.activate()
-        return source
     }
 }
