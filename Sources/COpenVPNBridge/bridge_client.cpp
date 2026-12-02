@@ -24,6 +24,53 @@ static cwru_tunnel_state_t state_kind(const std::string &name)
     return CWRU_TUNNEL_STATE_OTHER;
 }
 
+static bool has_nul(const std::string &value)
+{
+    return value.find('\0') != value.npos;
+}
+
+template <typename Emit>
+static void connected(const DeviceRecord &device, const api::ConnectionInfo &info, Emit emit)
+{
+    struct InvalidText {};
+    auto text = [](const std::string &s) {
+        if (has_nul(s))
+            throw InvalidText{};
+        return s.c_str();
+    };
+    try {
+        struct ServerFields {
+            std::vector<cwru_tunnel_dns_address_t> addresses;
+            std::vector<const char *> domains;
+            std::string security, transport;
+        };
+        std::vector<ServerFields> fields(info.dnsOptions.servers.size());
+        std::vector<cwru_tunnel_dns_server_t> servers;
+        for (const auto &[priority, server] : info.dnsOptions.servers) {
+            auto &f = fields[servers.size()];
+            for (const auto &address : server.addresses)
+                f.addresses.push_back({text(address.address), static_cast<uint16_t>(address.port)});
+            for (const auto &domain : server.domains)
+                f.domains.push_back(text(domain.domain));
+            f.security = server.dnssec_string();
+            f.transport = server.transport_string();
+            servers.push_back({priority, f.addresses.data(), f.addresses.size(), f.domains.data(), f.domains.size(),
+                               text(f.security), text(f.transport), text(server.sni)});
+        }
+        std::vector<const char *> search;
+        for (const auto &domain : info.dnsOptions.search_domains)
+            search.push_back(text(domain.domain));
+        cwru_tunnel_connection_t snapshot{text(device.name), device.index,
+                                          device.ipv4.empty() ? nullptr : text(device.ipv4),
+                                          device.ipv6.empty() ? nullptr : text(device.ipv6),
+                                          text(info.serverHost), text(info.serverIp), servers.data(), servers.size(),
+                                          search.data(), search.size()};
+        emit({.kind = CWRU_TUNNEL_CONNECTED, .connection = &snapshot});
+    } catch (const InvalidText &) {
+        emit({.kind = CWRU_TUNNEL_OVERFLOW});
+    }
+}
+
 class BridgeClient final : public api::OpenVPNClient {
 public:
     BridgeClient(cwru_tunnel_event_fn deliver, void *context) : deliver_(deliver), context_(context) {}
@@ -32,10 +79,12 @@ public:
 
     bool start(const char *profile, const char *gui, const char *server)
     {
-        std::lock_guard lock(mutex_);
-        if (started_)
-            return false;
-        started_ = true;
+        {
+            std::lock_guard lock(mutex_);
+            if (started_)
+                return false;
+            started_ = true;
+        }
         api::Config config;
         config.content = profile;
         config.guiVersion = gui;
@@ -108,6 +157,10 @@ private:
 
     bool socket_protect(openvpn_io::detail::socket_type socket, std::string remote, bool ipv6) override
     {
+        if (has_nul(remote)) {
+            emit({.kind = CWRU_TUNNEL_OVERFLOW});
+            return false;
+        }
         std::unique_lock lock(mutex_);
         if (ipv6 || stopping_)
             return false;
@@ -125,9 +178,9 @@ private:
 
     bool tun_builder_new() override { pending_ = {}; return true; }
     bool tun_builder_set_layer(int layer) override { return layer == 3; }
-    bool tun_builder_add_address(const std::string &address, int prefix, const std::string &gateway, bool ipv6, bool) override
+    bool tun_builder_add_address(const std::string &address, int prefix, const std::string &gateway, bool ipv6, bool net30) override
     {
-        return pending_.add(address, prefix, gateway, ipv6);
+        return pending_.add(address, prefix, gateway, ipv6, net30);
     }
     bool tun_builder_set_mtu(int mtu) override
     {
@@ -166,51 +219,29 @@ private:
         return fd;
     }
 
-    void connected(const api::ConnectionInfo &info)
-    {
-        struct ServerFields {
-            std::vector<cwru_tunnel_dns_address_t> addresses;
-            std::vector<const char *> domains;
-            std::string security, transport;
-        };
-        std::vector<ServerFields> fields(info.dnsOptions.servers.size());
-        std::vector<cwru_tunnel_dns_server_t> servers;
-        for (const auto &[priority, server] : info.dnsOptions.servers) {
-            auto &f = fields[servers.size()];
-            for (const auto &address : server.addresses)
-                f.addresses.push_back({address.address.c_str(), static_cast<uint16_t>(address.port)});
-            for (const auto &domain : server.domains)
-                f.domains.push_back(domain.domain.c_str());
-            f.security = server.dnssec_string();
-            f.transport = server.transport_string();
-            servers.push_back({priority, f.addresses.data(), f.addresses.size(), f.domains.data(), f.domains.size(),
-                               f.security.c_str(), f.transport.c_str(), server.sni.c_str()});
-        }
-        std::vector<const char *> search;
-        for (const auto &domain : info.dnsOptions.search_domains)
-            search.push_back(domain.domain.c_str());
-        DeviceRecord device;
-        {
-            std::lock_guard lock(mutex_);
-            device = device_;
-        }
-        cwru_tunnel_connection_t snapshot{device.name.c_str(), device.index,
-                                          device.ipv4.empty() ? nullptr : info.vpnIp4.c_str(),
-                                          device.ipv6.empty() ? nullptr : info.vpnIp6.c_str(),
-                                          info.serverHost.c_str(), info.serverIp.c_str(), servers.data(), servers.size(),
-                                          search.data(), search.size()};
-        emit({.kind = CWRU_TUNNEL_CONNECTED, .connection = &snapshot});
-    }
     void event(const api::Event &e) override
     {
-        if (e.name == "CONNECTED")
-            connected(connection_info());
-        else
+        if (has_nul(e.name) || has_nul(e.info))
+            emit({.kind = CWRU_TUNNEL_OVERFLOW});
+        else if (e.name == "CONNECTED") {
+            DeviceRecord device;
+            {
+                std::lock_guard lock(mutex_);
+                device = device_;
+            }
+            connected(device, connection_info(), [this](const cwru_tunnel_event_t &value) { emit(value); });
+        } else
             emit({.kind = e.name == "INFO" ? CWRU_TUNNEL_INFO : CWRU_TUNNEL_STATE, .state = state_kind(e.name),
                   .name = e.name.c_str(), .info = e.info.c_str(), .is_error = e.error, .is_fatal = e.fatal});
     }
     void acc_event(const api::AppCustomControlMessageEvent &e) override
     {
+        if (e.protocol.size() >= CWRU_TUNNEL_INFO_BYTES ||
+            e.payload.size() > CWRU_TUNNEL_INFO_BYTES - 1 - e.protocol.size() ||
+            has_nul(e.protocol) || has_nul(e.payload)) {
+            emit({.kind = CWRU_TUNNEL_OVERFLOW});
+            return;
+        }
         auto info = e.protocol + ":" + e.payload;
         emit({.kind = CWRU_TUNNEL_APP_CONTROL, .info = info.c_str()});
     }

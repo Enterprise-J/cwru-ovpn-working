@@ -10,12 +10,12 @@ package enum OpenVPNProfile {
         case directive([String]), block(String), connection(String), metadata(String)
     }
     private static let directives: Set<String> = [
-        "allow-compression", "auth", "auth-nocache", "auth-retry", "auth-token", "auth-token-user", "auth-user-pass",
+        "auth", "auth-nocache", "auth-retry", "auth-token", "auth-token-user",
         "cipher", "client", "connect-retry", "connect-retry-max", "connect-timeout", "data-ciphers", "data-ciphers-fallback",
-        "dev", "dev-type", "explicit-exit-notify", "float", "fragment", "hand-window", "inactive", "key-direction", "keepalive",
+        "explicit-exit-notify", "float", "fragment", "hand-window", "inactive", "key-direction", "keepalive",
         "link-mtu", "mssfix", "mute", "mute-replay-warnings", "ncp-ciphers", "nobind", "persist-key", "persist-remote-ip",
         "persist-tun", "ping", "ping-exit", "ping-restart", "pull", "proto", "proto-force", "push-peer-info", "rcvbuf",
-        "remote", "remote-cert-eku", "remote-cert-ku", "remote-cert-tls", "remote-random", "remote-random-hostname",
+        "remote-cert-eku", "remote-cert-ku", "remote-cert-tls", "remote-random", "remote-random-hostname",
         "reneg-sec", "replay-window", "resolv-retry", "server-poll-timeout", "sndbuf", "socket-flags", "static-challenge",
         "tls-cipher", "tls-ciphersuites", "tls-client", "tls-version-max", "tls-version-min", "topology", "tran-window",
         "tun-mtu", "tun-mtu-extra", "verify-hash", "verify-x509-name", "verb"
@@ -55,13 +55,12 @@ package enum OpenVPNProfile {
         for option in try options(content, connection: connection) {
             switch option {
             case .connection(let body):
-                guard !connection else { throw unsupported }
                 let remote = try inspect(body, connection: true)
                 if blockRemote == nil { blockRemote = remote }
             case .metadata(let key):
-                guard contains(metadata, key) else { throw unsupported }
+                guard metadata.contains(key) else { throw unsupported }
             case .block(let name):
-                guard contains(blocks, name) else { throw unsupported }
+                guard blocks.contains(name) else { throw unsupported }
             case .directive(let arguments):
                 var args = arguments[...]
                 if !connection && args.count >= 3 && args.starts(with: ["setenv", "opt"]) { args = args.dropFirst(2) }
@@ -69,24 +68,28 @@ package enum OpenVPNProfile {
                 let values = args.dropFirst()
                 switch name {
                 case "setenv":
-                    guard let key = values.first, contains(environment, key) else { throw refused("setenv") }
+                    guard let key = values.first, environment.contains(key) else { throw refused("setenv") }
                 case "dev", "dev-type":
                     guard values.elementsEqual(["tun"]) else { throw refused(name == "dev" ? "dev" : "dev-type") }
                 case "allow-compression":
                     guard values.elementsEqual(["no"]) else { throw refused("allow-compression") }
                 case "auth-user-pass":
                     guard values.isEmpty else { throw refused("auth-user-pass") }
+                case "remote":
+                    guard let host = values.first else { throw refused("remote") }
+                    let admitted: String
+                    if NetworkValidation.isValidIPAddress(host) { admitted = host }
+                    else {
+                        admitted = NetworkValidation.normalizedDomain(host)
+                        guard NetworkValidation.isValidDomainName(admitted) else { throw refused("remote") }
+                    }
+                    if directRemote == nil { directRemote = admitted }
                 default:
-                    guard contains(directives, name) else { throw unsupported }
-                    if name == "remote", directRemote == nil { directRemote = values.first }
+                    guard directives.contains(name) else { throw unsupported }
                 }
             }
         }
         return directRemote ?? blockRemote
-    }
-
-    private static func contains(_ list: Set<String>, _ value: String) -> Bool {
-        value.utf8.allSatisfy { $0 < 128 } && list.contains(value)
     }
 
     private static func refused(_ name: StaticString) -> TunnelFailure {

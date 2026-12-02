@@ -59,6 +59,8 @@ case $tier in
       "$prefix/lib/libssl.a" "$prefix/lib/libcrypto.a" -o "$work/data-epoch"
     "$work/data-epoch"
     build_step swift_run build --build-tests ${testing_options[@]+"${testing_options[@]}"}
+    bin=$(swift_run build --show-bin-path)
+    "$bin/BridgeChecks"
     swift_run test --skip-build --skip PrivilegedTests --skip HarnessTests ${testing_options[@]+"${testing_options[@]}"}
     build_step swift_run build -c release
     awk -v root="$root/" '/warning:/ {

@@ -6,12 +6,13 @@ import PackageDescription
 #error("cwru-ovpn requires Apple Silicon.")
 #endif
 
-let deploymentTarget = ProcessInfo.processInfo.environment["CWRU_OVPN_MACOS_DEPLOYMENT_TARGET"] ?? "26.0"
+let environment = ProcessInfo.processInfo.environment
+let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let deploymentTarget = environment["CWRU_OVPN_MACOS_DEPLOYMENT_TARGET"] ?? "26.0"
 let minimumSupportedMacOSMajor = 26
 
 func appIdentityVersion() -> String {
-    let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        .appendingPathComponent("Sources/Model/AppIdentity.swift")
+    let source = repository.appendingPathComponent("Sources/Model/AppIdentity.swift")
     guard let contents = try? String(contentsOf: source, encoding: .utf8) else { return "unknown" }
     var version = "unknown"
     contents.enumerateLines { line, stop in
@@ -32,8 +33,6 @@ guard major >= minimumSupportedMacOSMajor else {
     fatalError("cwru-ovpn \(appIdentityVersion()) supports macOS \(minimumSupportedMacOSMajor) or later.")
 }
 
-let environment = ProcessInfo.processInfo.environment
-let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let parent = repository.deletingLastPathComponent().path
 
 func locate(_ candidates: [String?], _ label: String) -> String {
@@ -63,7 +62,9 @@ func libraryPrefix(_ variable: String, _ formula: String) -> String {
         return prefix
     }
     let paths = [environment[variable], prefix].compactMap { $0 } + brew.map { $0 + "/opt/" + formula }
-    return paths.first(where: FileManager.default.fileExists(atPath:)) ?? paths[0]
+    if let existing = paths.first(where: FileManager.default.fileExists(atPath:)) { return existing }
+    let base = brew.first(where: FileManager.default.fileExists(atPath:)) ?? brew[0]
+    return environment[variable] ?? prefix ?? (base + "/opt/" + formula)
 }
 let ssl = libraryPrefix("OPENSSL_PREFIX", "openssl@4")
 let lz4 = libraryPrefix("LZ4_PREFIX", "lz4")
@@ -78,6 +79,7 @@ let native: [CXXSetting] = [
     .define("ASIO_STANDALONE"), .define("USE_ASIO"), .define("HAVE_LZ4"), .define("USE_OPENSSL"),
     .define("CWRU_OVPN_DISABLE_REMOTE_BYPASS"), .define("USE_TUN_BUILDER")
 ]
+let bridgeFlags = native + [.unsafeFlags(["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow"])]
 let libraries: [LinkerSetting] = {
     if staticLink {
         let archives = [ssl + "/lib/libssl.a", ssl + "/lib/libcrypto.a", lz4 + "/lib/liblz4.a"]
@@ -94,10 +96,12 @@ let package = Package(
     targets: [
         .target(name: "COpenVPN3", cxxSettings: native + [.define("CWRU_OVPN_NATIVE_DNS_DISABLED", to: "1")]),
         .target(name: "COpenVPNBridge", dependencies: ["COpenVPN3"],
-                cxxSettings: native + [.unsafeFlags(["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow"])],
+                cxxSettings: bridgeFlags,
                 linkerSettings: libraries),
+        .executableTarget(name: "BridgeChecks", dependencies: ["COpenVPN3"], path: "Tests/BridgeChecks",
+                          cxxSettings: bridgeFlags + [.headerSearchPath("../../Sources/COpenVPNBridge/include")], linkerSettings: libraries),
         .target(name: "Tunnel", dependencies: ["Model", "COpenVPNBridge"], swiftSettings: [.swiftLanguageMode(.v6)]),
-        .testTarget(name: "TunnelTests", dependencies: ["Tunnel", "TestSupport", "Model", "COpenVPNBridge"], swiftSettings: [.swiftLanguageMode(.v6)]),
+        .testTarget(name: "TunnelTests", dependencies: ["Tunnel", "TestSupport", "Model", "Networking", "SystemAccess", "COpenVPNBridge"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "Model", swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "CSystemSupport", linkerSettings: [.linkedLibrary("resolv"), .linkedFramework("IOKit")]),
         .target(name: "SystemAccess", dependencies: ["Model", "CSystemSupport"], swiftSettings: [.swiftLanguageMode(.v6)]),

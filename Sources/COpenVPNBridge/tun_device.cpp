@@ -3,13 +3,12 @@
 #include <arpa/inet.h>
 #include <cstring>
 #include <net/if.h>
-#include <net/if_var.h>
 #include <netinet6/in6_var.h>
 #include <stdint.h>
 #include <sys/sockio.h>
 #include <openvpn/tun/mac/utun.hpp>
 
-bool PendingDevice::add(const std::string &address, int prefix, const std::string &gateway, bool ipv6)
+bool PendingDevice::add(const std::string &address, int prefix, const std::string &gateway, bool ipv6, bool net30)
 {
     const size_t capacity = ipv6 ? INET6_ADDRSTRLEN : INET_ADDRSTRLEN;
     if (prefix < 1 || prefix > (ipv6 ? 128 : 32) || address.size() >= capacity || gateway.size() >= capacity ||
@@ -27,7 +26,7 @@ bool PendingDevice::add(const std::string &address, int prefix, const std::strin
         if (v4 || inet_pton(AF_INET, address.c_str(), &value.local) != 1)
             return false;
         value.peer = value.local;
-        if (!gateway.empty() && inet_pton(AF_INET, gateway.c_str(), &value.peer) != 1)
+        if (!gateway.empty() && (net30 || gateway != "UNSPEC") && inet_pton(AF_INET, gateway.c_str(), &value.peer) != 1)
             return false;
         v4 = value;
     }

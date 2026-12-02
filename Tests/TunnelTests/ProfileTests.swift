@@ -1,9 +1,60 @@
+import COpenVPNBridge
 import Darwin
+import MachO
 import Foundation
 import Model
 import Testing
 import TestSupport
 import Tunnel
+
+struct CoreTest: TestTrait, TestScoping {
+    func provideScope(for test: Test, testCase: Test.Case?, performing function: @Sendable () async throws -> Void) async throws {
+        try await CoreScope.shared.run(function)
+    }
+}
+
+enum ChildCheck {
+    static let selected = ProcessInfo.processInfo.environment["CWRU_S5_CHILD"]
+
+    static func completed(_ name: String) throws {
+        try FileHandle.standardOutput.write(contentsOf: Data(("completed " + name + "\n").utf8))
+    }
+
+    static func run(_ name: String, test: String, configuration: Data? = nil) throws {
+        let args = ProcessInfo.processInfo.arguments
+        let bundleFlag = try #require(args.firstIndex(of: "--test-bundle-path"))
+        let bundle = args[bundleFlag + 1]
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: args[0])
+        child.arguments = ["--test-bundle-path", bundle, "--filter", test, bundle, "--testing-library", "swift-testing"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["CWRU_S5_CHILD"] = name
+        let runtimes = (0..<_dyld_image_count()).compactMap { _dyld_get_image_name($0).map(String.init(cString:)) }.filter { image in
+            ["asan", "tsan", "ubsan"].contains { sanitizer in image.hasSuffix("/libclang_rt." + sanitizer + "_osx_dynamic.dylib") }
+        }
+        if !runtimes.isEmpty {
+            let inherited = (environment["DYLD_INSERT_LIBRARIES"] ?? "").split(separator: ":").map(String.init)
+            environment["DYLD_INSERT_LIBRARIES"] = (runtimes + inherited.filter { !runtimes.contains($0) }).joined(separator: ":")
+        }
+        if let configuration {
+            environment["OPENSSL_CONF"] = "/dev/fd/0"
+            let input = Pipe()
+            try input.fileHandleForWriting.write(contentsOf: configuration)
+            try input.fileHandleForWriting.close()
+            child.standardInput = input.fileHandleForReading
+        }
+        child.environment = environment
+        let output = Pipe()
+        child.standardOutput = output
+        try child.run()
+        let bytes = try output.fileHandleForReading.readToEnd() ?? Data()
+        child.waitUntilExit()
+        #expect(child.terminationReason == .exit && child.terminationStatus == 0)
+        let proof = "completed " + name
+        try #require(String(decoding: bytes, as: UTF8.self).split(separator: "\n").contains(Substring(proof)))
+        print(proof)
+    }
+}
 
 struct ProfileTests {
     private func prepare(_ profile: String) throws -> PreparedProfile { try OpenVPNProfile.prepare(Data(profile.utf8)) }
@@ -20,9 +71,19 @@ struct ProfileTests {
         catch { return Message(error) }
     }
 
-    @Test func prepareOnce() throws {
+    @Test(CoreTest()) func prepareOnce() throws {
         let remote = "remote 192.0.2.1 1194 udp"
         let nested = Fixtures.profile.replacingOccurrences(of: remote, with: "<connection>\n\(remote)\n</connection>")
+        let folded = Fixtures.profile.replacingOccurrences(of: "192.0.2.1", with: "VPN.CASE.EDU.")
+        let named = try prepare(folded)
+        #expect(named.firstRemoteHost == "vpn.case.edu" && named.connectContent.utf8.suffix(folded.utf8.count).elementsEqual(folded.utf8))
+        for host in ["vpn..example", "-vpn.example", "vpn-.example", ":::"] {
+            let invalid = remote.replacingOccurrences(of: "192.0.2.1", with: host)
+            for text in [Fixtures.profile.replacingOccurrences(of: remote, with: invalid), Fixtures.profile + "\n" + invalid,
+                         Fixtures.profile + "\n<connection>\n" + invalid + "\n</connection>"] {
+                #expect(failure(Data(text.utf8)) == "OpenVPN profile directive 'remote' is not supported by cwru-ovpn.")
+            }
+        }
         let result = try prepare(nested)
         #expect(result.firstRemoteHost == "192.0.2.1")
         let expected = ["pull-filter ignore \"route ''\"", "pull-filter ignore \"route-ipv6 ''\"",
@@ -33,7 +94,7 @@ struct ProfileTests {
         #expect(try prepare(direct).firstRemoteHost == "192.0.2.2")
     }
 
-    @Test func forbiddenOptions() {
+    @Test(CoreTest()) func forbiddenOptions() {
         let forbidden = [
             "up script", "down script", "script-security 2", "plugin p", "log p", "log-append p", "status p",
             "tls-export-cert p", "tls-verify p", "writepid p", "ca p", "cert p", "key p", "auth-user-pass p",
@@ -50,43 +111,89 @@ struct ProfileTests {
             "<ca>x\nscript-security 2\n</ca>", "\u{a0}# comment", "\u{feff}client", "\u{feff}up p", "UP p", "\tup p",
             "--down p", "setenv opt http-proxy host 80", "unknown-fixture-marker v"
         ]
-        for option in forbidden {
+        let malformed = "<connection>\n<connection>\nremote host\n</connection>\n</connection>"
+        for option in forbidden + [malformed] {
             let error = failure(Data((Fixtures.profile + "\r\n" + option).utf8))
-            #expect(error != nil, "\(option)")
+            let expected: Message
+            switch option {
+            case "setenv", "setenv opt", "setenv opt setenv opt client", "setenv DYLD_INSERT_LIBRARIES p",
+                 "<connection>\nsetenv opt route 10.0.0.0\n</connection>":
+                expected = "OpenVPN profile directive 'setenv' is not supported by cwru-ovpn."
+            case "dev tap": expected = "OpenVPN profile directive 'dev' is not supported by cwru-ovpn."
+            case "dev-type tap": expected = "OpenVPN profile directive 'dev-type' is not supported by cwru-ovpn."
+            case "allow-compression yes", "allow-compression no extra":
+                expected = "OpenVPN profile directive 'allow-compression' is not supported by cwru-ovpn."
+            case "auth-user-pass p": expected = "OpenVPN profile directive 'auth-user-pass' is not supported by cwru-ovpn."
+            default:
+                expected = option == malformed ? "The profile could not be parsed." : "OpenVPN profile directive is not supported by cwru-ovpn."
+            }
+            #expect(error == expected, "\(option)")
             #expect(error?.text.contains("fixture-marker") == false)
         }
     }
 
-    @Test func inputBytes() {
+    @Test(CoreTest()) func inputBytes() throws {
         let valid = Data(Fixtures.profile.utf8)
-        #expect(failure(valid + [0]) != nil)
-        #expect(failure(valid + [0xff]) != nil)
+        let nul: Message = "OpenVPN 3 could not parse the profile: the profile contains a NUL byte."
+        #expect(failure(valid + [0]) == nul)
+        #expect(failure(valid + [0xff]) == "OpenVPN 3 could not parse the profile: the profile is not UTF-8 text.")
+        func padded(_ length: Int) -> Data {
+            let comment = "\n#" + String(repeating: "p", count: 126)
+            return valid + String(repeating: comment, count: length / 128 + 1).utf8.prefix(length - valid.count)
+        }
+        #expect(failure(padded(262_144)) == "The profile could not be parsed.")
+        #expect(failure(padded(262_145)) == "The profile could not be parsed.")
+        let exact = padded(262_143) + [0]
+        #expect(failure(exact) == nul)
+        #expect(failure(exact + [10]) == "The profile could not be parsed.")
+        for length in [260_730, 260_731] {
+            let bytes = padded(length)
+            #expect(cwru_profile_eligible(String(decoding: bytes, as: UTF8.self)) == CWRU_PROFILE_ELIGIBLE)
+            #expect(failure(bytes) == (length == 260_730 ? nil : "The profile could not be parsed."))
+        }
         let padding = String(repeating: "\n# padded", count: 34_000)
         let oversized = Data((Fixtures.profile + padding).utf8.prefix(263 * 1024))
         #expect(oversized.count == 263 * 1024)
         #expect(failure(oversized) == "The profile could not be parsed.")
     }
 
-    @Test func eligibility() {
+    @Test(CoreTest()) func eligibility() {
         let cases: [(String, Message)] = [
-            (Fixtures.profile + "\nauth-user-pass", "Only autologin certificate profiles are supported."),
-            (replacingBlock("key", with: nil), "Profiles that use an external certificate key are not supported."),
-            (replacingBlock("key", with: Self.encryptedKey), "Profiles with a password-protected private key are not supported."),
+            (Fixtures.profile + "\nauth-user-pass", "OpenVPN 3 could not parse the profile: Only autologin certificate profiles are supported."),
+            (replacingBlock("key", with: nil), "OpenVPN 3 could not parse the profile: Profiles that use an external certificate key are not supported."),
+            (replacingBlock("key", with: Self.encryptedKey), "OpenVPN 3 could not parse the profile: Profiles with a password-protected private key are not supported."),
             (replacingBlock("ca", with: "invalid-test-ca"), "The certificate, key or CA of the profile is not valid."),
             (replacingBlock("key", with: Self.unrelatedKey), "The certificate, key or CA of the profile is not valid.")
         ]
         for (profile, expected) in cases { #expect(failure(Data(profile.utf8)) == expected) }
     }
 
-    @Test func opensslConfiguration() async throws {
-        await #expect(processExitsWith: .success) {
-            try Fixtures.withRoot { root, _ in
-                let file = root.stateDirectory.deletingLastPathComponent().appending(path: "invalid.cnf")
-                try Data("invalid configuration without an equals sign\n".utf8).write(to: file)
-                guard setenv("OPENSSL_CONF", file.path, 1) == 0 else { exit(1) }
-                _ = try OpenVPNProfile.prepare(Data(Fixtures.profile.utf8))
+    @Test(CoreTest()) func opensslConfiguration() async throws {
+        let configuration = Data("invalid configuration without an equals sign\n".utf8)
+        guard let mode = ChildCheck.selected else {
+            for name in ["explicit", "eligibility", "create"] {
+                try ChildCheck.run(name, test: "ProfileTests/opensslConfiguration", configuration: configuration)
             }
+            return
         }
+        let args = ProcessInfo.processInfo.arguments
+        let flag = try #require(args.firstIndex(of: "--test-bundle-path"))
+        let bundle = try #require(dlopen(args[flag + 1], RTLD_NOLOAD | RTLD_LAZY))
+        defer { dlclose(bundle) }
+        let symbol = try #require(dlsym(bundle, "OPENSSL_init_ssl"))
+        let initialize = unsafeBitCast(symbol, to: (@convention(c) (UInt64, OpaquePointer?) -> Int32).self)
+        if mode == "explicit" { try #require(initialize(0x40, nil) == 1) }
+        if mode == "create" {
+            let created = cwru_tunnel_create({ _, _ in }, nil)
+            let handle = try #require(created)
+            cwru_tunnel_destroy(handle)
+        } else {
+            _ = try prepare(Fixtures.profile)
+        }
+        try #require(initialize(0x40, nil) == 1)
+        let remaining = try FileHandle.standardInput.readToEnd() ?? Data()
+        #expect(configuration.count - remaining.count == (mode == "explicit" ? 45 : 0))
+        try ChildCheck.completed(mode)
     }
 
     private static let encryptedKey = """

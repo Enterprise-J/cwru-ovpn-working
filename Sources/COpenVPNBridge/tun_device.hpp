@@ -11,7 +11,7 @@ struct PendingDevice {
     int mtu = 1500;
     bool block_ipv6 = false;
 
-    bool add(const std::string &address, int prefix, const std::string &gateway, bool ipv6);
+    bool add(const std::string &address, int prefix, const std::string &gateway, bool ipv6, bool net30);
 };
 
 struct DeviceRecord {

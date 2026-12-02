@@ -6,19 +6,29 @@ import Synchronization
 
 package final class TunnelClient: TunnelControlling, @unchecked Sendable {
     private final class Handle: @unchecked Sendable {
-        let pointer: OpaquePointer, instance: UInt64, receiver: TunnelEventReceiver
-        init?(instance: UInt64, receiver: TunnelEventReceiver) {
+        let pointer: OpaquePointer, receiver: TunnelEventReceiver
+        let calls = DispatchGroup()
+        init?(receiver: TunnelEventReceiver) {
             guard let pointer = cwru_tunnel_create({ context, event in
                 Unmanaged<TunnelEventReceiver>.fromOpaque(context!).takeUnretainedValue().receive(event!.pointee)
             }, Unmanaged.passUnretained(receiver).toOpaque()) else { return nil }
             self.pointer = pointer
-            self.instance = instance
             self.receiver = receiver
         }
     }
 
-    private struct State { var index: UInt32 = 0, handle: Handle? }
+    private struct State {
+        var instance: UInt64?, handle: Handle?
+        var index: UInt32 = 0
+        var stopRequested = false
+
+        func borrow() -> Handle? {
+            handle?.calls.enter()
+            return handle
+        }
+    }
     private let state = Mutex(State())
+    private let indexQueue = DispatchQueue(label: "cwru-ovpn.tunnel-index")
     private let coreLogToStandardError: Bool
     private let deliver: @MainActor @Sendable (UInt64, TunnelEvent) -> Void
 
@@ -28,41 +38,69 @@ package final class TunnelClient: TunnelControlling, @unchecked Sendable {
     }
 
     package func setPhysicalInterface(index: UInt32) {
-        state.withLock { value in
-            value.index = index
-            if let handle = value.handle { cwru_tunnel_set_physical_index(handle.pointer, index) }
+        indexQueue.sync {
+            let handle = state.withLock { value in
+                value.index = index
+                return value.borrow()
+            }
+            if let handle {
+                cwru_tunnel_set_physical_index(handle.pointer, index)
+                handle.calls.leave()
+            }
         }
     }
 
     package func start(instance: UInt64, profile: String, serverOverride: String?) throws {
-        let receiver = TunnelEventReceiver(coreLogToStandardError: coreLogToStandardError) { [self] event in
-            if event == .stopped {
-                let finished = state.withLock { value in
-                    let handle = value.handle!
-                    value.handle = nil
-                    return handle
-                }
-                deliver(instance, event)
-                DispatchQueue.global(qos: .utility).async { cwru_tunnel_destroy(finished.pointer) }
-            } else {
-                deliver(instance, event)
-            }
-        }
+        let failure = TunnelFailure("The OpenVPN client could not start.")
         try state.withLock { value in
-            let failure = TunnelFailure("The OpenVPN client could not start.")
-            guard value.handle == nil, let handle = Handle(instance: instance, receiver: receiver) else { throw failure }
-            cwru_tunnel_set_physical_index(handle.pointer, value.index)
-            guard cwru_tunnel_start(handle.pointer, profile, AppIdentity.reportedClientVersion.text, serverOverride) else {
-                cwru_tunnel_destroy(handle.pointer)
-                throw failure
+            guard value.instance == nil else { throw failure }
+            value.instance = instance
+            value.stopRequested = false
+        }
+        let receiver = TunnelEventReceiver(coreLogToStandardError: coreLogToStandardError, stopped: { [self] receiver in
+            let handle = state.withLock { value in
+                let handle = value.handle!
+                value.handle = nil
+                return handle
             }
-            value.handle = handle
+            handle.calls.notify(queue: .global(qos: .utility)) {
+                cwru_tunnel_destroy(handle.pointer)
+                receiver.append(.stopped)
+            }
+        }) { [self] event in
+            if event == .stopped { state.withLock { $0.instance = nil } }
+            deliver(instance, event)
+        }
+        guard let handle = Handle(receiver: receiver) else {
+            state.withLock { $0.instance = nil }
+            throw failure
+        }
+        handle.calls.enter()
+        let stop = indexQueue.sync {
+            let (index, stop) = state.withLock { value in
+                value.handle = handle
+                return (value.index, value.stopRequested)
+            }
+            cwru_tunnel_set_physical_index(handle.pointer, index)
+            return stop
+        }
+        if stop { cwru_tunnel_stop(handle.pointer) }
+        let started = cwru_tunnel_start(handle.pointer, profile, AppIdentity.reportedClientVersion.text, serverOverride)
+        handle.calls.leave()
+        if !started {
+            state.withLock { $0.handle = nil }
+            handle.calls.wait()
+            cwru_tunnel_destroy(handle.pointer)
+            state.withLock { $0.instance = nil }
+            throw failure
         }
     }
 
-    private func withHandle(_ instance: UInt64, _ body: (OpaquePointer) -> Void) {
-        state.withLock { value in
-            if let handle = value.handle, handle.instance == instance { body(handle.pointer) }
+    func withHandle(_ instance: UInt64, _ body: (OpaquePointer) -> Void) {
+        let handle = state.withLock { $0.instance == instance ? $0.borrow() : nil }
+        if let handle {
+            body(handle.pointer)
+            handle.calls.leave()
         }
     }
 
@@ -74,7 +112,17 @@ package final class TunnelClient: TunnelControlling, @unchecked Sendable {
         withHandle(instance) { cwru_tunnel_reconnect($0, afterSeconds) }
     }
 
-    package func stop(instance: UInt64) { withHandle(instance, cwru_tunnel_stop) }
+    package func stop(instance: UInt64) {
+        let handle = state.withLock { value -> Handle? in
+            guard value.instance == instance else { return nil }
+            value.stopRequested = true
+            return value.borrow()
+        }
+        if let handle {
+            cwru_tunnel_stop(handle.pointer)
+            handle.calls.leave()
+        }
+    }
 }
 
 final class TunnelEventReceiver: Sendable {
@@ -82,9 +130,13 @@ final class TunnelEventReceiver: Sendable {
     private let coreLogToStandardError: Bool
     private let deliver: @MainActor @Sendable (TunnelEvent) -> Void
 
-    init(coreLogToStandardError: Bool, deliver: @escaping @MainActor @Sendable (TunnelEvent) -> Void) {
+    private let stopped: @Sendable (TunnelEventReceiver) -> Void
+
+    init(coreLogToStandardError: Bool, stopped: @escaping @Sendable (TunnelEventReceiver) -> Void,
+         deliver: @escaping @MainActor @Sendable (TunnelEvent) -> Void) {
         self.coreLogToStandardError = coreLogToStandardError
         self.deliver = deliver
+        self.stopped = stopped
     }
 
     func receive(_ raw: cwru_tunnel_event_t) {
@@ -106,7 +158,10 @@ final class TunnelEventReceiver: Sendable {
             case CWRU_TUNNEL_CONNECTED:
                 event = .connected(try reader.snapshot(raw.connection!.pointee))
             case CWRU_TUNNEL_STOPPED:
-                event = .stopped
+                stopped(self)
+                return
+            case CWRU_TUNNEL_OVERFLOW:
+                event = nil
             default:
                 let info = try reader.text(raw.info, limit: EventReader.infoLimit)
                 switch raw.kind {
@@ -123,8 +178,12 @@ final class TunnelEventReceiver: Sendable {
         } catch {
             event = nil
         }
-        if buffer.withLock({ $0.append(event, bytes: reader.bytes) }) {
-            Task { @MainActor in
+        append(event, bytes: reader.bytes)
+    }
+
+    func append(_ event: TunnelEvent?, bytes: Int = 0) {
+        if buffer.withLock({ $0.append(event, bytes: bytes) }) {
+            DispatchQueue.main.async { [self] in
                 for pending in buffer.withLock({ $0.drain() }) { deliver(pending) }
             }
         }
@@ -147,7 +206,7 @@ final class TunnelEventReceiver: Sendable {
 
 private struct EventReader {
     struct Overflow: Error {}
-    static let infoLimit = 1024 * 1024
+    static let infoLimit = Int(CWRU_TUNNEL_INFO_BYTES)
     var bytes = 0
 
     mutating func text(_ pointer: UnsafePointer<CChar>?, limit: Int = 1024) throws -> String {
@@ -163,16 +222,24 @@ private struct EventReader {
 
     mutating func domains(_ array: UnsafePointer<UnsafePointer<CChar>?>?, _ count: Int) throws -> [String] {
         try UnsafeBufferPointer(start: array, count: count).map { pointer in
-            let domain = try NetworkValidation.normalizedDomain(text(pointer))
-            guard NetworkValidation.isValidDomainName(domain) else { throw TunnelFailure("The pushed search domain is invalid.") }
-            return domain
+            try NetworkValidation.normalizedDomain(text(pointer))
         }
     }
 
     mutating func snapshot(_ raw: cwru_tunnel_connection_t) throws -> TunnelSnapshot {
+        let excess = TunnelFailure("The VPN server pushed more DNS settings than this client accepts.")
+        var remainingAddresses = 16, remainingDomains = 32
+        guard raw.search_domain_count <= remainingDomains else { throw excess }
+        remainingDomains -= raw.search_domain_count
+        let rawServers = UnsafeBufferPointer(start: raw.servers, count: raw.server_count)
+        for server in rawServers {
+            guard server.address_count <= remainingAddresses, server.domain_count <= remainingDomains else { throw excess }
+            remainingAddresses -= server.address_count
+            remainingDomains -= server.domain_count
+        }
         let name = try text(raw.device), v4 = try text(raw.ipv4), v6 = try text(raw.ipv6)
         let serverHost = try text(raw.server_host), ip = try text(raw.server_ip)
-        let invalid = TunnelFailure("Invalid field in the connection snapshot")
+        let invalid = TunnelFailure("The VPN connection snapshot contains an invalid field.")
         let host: String
         if NetworkValidation.isValidIPAddress(serverHost) { host = serverHost }
         else {
@@ -181,31 +248,12 @@ private struct EventReader {
         }
         guard NetworkValidation.isSafeInterfaceName(name), v4.isEmpty || NetworkValidation.isValidIPv4Address(v4),
               v6.isEmpty || NetworkValidation.isValidIPv6Address(v6), NetworkValidation.isValidIPv4Address(ip) else { throw invalid }
-        let excess = TunnelFailure("The VPN server pushed more DNS settings than this client accepts.")
-        var remainingAddresses = 16, remainingDomains = 32
-        guard raw.search_domain_count <= remainingDomains else { throw excess }
-        remainingDomains -= raw.search_domain_count
         let search = try domains(raw.search_domains, raw.search_domain_count)
         var servers: [TunnelDNS.Server] = []
-        for server in UnsafeBufferPointer(start: raw.servers, count: raw.server_count) {
-            guard server.address_count <= remainingAddresses, server.domain_count <= remainingDomains else { throw excess }
-            remainingAddresses -= server.address_count
-            remainingDomains -= server.domain_count
+        for server in rawServers {
             let endpoints = UnsafeBufferPointer(start: server.addresses, count: server.address_count)
-            let addresses = try endpoints.map {
-                let address = try text($0.address)
-                guard NetworkValidation.isValidIPAddress(address) else {
-                    throw TunnelFailure("The pushed DNS endpoint requires an unsupported address or port.")
-                }
-                return address
-            }
-            let security = try text(server.security), transport = try text(server.transport)
-            let rawSNI = try text(server.sni)
-            let sni = NetworkValidation.normalizedDomain(rawSNI)
-            guard ["Unset", "Optional", "Yes", "No"].contains(security), ["Unset", "Plain", "HTTPS", "TLS"].contains(transport),
-                  rawSNI.isEmpty || NetworkValidation.isValidDomainName(sni) else {
-                throw TunnelFailure("The pushed DNS transport or security requirement is unsupported.")
-            }
+            let addresses = try endpoints.map { try text($0.address) }
+            let security = try text(server.security), transport = try text(server.transport), sni = try text(server.sni)
             servers.append(.init(priority: Int(server.priority), addresses: addresses, ports: endpoints.map(\.port),
                                  domains: try domains(server.domains, server.domain_count), security: security, transport: transport, sni: sni))
         }
@@ -222,10 +270,10 @@ extension OpenVPNProfile {
                 context, kind, arguments, count in
                 let list = context!.assumingMemoryBound(to: [Option].self)
                 let args = UnsafeBufferPointer(start: arguments, count: count)
-                let name = String(cString: args[0]!)
                 switch kind {
-                case CWRU_PROFILE_ACCESS_SERVER_METADATA: list.pointee.append(.metadata(name))
+                case CWRU_PROFILE_ACCESS_SERVER_METADATA: list.pointee.append(.metadata(String(cString: args[0]!)))
                 case CWRU_PROFILE_BLOCK:
+                    let name = String(cString: args[0]!)
                     list.pointee.append(name == "connection" ? .connection(String(cString: args[1]!)) : .block(name))
                 default: list.pointee.append(.directive(args.map { String(cString: $0!) }))
                 }
@@ -239,9 +287,9 @@ extension OpenVPNProfile {
         let message: Message
         switch cwru_profile_eligible(content) {
         case CWRU_PROFILE_ELIGIBLE: return
-        case CWRU_PROFILE_NOT_AUTOLOGIN: message = "Only autologin certificate profiles are supported."
-        case CWRU_PROFILE_EXTERNAL_KEY: message = "Profiles that use an external certificate key are not supported."
-        case CWRU_PROFILE_KEY_NEEDS_PASSWORD: message = "Profiles with a password-protected private key are not supported."
+        case CWRU_PROFILE_NOT_AUTOLOGIN: message = "OpenVPN 3 could not parse the profile: Only autologin certificate profiles are supported."
+        case CWRU_PROFILE_EXTERNAL_KEY: message = "OpenVPN 3 could not parse the profile: Profiles that use an external certificate key are not supported."
+        case CWRU_PROFILE_KEY_NEEDS_PASSWORD: message = "OpenVPN 3 could not parse the profile: Profiles with a password-protected private key are not supported."
         case CWRU_PROFILE_TLS_MATERIAL_INVALID: message = "The certificate, key or CA of the profile is not valid."
         default: message = "The profile could not be parsed."
         }

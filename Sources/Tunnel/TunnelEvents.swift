@@ -68,7 +68,7 @@ package enum TransportLog {
         while let last = bytes.last, space(last) { bytes = bytes.dropLast() }
         func equal(_ a: UInt8, _ b: UInt8) -> Bool { ((65...90).contains(a) ? a + 32 : a) == b }
         let route = "route_gateway_error".utf8
-        if bytes.indices.contains(where: { equal(bytes[$0], 114) && bytes[$0...].starts(with: route, by: equal) }) { return true }
+        if bytes.indices.contains(where: { bytes[$0...].starts(with: route, by: equal) }) { return true }
         let prefixes = ["udp send exception:", "transport error: udp connect error on ",
                         "transport error: tcpv4 connect error on ", "transport error: tcpv6 connect error on "]
         guard prefixes.contains(where: { bytes.starts(with: $0.utf8, by: equal) }) else { return false }

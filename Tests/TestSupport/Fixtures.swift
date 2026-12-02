@@ -86,3 +86,22 @@ extension Fixtures {
     </key>
     """
 }
+
+package actor CoreScope {
+    package static let shared = CoreScope()
+    private var occupied = false
+    private var waiting = [CheckedContinuation<Void, Never>]()
+
+    package func run(_ body: @Sendable () async throws -> Void) async rethrows {
+        if occupied {
+            await withCheckedContinuation { waiting.append($0) }
+        } else {
+            occupied = true
+        }
+        defer {
+            if waiting.isEmpty { occupied = false }
+            else { waiting.removeFirst().resume() }
+        }
+        try await body()
+    }
+}
