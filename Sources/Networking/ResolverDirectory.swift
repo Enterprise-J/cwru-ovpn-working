@@ -22,7 +22,7 @@ package struct ResolverDirectory: Sendable {
     package init(root: StateRoot) { self.root = root }
 
     static func validDomain(_ domain: String) -> Bool {
-        NetworkValidation.isValidDomainName(domain) && (try? AnchoredFileIO.validateComponent(domain)) != nil
+        domain.utf8.count <= 210 && NetworkValidation.isValidDomainName(domain) && (try? AnchoredFileIO.validateComponent(domain)) != nil
     }
 
     private func directory<T>(create: Bool = false, _ body: (Int32) throws -> T) throws -> T? {
@@ -67,27 +67,25 @@ package struct ResolverDirectory: Sendable {
         let file = openat(fd, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
         if file == -1 {
             if errno == ENOENT { return .missing }
-            if errno == ELOOP { return .independent(nil) }
+            if errno == ELOOP || errno == EOPNOTSUPP { return .independent(nil) }
             throw SystemFailure()
         }
         defer { close(file) }
         let info: stat
-        do { info = try SecureFile.regularFileInfo(file, owner: nil) }
-        catch {
-            var object = stat()
-            guard fstat(file, &object) == 0 else { throw SystemFailure() }
-            if object.st_mode & S_IFMT != S_IFREG || object.st_nlink != 1 || object.st_mode & 0o022 != 0 { return .independent(nil) }
-            throw error
-        }
-        guard info.st_size <= Self.maximumFileBytes else { return .independent(nil) }
-        let data = try FileIO.readAll(from: file, maximumBytes: Self.maximumFileBytes)
+        do { info = try SecureFile.regularFileInfo(file, owner: root.systemOwner) }
+        catch let error as SystemFailure where [EFTYPE, EMLINK, EPERM].contains(error.code) { return .independent(nil) }
         let mode = info.st_mode & 0o7777
-        let owned = info.st_uid == root.systemOwner.uid && info.st_gid == root.systemOwner.gid
-        if owned && (mode == 0o644 || (staged && name.hasSuffix(".tmp") && mode == 0o600)) {
-            if data.starts(with: (Self.marker + "\n").utf8) { return .managed(data) }
-            if staged, data.count < Self.marker.utf8.count, Self.marker.utf8.starts(with: data) { return .partial }
+        guard info.st_size <= Self.maximumFileBytes, mode == 0o644 || (staged && name.hasSuffix(".tmp") && mode == 0o600) else {
+            return .independent(nil)
         }
+        let data = try FileIO.readAll(from: file, maximumBytes: Self.maximumFileBytes)
+        if data.starts(with: (Self.marker + "\n").utf8) { return .managed(data) }
+        if staged && Self.marker.utf8.starts(with: data) { return .partial }
         return .independent(data)
+    }
+
+    private var directoryFull: NetworkFailure {
+        NetworkFailure("Installing these resolver files would exceed the 1,024-entry directory limit.")
     }
 
     private func names(_ fd: Int32) throws -> [String] {
@@ -154,28 +152,43 @@ package struct ResolverDirectory: Sendable {
         NetworkFailure("A resolver file for '\(host: name)' already exists and was not created by cwru-ovpn. Remove or back up /etc/resolver/\(host: name) and reconnect.")
     }
 
-    func recover(_ fd: Int32) throws {
-        for staged in try names(fd).sorted() {
+    @discardableResult
+    func recover(_ fd: Int32, changed: () -> Void = {}) throws -> Int {
+        let entries = try names(fd)
+        var count = entries.count
+        for staged in entries.sorted() {
             guard let domain = stagedDomain(staged) else { continue }
             switch try file(staged, in: fd, staged: true) {
             case .missing: continue
             case .managed where staged.hasSuffix(".remove"):
                 if case .missing = try file(domain, in: fd) {
+                    try Task.checkCancellation()
                     try AnchoredFileIO.rename(staged, in: fd, to: domain, in: fd, exchange: false)
+                    changed()
                     continue
                 }
             case .managed, .partial: break
             case .independent:
                 switch try file(domain, in: fd) {
                 case .missing:
+                    try Task.checkCancellation()
                     try AnchoredFileIO.rename(staged, in: fd, to: domain, in: fd, exchange: false)
+                    changed()
                     continue
-                case .managed: try AnchoredFileIO.rename(staged, in: fd, to: domain, in: fd, exchange: true)
+                case .managed:
+                    try Task.checkCancellation()
+                    try AnchoredFileIO.rename(staged, in: fd, to: domain, in: fd, exchange: true)
+                    changed()
+                    try AnchoredFileIO.removeFileIfPresent(in: fd, name: staged)
+                    count -= 1
+                    continue
                 default: continue
                 }
             }
-            try AnchoredFileIO.removeFileIfPresent(in: fd, name: staged)
+            try Task.checkCancellation()
+            if try AnchoredFileIO.removeFileIfPresent(in: fd, name: staged) { count -= 1 }
         }
+        return count
     }
 
     func verifyExchange(domain: String, staged: String, in fd: Int32) throws {
@@ -183,44 +196,62 @@ package struct ResolverDirectory: Sendable {
             guard case .managed = try file(staged, in: fd) else { throw conflict(domain) }
         } catch {
             try AnchoredFileIO.rename(staged, in: fd, to: domain, in: fd, exchange: true)
-            try AnchoredFileIO.removeFileIfPresent(in: fd, name: staged)
-            throw error
+            try discard(staged, in: fd, after: error)
         }
         try AnchoredFileIO.removeFileIfPresent(in: fd, name: staged)
     }
 
+    private func discard(_ staged: String, in fd: Int32, after error: any Error) throws -> Never {
+        try FileIO.withCleanup({ throw error }, cleanup: { _ = try AnchoredFileIO.removeFileIfPresent(in: fd, name: staged) })
+    }
+
     package func install(_ domains: [String], nameServers: [String]) throws -> Bool {
+        var changed = false
+        try install(domains, nameServers: nameServers) { changed = true }
+        return changed
+    }
+
+    func install(_ domains: [String], nameServers: [String], changed: () -> Void) throws {
         guard domains.isEmpty || !nameServers.isEmpty else { throw NetworkFailure("The fixed scoped DNS policy has no DNS servers.") }
-        return try directory(create: !domains.isEmpty) { fd in
-            try recover(fd)
+        try Task.checkCancellation()
+        _ = try directory(create: !domains.isEmpty) { fd in
+            var count = try recover(fd, changed: changed)
             var pending = [(String, Data)]()
             for domain in domains.uniqued() {
                 try check(domain)
                 let data = contents(domain: domain, nameServers: nameServers)
                 guard data.count <= Self.maximumFileBytes else { throw NetworkFailure.capacity }
-                switch try file(domain, in: fd) {
-                case .missing: pending.append((domain, data))
-                case .managed(let old): if old != data { pending.append((domain, data)) }
+                let current = try file(domain, in: fd)
+                switch current {
+                case .missing: break
+                case .managed(let old):
+                    if old == data { continue }
                 default: throw conflict(domain)
                 }
+                guard count < 1024 else { throw directoryFull }
+                if case .missing = current { count += 1 }
+                pending.append((domain, data))
             }
             for (name, data) in pending {
                 try Task.checkCancellation()
                 let staged = try AnchoredFileIO.stageFile(data, in: fd, for: name, owner: root.systemOwner, mode: 0o644)
-                do { try AnchoredFileIO.rename(staged, in: fd, to: name, in: fd, exchange: false) }
-                catch let e as SystemFailure where e.code == EEXIST {
+                do {
+                    try Task.checkCancellation()
+                    try AnchoredFileIO.rename(staged, in: fd, to: name, in: fd, exchange: false)
+                    changed()
+                } catch let e as SystemFailure where e.code == EEXIST {
                     do {
                         guard case .managed = try file(name, in: fd) else { throw conflict(name) }
+                        try Task.checkCancellation()
                         try AnchoredFileIO.rename(staged, in: fd, to: name, in: fd, exchange: true)
+                        changed()
                     } catch {
-                        try AnchoredFileIO.removeFileIfPresent(in: fd, name: staged)
-                        throw error
+                        try discard(staged, in: fd, after: error)
                     }
                     try verifyExchange(domain: name, staged: staged, in: fd)
-                }
+                } catch { try discard(staged, in: fd, after: error) }
             }
-            return !pending.isEmpty
-        } ?? false
+        }
     }
 
     func verifyRemoval(domain: String, staged: String, original: Data, in fd: Int32) throws {
@@ -234,18 +265,28 @@ package struct ResolverDirectory: Sendable {
     }
 
     package func remove(_ domains: [String]) throws -> [String] {
+        try remove(domains, changed: {})
+    }
+
+    @discardableResult
+    func remove(_ domains: [String], changed: () -> Void) throws -> [String] {
         try directory { fd in
-            try recover(fd)
-            var removed = [String]()
+            try recover(fd, changed: changed)
+            var removed = [String](), firstError: (any Error)?
             for domain in domains.uniqued() {
-                try check(domain)
-                guard case .managed(let original) = try file(domain, in: fd) else { continue }
-                try Task.checkCancellation()
-                let staged = ".\(domain).\(UUID().uuidString).remove"
-                try AnchoredFileIO.rename(domain, in: fd, to: staged, in: fd, exchange: false)
-                try verifyRemoval(domain: domain, staged: staged, original: original, in: fd)
-                removed.append(domain)
+                do {
+                    try check(domain)
+                    guard case .managed(let original) = try file(domain, in: fd) else { continue }
+                    try Task.checkCancellation()
+                    let staged = ".\(domain).\(UUID().uuidString).remove"
+                    try AnchoredFileIO.rename(domain, in: fd, to: staged, in: fd, exchange: false)
+                    changed()
+                    try verifyRemoval(domain: domain, staged: staged, original: original, in: fd)
+                    removed.append(domain)
+                } catch is CancellationError { throw CancellationError() }
+                catch { if firstError == nil { firstError = error } }
             }
+            if let firstError { throw firstError }
             return removed
         } ?? []
     }

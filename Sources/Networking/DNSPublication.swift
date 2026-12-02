@@ -1,4 +1,3 @@
-import Foundation
 import Model
 import SystemAccess
 
@@ -51,11 +50,15 @@ enum DNSPublication {
                 }
             }
         }
-        return list
+        return list.filter { $0.domain != nil || !$0.nameServers.isEmpty || !$0.searchDomains.isEmpty }
     }
 
     static func addresses(_ ips: [String]) -> [String] {
-        ips.map { NetworkValidation.isValidIPv6Address($0) ? IPRoute.canonicalIPv6($0)!.addressString : $0 }.uniqued()
+        ips.map { ip in
+            guard NetworkValidation.isValidIPv6Address(ip) else { return ip }
+            let address = IPRoute.canonicalIPv6(ip)!.addressString
+            return ip.unicodeScalars.firstIndex(of: "%").map { address + ip[$0...] } ?? address
+        }.uniqued()
     }
 
     static func domains(_ strings: [String]) -> Set<String> { Set(strings.map(NetworkValidation.normalizedDomain)) }
@@ -94,7 +97,7 @@ enum DNSPublication {
 
     static func split(_ resolvers: [ActiveDNSResolver], files: ResolverScan, policy: CampusNetworkPolicy, retained: [String],
                           known: [String], vpnServers: [String], vpnDomains: [String], baselineServers: [String],
-                          baselineDomains: [String], dhcpDomains: [String], pendingServers: [String], pendingDomains: [String]) -> Split {
+                          baselineDomains: [String], dhcpDomains: [String], pendingServers: [String], pendingDomains: [String], checkDefault: Bool = true) -> Split {
         let baseline = Set(addresses(baselineServers)), physicalDomains = domains(baselineDomains + dhcpDomains)
         let vpn = Set(addresses(policy.dnsServers + CampusNetworkPolicy.fixedDNSServers + vpnServers + pendingServers)).subtracting(baseline)
         let pending = Set(addresses(pendingServers)).subtracting(baseline)
@@ -102,7 +105,7 @@ enum DNSPublication {
         let withdrawn = domains(pendingDomains).subtracting(physicalDomains)
         let retained = domains(retained), names = domains(known + CampusNetworkPolicy.fixedResolverDomains + CampusNetworkPolicy.bootstrapDomains)
         let servers = Set(addresses(policy.dnsServers))
-        let defaults = resolvers.filter(\.isDefault)
+        let defaults = checkDefault ? resolvers.filter(\.isDefault) : []
         if defaults.contains(where: { !Set(addresses($0.nameServers)).isDisjoint(with: vpn) }) { return .serverLeak }
         if defaults.contains(where: { resolver in
             domains(resolver.searchDomains).subtracting(physicalDomains).contains { search.contains($0) || CampusNetworkPolicy.isCWRUDomain($0) }
@@ -112,29 +115,39 @@ enum DNSPublication {
             let domain = NetworkValidation.normalizedDomain(resolver.domain!)
             let ips = Set(addresses(resolver.nameServers))
             let kept = retained.contains { domain == $0 || domain.hasSuffix("." + $0) } && resolver.port == 53 && ips.isSubset(of: servers)
-            let bootstrap = CampusNetworkPolicy.bootstrapDomains.contains(domain) && files.managed[domain] != nil
+            let bootstrap = CampusNetworkPolicy.bootstrapDomains.contains(domain) && files.managed.keys.contains { NetworkValidation.normalizedDomain($0) == domain }
             let stale = !domains(resolver.searchDomains).isDisjoint(with: withdrawn)
                 || (!bootstrap && !kept && (names.contains(domain) || !ips.isDisjoint(with: pending)))
-            if stale && !(files.independent[domain].map { ips.isSubset(of: Set(addresses($0))) } ?? false) { return .mismatched }
+            if stale && !files.independent.contains(where: { name, servers in
+                NetworkValidation.normalizedDomain(name) == domain && ips.isSubset(of: Set(addresses(servers)))
+            }) { return .mismatched }
         }
         return .matches
     }
 }
 
-package func converge<T: Sendable>(until deadline: ContinuousClock.Instant, clock: any SessionClock, wakeOn changes: AsyncStream<NetworkChange>,
-                                    resample: Duration, consecutive: Int = 1, _ evaluate: () throws -> (satisfied: Bool, value: T)) async throws -> T {
+package func converge(until deadline: ContinuousClock.Instant, clock: any SessionClock, wakeOn changes: AsyncStream<NetworkChange>,
+                                    resample: Duration, consecutive: Int = 1, _ evaluate: () throws -> Bool) async throws -> Bool {
     let (wakes, trigger) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     let notifications = Task {
         for await _ in changes { trigger.yield(()) }
     }
     defer { notifications.cancel(); trigger.finish() }
     var iterator = wakes.makeAsyncIterator(), count = 0
+    var lastCounted: ContinuousClock.Instant?
     while true {
         try Task.checkCancellation()
+        guard clock.now < deadline else { return false }
         let sample = try evaluate()
-        count = sample.satisfied ? count + 1 : 0
-        if count >= consecutive || clock.now >= deadline { return sample.value }
-        let next = min(deadline, clock.now + resample)
+        let instant = clock.now
+        guard instant < deadline else { return false }
+        if !sample { count = 0; lastCounted = nil }
+        else if lastCounted.map({ $0 + resample <= instant }) ?? true {
+            count += 1
+            if count == consecutive { return true }
+            lastCounted = instant
+        }
+        let next = min(deadline, instant + resample)
         let timer = Task {
             try await clock.sleep(until: next)
             trigger.yield(())

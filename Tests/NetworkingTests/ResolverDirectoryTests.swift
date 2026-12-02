@@ -56,12 +56,18 @@ struct ResolverDirectoryTests {
             defer { close(fd) }
             for suffix in ["tmp", "remove"] {
                 let name = ".\(domain).\(UUID()).\(suffix)", stage = dir.appending(path: name)
-                for bytes in [Data(), Data("# Managed".utf8), managed] {
+                for bytes in [Data(), Data("# Managed".utf8), Data(ResolverDirectory.marker.utf8), managed] {
                     try bytes.write(to: stage)
                     try files.recover(fd)
                     #expect(!FileManager.default.fileExists(atPath: stage.path))
                 }
                 try FileManager.default.removeItem(at: url)
+                if suffix == "remove" {
+                    try managed.write(to: stage)
+                    try files.recover(fd)
+                    #expect(try Data(contentsOf: url) == managed)
+                    try FileManager.default.removeItem(at: url)
+                }
                 try independent.write(to: stage)
                 try files.recover(fd)
                 #expect(try Data(contentsOf: url) == independent)
@@ -101,9 +107,86 @@ struct ResolverDirectoryTests {
             #expect(link(target.path, url.path) == 0)
             try refused()
             #expect(mkfifo(dir.appending(path: "!fifo").path, 0o600) == 0)
+            _ = try files.install(["existing.test"], nameServers: ["::1"])
+            for i in 4..<1024 { try Data().write(to: dir.appending(path: "!\(i)")) }
             #expect(files.scan().failure == nil)
-            for i in 3..<1025 { try Data().write(to: dir.appending(path: "!\(i)")) }
+            for domain in ["existing.test", "new.test"] {
+                #expect(throws: NetworkFailure.self) { try files.install([domain], nameServers: ["::2"]) }
+            }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).count == 1024)
+            try Data().write(to: dir.appending(path: "!last"))
             #expect(files.scan().failure == "/etc/resolver holds more than 1,024 entries, so its files cannot be checked.")
+        }
+    }
+}
+
+extension ResolverDirectoryTests {
+    @Test func recoverableDomainLength() throws {
+        try Fixtures.withRoot { root, _ in
+            let dir = ResolverDirectory(root: root), name = String(repeating: "abc.", count: 52) + "ab", long = name + "c"
+            #expect(try dir.install([name], nameServers: ["::1"]))
+            #expect(try dir.remove([name]) == [name])
+            #expect(throws: NetworkFailure.self) { try dir.install([long], nameServers: ["::1"]) }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: root.resolverDirectory.path).isEmpty)
+            let url = root.resolverDirectory.appending(path: long)
+            try dir.contents(domain: long, nameServers: ["::1"]).write(to: url)
+            #expect(chmod(url.path, 0) == 0)
+            let scan = dir.scan()
+            #expect(scan.failure == nil && scan.managed.isEmpty && scan.independent.isEmpty)
+        }
+    }
+
+    @Test func independentEvidence() throws {
+        try Fixtures.withRoot { root, _ in
+            let dir = ResolverDirectory(root: root), name = "Case.Edu", url = root.resolverDirectory.appending(path: name)
+            _ = try dir.install(["managed.test"], nameServers: ["::1"])
+            try Data("nameserver 192.0.2.2\n".utf8).write(to: url)
+            #expect(chmod(url.path, 0o644) == 0)
+            #expect(dir.scan().independent[name] == ["192.0.2.2"])
+            #expect(chmod(url.path, 0o600) == 0)
+            #expect(dir.scan().independent[name] == [])
+            #expect(chmod(url.path, 0o644) == 0)
+            let fd = open(url.path, O_RDONLY)
+            guard fd != -1 else { throw SystemFailure() }
+            defer { close(fd) }
+            let text = "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow:append\n"
+            guard let acl = acl_from_text(text) else { throw SystemFailure() }
+            defer { acl_free(UnsafeMutableRawPointer(acl)) }
+            guard acl_set_fd_np(fd, acl, ACL_TYPE_EXTENDED) == 0 else { throw SystemFailure() }
+            let scan = dir.scan()
+            #expect(scan.failure == nil && scan.independent[name] == [])
+            #expect(throws: NetworkFailure.self) { try dir.install([name], nameServers: ["::1"]) }
+            #expect(try dir.remove([name, "managed.test"]) == ["managed.test"])
+            #expect(try Data(contentsOf: url) == Data("nameserver 192.0.2.2\n".utf8))
+        }
+    }
+
+    @Test func batchRemovalKeepsFirstError() throws {
+        try Fixtures.withRoot { root, _ in
+            let files = ResolverDirectory(root: root)
+            _ = try files.install(["last.test"], nameServers: ["::1"])
+            #expect(throws: NetworkFailure.self) { try files.remove(["bad/name", "last.test"]) }
+            #expect(files.scan().managed.isEmpty)
+        }
+    }
+}
+
+extension ResolverDirectoryTests {
+    @Test func cancelledStageRecovery() async throws {
+        try await Fixtures.withNetwork { root, _, _, _ in
+            let files = ResolverDirectory(root: root), dir = root.resolverDirectory
+            _ = try files.install(["case.edu"], nameServers: ["::1"])
+            let stage = dir.appending(path: ".case.edu.\(UUID()).tmp")
+            try Data(ResolverDirectory.marker.utf8).write(to: stage)
+            let task = Task {
+                let fd = open(dir.path, O_RDONLY | O_DIRECTORY)
+                guard fd != -1 else { throw SystemFailure() }
+                defer { close(fd) }
+                withUnsafeCurrentTask { $0?.cancel() }
+                try files.recover(fd)
+            }
+            await #expect(throws: CancellationError.self) { try await task.value }
+            #expect(try Data(contentsOf: stage) == Data(ResolverDirectory.marker.utf8))
         }
     }
 }

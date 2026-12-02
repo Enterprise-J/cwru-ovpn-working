@@ -81,12 +81,13 @@ package struct Journal: Codable, Equatable, Sendable {
             func values<T: Decodable>(_ type: T.Type, _ key: CodingKeys) throws -> [T?] {
                 try c.decode([Element<T>].self, forKey: key).map(\.value)
             }
-            func object<T: Decodable>(_ type: T.Type, _ key: CodingKeys) throws -> [T?] {
-                guard c.contains(key) else { return [] }
-                return [try c.decode(Element<T>.self, forKey: key).value]
+            if c.contains(.physical) {
+                journal.physical = checked(try c.decode(Element<Physical>.self, forKey: .physical).value, by: Journal.accepts)
             }
-            filter(physical: try object(Physical.self, .physical), withdrawal: try object(Withdrawal.self, .dnsWithdrawal),
-                   domains: try values(String.self, .resolverDomains), changes: try values(ServiceChange.self, .serviceChanges),
+            if c.contains(.dnsWithdrawal) {
+                journal.dnsWithdrawal = checked(try c.decode(Element<Withdrawal>.self, forKey: .dnsWithdrawal).value, by: Journal.accepts)
+            }
+            filter(domains: try values(String.self, .resolverDomains), changes: try values(ServiceChange.self, .serviceChanges),
                    rejects: try values(String.self, .ipv6Rejects), transports: try values(TransportRoute.self, .transportRoutes))
         }
 
@@ -94,11 +95,17 @@ package struct Journal: Codable, Equatable, Sendable {
 
         init(checking value: Journal) {
             self.init(session: value.session, owner: value.owner)
-            filter(physical: value.physical.map { [$0] } ?? [], withdrawal: value.dnsWithdrawal.map { [$0] } ?? [],
-                   domains: value.resolverDomains, changes: value.serviceChanges, rejects: value.ipv6Rejects, transports: value.transportRoutes)
+            if let physical = value.physical { journal.physical = checked(physical, by: Journal.accepts) }
+            if let withdrawal = value.dnsWithdrawal { journal.dnsWithdrawal = checked(withdrawal, by: Journal.accepts) }
+            filter(domains: value.resolverDomains, changes: value.serviceChanges, rejects: value.ipv6Rejects, transports: value.transportRoutes)
         }
 
-        private mutating func filter(physical: [Physical?], withdrawal: [Withdrawal?], domains: [String?],
+        private mutating func checked<T>(_ value: T?, by rule: (T) -> Bool) -> T? {
+            guard let value, rule(value) else { invalid += 1; return nil }
+            return value
+        }
+
+        private mutating func filter(domains: [String?],
                                      changes: [ServiceChange?], rejects: [String?], transports: [TransportRoute?]) {
             func accepted<T>(_ values: [T?], cap: Int, validate: (T) -> Bool, equal: (T, T) -> Bool) -> [T] {
                 var result = [T]()
@@ -109,8 +116,6 @@ package struct Journal: Codable, Equatable, Sendable {
                 }
                 return result
             }
-            journal.physical = accepted(physical, cap: 1, validate: Journal.accepts, equal: ==).first
-            journal.dnsWithdrawal = accepted(withdrawal, cap: 1, validate: Journal.accepts, equal: ==).first
             journal.resolverDomains = accepted(domains, cap: 32, validate: ResolverDirectory.validDomain, equal: ==)
             journal.serviceChanges = accepted(changes, cap: 4, validate: Journal.accepts) { $0.kind == $1.kind && $0.serviceID == $1.serviceID }
             journal.ipv6Rejects = accepted(rejects, cap: 2, validate: Journal.halves.contains, equal: ==)
@@ -125,9 +130,13 @@ package enum JournalStore {
     private static let limit = 65536
 
     package static func read(in root: StateRoot) -> JournalRead {
+        read(in: root, ownedBy: root.systemOwner)
+    }
+
+    static func read(in root: StateRoot, ownedBy owner: FileOwner) -> JournalRead {
         do {
             let data = try root.withStateDirectory(create: false) {
-                try SecureFile.readRegularFile(in: $0, name: StateRoot.journalName, owner: root.systemOwner, mode: 0o600, maximumBytes: limit)
+                try SecureFile.readRegularFile(in: $0, name: StateRoot.journalName, owner: owner, mode: 0o600, maximumBytes: limit)
             }
             let claims = try StrictJSON.decode(Journal.Claims.self, from: data)
             return .loaded(claims.journal, invalidClaims: claims.invalid)
@@ -137,7 +146,10 @@ package enum JournalStore {
 
     package static func write(_ journal: Journal, durable: Bool, in root: StateRoot, holding lock: LifecycleLock) throws {
         guard Journal.Claims(checking: journal).invalid == 0 else { throw NetworkFailure.capacity }
-        let data = try StrictJSON.encode(journal)
+        try writeEncoded(StrictJSON.encode(journal), durable: durable, in: root, holding: lock)
+    }
+
+    static func writeEncoded(_ data: Data, durable: Bool, in root: StateRoot, holding lock: LifecycleLock) throws {
         guard data.count <= limit else { throw NetworkFailure.capacity }
         try withExtendedLifetime(lock) {
             try root.withStateDirectory(create: true) {

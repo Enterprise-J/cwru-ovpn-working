@@ -1,4 +1,3 @@
-import Foundation
 import Model
 
 package struct HealthCheck: Sendable, Equatable {
@@ -11,7 +10,14 @@ package struct NetworkObservation: Sendable {
     package let resolverFiles: ResolverScan, lookups: [String: RouteLookup?], physicalIPv6Mode: String?, dhcpSearchDomains: [String]
 
     func through(_ name: String, _ destination: String) -> Bool {
-        guard let lookup = lookups[destination] ?? nil else { return false }
+        Self.through(name, destination) { lookups[$0] ?? nil }
+    }
+
+    static func through(_ name: String, _ destination: String, lookup: (String) throws -> RouteLookup?) rethrows -> Bool {
+        if let zone = destination.unicodeScalars.firstIndex(of: "%") {
+            return destination.unicodeScalars.suffix(from: destination.unicodeScalars.index(after: zone)).elementsEqual(name.unicodeScalars)
+        }
+        guard let lookup = try lookup(destination) else { return false }
         return !lookup.isRejected && lookup.interface == name
     }
 }
@@ -31,7 +37,7 @@ package struct PolicyAssessment: Sendable {
 
     package let missingRoutes: [RouteSpec], unexpectedRoutes: [RouteEntry], overrides: [Message]
     package let resolverDrift: [String], staleResolvers: [String], dnsFault: Message?, ipv6Fault: Message?
-    let routingFault: Message?
+    let preDNSFault: Message?, routingFault: Message?
     private let settlingDNS: Bool, checks: [HealthCheck]
     package var failure: Message? { routingFault ?? ipv6Fault ?? dnsFault }
     package var isClean: Bool { failure == nil }
@@ -42,7 +48,8 @@ package struct PolicyAssessment: Sendable {
     }
 
     package static func lookupTargets(mode: AppTunnelMode, policy: CampusNetworkPolicy, inputs: HealthInputs) -> [String] {
-        (policy.dnsServers + inputs.pushedServers + inputs.fullServers + (mode == .split ? public4 + public6.prefix(2) : public6)).uniqued()
+        let extra = mode == .split ? public4 + public6.prefix(2) : inputs.pushedServers + inputs.fullServers + public6
+        return (policy.dnsServers + extra).uniqued()
     }
 
     package init(mode: AppTunnelMode, policy: CampusNetworkPolicy, inputs: HealthInputs, observation o: NetworkObservation, settling: Bool) {
@@ -85,7 +92,7 @@ package struct PolicyAssessment: Sendable {
                 if moreSpecific && !scoped {
                     let gatewayOK: Bool = switch entry.gateway {
                     case .interface: true
-                    case .address(let address): address == inputs.vpnIPv4 || address == inputs.vpnIPv6
+                    case .address(let address): address == inputs.vpnIPv4 || address == inputs.vpnIPv6.flatMap(IPRoute.canonicalIPv6)?.addressString
                     case .linkLayer: false
                     }
                     if !(own && gatewayOK && entry.interface == "lo0" && entry.flags.contains(.host) && !entry.flags.blocksTraffic) {
@@ -106,22 +113,38 @@ package struct PolicyAssessment: Sendable {
             return r.prefixLength == 0 && entry.interface == name && entry.flags.contains(.interfaceScope)
         }
         let missing = missingRoutes
-        func routeCheck(_ v6Family: Bool) -> HealthCheck {
-            func inFamily(_ destination: RouteDestination) -> Bool {
-                switch destination { case .ipv4: !v6Family; case .ipv6: v6Family; case .unrepresentable: false }
+        let identityFault: Message? = o.interfaces.contains { $0.name == name && $0.index == inputs.tunnelIndex } ? nil : "tunnel interface is missing"
+        let campusReachable = mode == .full || policy.dnsServers.allSatisfy { o.through(name, $0) }
+        func member(_ destination: RouteDestination, ipv6: Bool) -> Bool {
+            switch destination { case .ipv4: !ipv6; case .ipv6: ipv6; case .unrepresentable: false }
+        }
+        func requiredRoutes(_ v6Family: Bool) -> Message? {
+            if let identityFault { return identityFault }
+            if (v6Family ? o.ipv6 : o.ipv4).contains(where: { $0.destination == .unrepresentable }) {
+                return v6Family ? "Could not inspect public IPv6 routing safely." : "Could not inspect public IPv4 routing safely."
             }
+            if let entry = competing.first(where: { member($0.destination, ipv6: v6Family) }) { return "physical routes override protected destinations: \(address: entry.destination.text)" }
+            if let spec = missing.first(where: { member($0.destination, ipv6: v6Family) }) {
+                if case .gateway = spec.target { return spec.installFailure }
+                if mode == .full { return "Failed to secure full-tunnel IPv4 traffic." }
+                return "missing on \(interface: name): \(address: spec.destination.text)"
+            }
+            if !v6Family && !campusReachable { return "Failed to secure split-tunnel routing." }
+            return nil
+        }
+        let required4 = requiredRoutes(false), required6 = requiredRoutes(true)
+        func routeCheck(_ v6Family: Bool) -> HealthCheck {
             let title: Message = v6Family ? "ipv6-routes" : "routes"
             let family: Message = v6Family ? "IPv6" : "IPv4"
             let count = v6Family ? v6.count : v4.count
-            let fault: Message?
-            if !o.interfaces.contains(where: { $0.name == name && $0.index == inputs.tunnelIndex }) { fault = "tunnel interface is missing" }
-            else if (v6Family ? o.ipv6 : o.ipv4).contains(where: { $0.destination == .unrepresentable }) { fault = "Could not inspect the routing table safely." }
-            else if let entry = drift.first(where: { inFamily($0.destination) }) { fault = "unexpected VPN routes: \(address: entry.destination.text)" }
-            else if let entry = competing.first(where: { inFamily($0.destination) }) { fault = "physical routes override protected destinations: \(address: entry.destination.text)" }
-            else if let spec = missing.first(where: { inFamily($0.destination) }) { fault = "missing on \(interface: name): \(address: spec.destination.text)" }
-            else if mode == .split && !v6Family && (!policy.dnsServers.allSatisfy { o.through(name, $0) } || (scopedDefault && Self.public4.contains { o.through(name, $0) })) {
-                fault = "Failed to secure split-tunnel routing."
-            } else { fault = nil }
+            var fault = v6Family ? required6 : required4
+            if fault == nil, let entry = drift.first(where: { member($0.destination, ipv6: v6Family) }) {
+                fault = mode == .full ? "Failed to secure full-tunnel IPv4 traffic." : "unexpected VPN routes: \(address: entry.destination.text)"
+            }
+            if fault == nil && mode == .split && !v6Family && scopedDefault && Self.public4.contains(where: {
+                guard let route = o.lookups[$0] ?? nil else { return true }
+                return route.interface == name && !route.isRejected
+            }) { fault = "Failed to secure split-tunnel routing." }
             let suffix: Message = count == 1 ? "" : "s"
             return .init(status: fault == nil ? .pass : .fail, name: title,
                          detail: fault ?? "\(count) split \(family) route\(suffix) on \(interface: name)")
@@ -129,10 +152,18 @@ package struct PolicyAssessment: Sendable {
         let ipv4Check = routeCheck(false), ipv6Routes = routeCheck(true)
         routingFault = [ipv4Check, ipv6Routes].first { $0.status == .fail }?.detail
 
+        preDNSFault = mode == .full ? routingFault : required4 ?? required6
+
         let desired = Self.domains(mode, policy: policy, ipv6: inputs.vpnIPv6 != nil)
         let servers = mode == .split ? policy.dnsServers : inputs.fullServers
-        resolverDrift = desired.filter { o.resolverFiles.managed[$0] != ResolverDirectory.bytes(domain: $0, servers: servers) }
-        staleResolvers = Set(o.resolverFiles.managed.keys).subtracting(desired + CampusNetworkPolicy.bootstrapDomains).sorted()
+        resolverDrift = desired.filter { domain in
+            let expected = ResolverDirectory.bytes(domain: domain, servers: servers)
+            return !o.resolverFiles.managed.contains { name, data in
+                NetworkValidation.normalizedDomain(name) == NetworkValidation.normalizedDomain(domain) && data == expected
+            }
+        }
+        let retained = DNSPublication.domains(desired + CampusNetworkPolicy.bootstrapDomains)
+        staleResolvers = o.resolverFiles.managed.keys.filter { !retained.contains(NetworkValidation.normalizedDomain($0)) }.sorted()
         let fileFault: Message?
         if let error = o.resolverFiles.failure { fileFault = error }
         else if let domain = (resolverDrift + staleResolvers).first { fileFault = "scoped files differ: \(host: domain)" }
@@ -187,14 +218,15 @@ package struct PolicyAssessment: Sendable {
         })
         let subnet = connected.count == 1 ? connected.first : nil
         let ordinaryHosts = Set(o.ipv4.compactMap { entry -> RouteDestination? in
-            guard entry.interface == physical, !entry.flags.contains(.interfaceScope), entry.flags.contains([.isStatic, .host]),
+            guard entry.interface == physical, !entry.flags.contains(.interfaceScope), entry.flags.contains(.isStatic),
+                  case .ipv4(let host) = entry.destination, host.prefixLength == 32 || entry.flags.contains(.host),
                   case .interface = entry.gateway else { return nil }
             return entry.destination
         })
         return o.ipv4.filter { entry in
             guard entry.interface != input.tunnelName, case .ipv4(let r) = entry.destination, r.prefixLength != 0 else { return false }
             guard special.contains(where: { IPRoute.ipv4Route(r, contains: $0) }) || !nonPublic.contains(where: { IPRoute.ipv4Route($0, contains: r) }) else { return false }
-            if transport.contains(where: entry.matches) { return false }
+            if transport.contains(where: { $0.destination == entry.destination }) { return !transport.contains(where: entry.matches) }
             let onPhysical = entry.interface == physical, scoped = entry.flags.contains(.interfaceScope)
             let link: Bool = if case .interface = entry.gateway { true } else { false }
             if r.prefixLength != 32 {
@@ -206,7 +238,7 @@ package struct PolicyAssessment: Sendable {
             if entry.isLinkLayerNeighbor {
                 return r.networkAddress == gateway ? !(onPhysical && witnessed) : !(onLink && (onPhysical || (own && entry.interface == "lo0")))
             }
-            return !(onPhysical && entry.flags.contains([.host, .isStatic]) && link && (onLink || r.networkAddress == gateway) && (!scoped || witnessed))
+            return !(onPhysical && entry.flags.contains(.isStatic) && link && (onLink || r.networkAddress == gateway) && (!scoped || witnessed))
         }
     }
 

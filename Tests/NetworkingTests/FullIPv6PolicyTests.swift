@@ -9,10 +9,15 @@ import Testing
 
 struct FullIPv6PolicyTests {
     @Test func refusalsBeforeMutation() async throws {
-        for useCLAT in [false, true] {
+        for scenario in ["missing", "manual", "clat"] {
             try await withNetwork(.full) { f in
-                let unsupported = try ProtocolConfiguration(enabled: true, fields: ["ConfigMethod": "Manual"])
-                f.system.edit { if useCLAT { $0.clat = true } else { $0.configs["service-A"]?[.ipv6] = unsupported } }
+                let unsupported = try ProtocolConfiguration(enabled: true, fields: scenario == "missing" ? [:] : ["ConfigMethod": "Manual"])
+                f.system.edit { $0.clat = scenario == "clat" }
+                f.system.record { point in
+                    if scenario != "clat" && point.operation == .configuration("service-A", .ipv6) && !point.after {
+                        f.system.edit { $0.configs["service-A"]?[.ipv6] = unsupported }
+                    }
+                }
                 let before = try f.journal
                 guard case .failed = await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) else { Issue.record("Unsupported uplink accepted"); return }
                 #expect(try f.journal == before)
@@ -75,6 +80,49 @@ struct FullIPv6PolicyTests {
                 f.system.edit { $0.routes = before + [.init(destination: .ipv6(IPRoute.canonicalIPv6(prefix)!), gateway: .interface(4), flags: [], interface: "en0")] }
                 let o = try NetworkEngine.observe(f.system, root: f.root, mode: .full, policy: .fixed, inputs: input)
                 #expect((PolicyAssessment(mode: .full, policy: .fixed, inputs: input, observation: o, settling: false).ipv6Fault == nil) == safe)
+            }
+        }
+    }
+}
+
+extension FullIPv6PolicyTests {
+    @Test func foreignRejectHalf() async throws {
+        try await withNetwork { f in
+            let foreign = RouteEntry(destination: RouteSpec.reject("::/1").destination, gateway: .address("::1"), flags: [.blackhole, .isStatic], interface: "lo0")
+            let before = try f.journal
+            f.system.edit { $0.routes.append(foreign) }
+            guard case .failed = await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) else { Issue.record("Foreign half accepted"); return }
+            #expect(try f.journal == before)
+            #expect(f.system.snapshot.routes.contains(foreign))
+        }
+    }
+
+    @Test func containmentAtStabilization() async throws {
+        for fault in ["v4", "v6", "half", "identity"] {
+            let clock = ManualClock()
+            try await withNetwork(.full, clock: clock) { (f: NetworkFixture) async throws in
+                let sampling = Mutex(false)
+                f.system.record { point in
+                    if point.operation == .changes && point.after { sampling.withLock { $0 = true } }
+                    if point.operation == .resolvers && !point.after && sampling.withLock({ $0 }) {
+                        f.system.edit { state in
+                            let bad = RouteEntry(destination: .unrepresentable, gateway: .interface(4), flags: [], interface: "en0")
+                            switch fault {
+                            case "v4": state.invalidIPv4 = [bad]
+                            case "v6": state.invalidIPv6 = [bad]
+                            case "half": state.routes.removeAll { $0.destination == .ipv4(PolicyAssessment.halves[0]) }
+                            default: state.interfaces.removeAll { $0.name == f.tunnel.name }
+                            }
+                        }
+                        clock.advance(by: .milliseconds(100))
+                        f.system.signal(.routes)
+                    }
+                }
+                #expect(await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) == .failed("Failed to secure full-tunnel IPv6 traffic."))
+                let j = try f.journal
+                #expect(j.dnsWithdrawal == nil && j.serviceChanges.map(\.kind) == [.ipv6])
+                #expect(ResolverDirectory(root: f.root).scan().managed.isEmpty)
+                #expect(!f.system.log.contains { $0.operation == .replace("service-A", .dns) })
             }
         }
     }

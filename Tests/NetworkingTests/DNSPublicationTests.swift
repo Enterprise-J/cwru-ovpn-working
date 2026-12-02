@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Model
 import SystemAccess
@@ -26,6 +27,7 @@ struct DNSPublicationTests {
         #expect(resolvers[1].domain == "cwru.edu")
         #expect(resolvers[2].port == 5353 && resolvers[2].nameServers == ["fe80::1%en0"])
         #expect(try DNSPublication.parse("No DNS configuration available").isEmpty)
+        #expect(try DNSPublication.parse("DNS configuration\nresolver #1\nreach : 2").isEmpty)
     }
 
     @Test func refusedGrammar() {
@@ -118,7 +120,7 @@ extension DNSPublicationTests {
                 var count = 0
                 return try await converge(until: deadline, clock: clock, wakeOn: events, resample: .milliseconds(200)) {
                     count += 1
-                    return (scenario != "deadline" && count == 2, count)
+                    return count == 2
                 }
             }
             _ = await iterator.next()
@@ -130,9 +132,119 @@ extension DNSPublicationTests {
             }
             if scenario == "cancel" {
                 await #expect(throws: CancellationError.self) { try await task.value }
-            } else { #expect(try await task.value == 2) }
+            } else { #expect(try await task.value == (scenario != "deadline")) }
             send.finish()
             sleeping.finish()
+        }
+    }
+}
+
+extension DNSPublicationTests {
+    @Test func sampleDeadlineAndStreak() async throws {
+        let clock = ManualClock(), deadline = clock.now + .seconds(1)
+        let (events, send) = AsyncStream<NetworkChange>.makeStream()
+        let late = try await converge(until: deadline, clock: clock, wakeOn: events, resample: .milliseconds(50)) {
+            clock.advance(by: .seconds(1))
+            return true
+        }
+        #expect(!late)
+        let expired = try await converge(until: deadline, clock: clock, wakeOn: events, resample: .milliseconds(50)) {
+            Issue.record("Sample started at expiry")
+            return true
+        }
+        #expect(!expired)
+        for reset in [false, true] {
+            let (sleeps, sleeping) = AsyncStream<Void>.makeStream()
+            let observed = ObservedClock(sleeping: sleeping)
+            let (changes, change) = AsyncStream<NetworkChange>.makeStream()
+            var waits = sleeps.makeAsyncIterator()
+            let samples = Task {
+                defer { sleeping.finish() }
+                var count = 0
+                let result = try await converge(until: observed.now + .seconds(2), clock: observed, wakeOn: changes, resample: .milliseconds(50), consecutive: 2) {
+                    count += 1
+                    return !reset || count != 2
+                }
+                return (result, count)
+            }
+            _ = await waits.next()
+            observed.time.advance(by: .milliseconds(1))
+            change.yield(.routes)
+            _ = await waits.next()
+            observed.time.advance(by: .milliseconds(49))
+            change.yield(.configuration)
+            if reset {
+                _ = await waits.next()
+                observed.time.advance(by: .milliseconds(50))
+            }
+            let (result, count) = try await samples.value
+            #expect(result && count == (reset ? 4 : 3))
+            sleeping.finish()
+            change.finish()
+        }
+        send.finish()
+    }
+
+    @Test func zonedIdentityAndRouting() throws {
+        let servers = DNSPublication.addresses(["FE80:0::1%en0", "fe80::1%utun3", "fe80::1%en0"])
+        #expect(servers == ["fe80::1%en0", "fe80::1%utun3"])
+        let effective = servers.filter { NetworkObservation.through("utun3", $0) { _ in Issue.record("Lookup of zoned server"); return nil } }
+        #expect(effective == ["fe80::1%utun3"])
+    }
+}
+
+extension DNSPublicationTests {
+    @Test func healthRowsAndSettling() async throws {
+        try await withNetwork { f in
+            var input = try await f.enforce(.split)
+            func assess(_ mode: AppTunnelMode, settling: Bool) throws -> PolicyAssessment {
+                let o = try NetworkEngine.observe(f.system, root: f.root, mode: mode, policy: .fixed, inputs: input)
+                return PolicyAssessment(mode: mode, policy: .fixed, inputs: input, observation: o, settling: settling)
+            }
+            let split = try assess(.split, settling: false).healthChecks()
+            #expect(split.map(\.name) == ["routes", "ipv6-routes", "dns", "resolvers", "ipv6"])
+            #expect(split.allSatisfy { $0.status == .pass })
+            var published = try f.system.resolvers()
+            published[0].searchDomains = ["case.edu"]
+            f.system.edit { $0.publication = published }
+            let leaking = try assess(.split, settling: true)
+            #expect(!leaking.isSafeWhileSettling && leaking.healthChecks().first { $0.name == "dns" }?.status == .warn)
+            published[0].nameServers = CampusNetworkPolicy.fixedDNSServers
+            f.system.edit { $0.publication = published }
+            #expect(try assess(.split, settling: false).healthChecks().first { $0.name == "dns" }?.status == .fail)
+            let restricted = CampusNetworkPolicy(ipv4Routes: Array(CampusNetworkPolicy.fixedIPv4Routes.dropLast()),
+                                                 dnsDomains: CampusNetworkPolicy.fixedDNSDomains, dnsServers: CampusNetworkPolicy.fixedDNSServers)
+            let view = try NetworkEngine.observe(f.system, root: f.root, mode: .split, policy: restricted, inputs: input)
+            let gaps = PolicyAssessment(mode: .split, policy: restricted, inputs: input, observation: view, settling: false)
+            #expect(gaps.healthChecks().first { $0.name == "cwru-routes" }?.status == .warn)
+            let directory = f.root.resolverDirectory.path
+            guard chmod(directory, 0o777) == 0 else { throw SystemFailure() }
+            let unreadable = try assess(.split, settling: false)
+            #expect(unreadable.healthChecks().first { $0.name == "resolvers" }?.status == .warn)
+            guard chmod(directory, 0o755) == 0 else { throw SystemFailure() }
+            f.system.edit { $0.publication = nil }
+            input = try await f.enforce(.full)
+            #expect(try assess(.full, settling: false).healthChecks().first?.status == .pass)
+            let supplemental = try f.system.resolvers().filter { !$0.isDefault }
+            f.system.edit { $0.publication = supplemental }
+            let recovering = try assess(.full, settling: true)
+            #expect(recovering.isSafeWhileSettling && recovering.healthChecks().first?.status == .warn)
+            #expect(try assess(.full, settling: false).healthChecks().first?.status == .fail)
+        }
+    }
+
+    @Test func mixedCaseIndependentWithdrawal() async throws {
+        try await withNetwork { f in
+            let files = ResolverDirectory(root: f.root)
+            _ = try files.install(["Case.Edu"], nameServers: ["::1"])
+            let path = f.root.resolverDirectory.appending(path: "Case.Edu")
+            try Data("nameserver 192.0.2.2\n".utf8).write(to: path)
+            #expect(chmod(path.path, 0o644) == 0)
+            f.system.edit { $0.publication = [.init(isScoped: false, port: 53, domain: "case.edu", nameServers: ["192.0.2.2"], searchDomains: [])] }
+            #expect(await f.engine.withdrawDNS() == nil)
+            #expect(chmod(path.path, 0o600) == 0)
+            #expect(await f.engine.withdrawDNS() == NetworkFailure.splitDNS.message)
+            #expect(try Data(contentsOf: path) == Data("nameserver 192.0.2.2\n".utf8))
         }
     }
 }

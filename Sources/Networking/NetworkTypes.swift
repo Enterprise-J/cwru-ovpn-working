@@ -181,6 +181,7 @@ extension InterfaceInfo {
 }
 
 extension TransportRoute {
+    var deletionFailure: NetworkFailure { NetworkFailure("Failed to delete the cwru-ovpn-owned route \(address: spec.destination.text).") }
     static func accepts(_ address: String) -> Bool {
         guard let ip = IPRoute.canonicalIPv4Address(address) else { return false }
         let first = ip >> 24
@@ -190,6 +191,7 @@ extension TransportRoute {
 }
 
 extension RouteSpec {
+    var installFailure: Message { "Failed to install the cwru-ovpn-managed route \(address: destination.text)." }
     static func reject(_ prefix: String) -> Self {
         Self(destination: .ipv6(IPRoute.canonicalIPv6(prefix)!), target: .rejectLoopback, scopedTo: nil)
     }
@@ -238,6 +240,10 @@ package struct ProtocolConfiguration: Codable, Equatable, Sendable {
               format == .binary else { throw NetworkFailure.capacity }
         fields.removeValue(forKey: kSCResvInactive as String)
         return fields
+    }
+
+    var ipv6Method: String? {
+        get throws { (try fields()?[kSCPropNetIPv6ConfigMethod as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
     }
 
     private static func keys(_ kind: ServiceProtocol) -> [String] {

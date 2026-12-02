@@ -19,7 +19,7 @@ struct JournalTests {
         return ["enabled": true, "propertyList": data.base64EncodedString()]
     }
 
-    private func widest(quotes: Int) throws -> Journal {
+    private func widest(session: UUID, escaped: Bool) throws -> Journal {
         let domains = (100..<204).map { suffix in
             String(suffix) + String(repeating: "a", count: 60) + "." + String(repeating: "b", count: 63) + "." +
             String(repeating: "c", count: 63) + "." + String(repeating: "d", count: 61)
@@ -28,15 +28,14 @@ struct JournalTests {
         let iface = "en1234567890123"
         let configuration = try ProtocolConfiguration(enabled: false, fields: plistFields(size: 2048))
         #expect(configuration.propertyList?.count == 2048)
-        let base = quotes / 6, extra = quotes % 6
+        let alphabet = escaped ? ["\"", "\\"] : ["a", "b"]
         let ids = (0..<4).map { n in
-            let count = base + (n == 3 ? extra : 0)
-            return String(repeating: "\"", count: count) + String(repeating: "a", count: 255 - count) + ["a", "b", "c", "d"][n]
+            String(repeating: alphabet[0], count: 254) + alphabet[n / 2] + alphabet[n % 2]
         }
-        var j = Journal(session: UUID(), owner: 501)
+        var j = Journal(session: session, owner: 501)
         j.physical = .init(interface: iface, serviceID: ids[0])
         j.serviceChanges = ids.map { .init(serviceID: $0, kind: .ipv6, original: configuration, previous: configuration, desired: configuration) }
-        j.resolverDomains = Array(domains[..<32])
+        j.resolverDomains = domains[..<32].map { String($0.prefix(210)) }
         j.ipv6Rejects = Journal.halves
         j.dnsWithdrawal = .init(serviceID: ids[0], servers: Array(ips[16...]), searchDomains: Array(domains[64...]), baselineServers: Array(ips[..<16]),
                                 baselineSearchDomains: Array(domains[32..<48]), baselineDefaultSearchDomains: Array(domains[48..<64]))
@@ -47,28 +46,33 @@ struct JournalTests {
     @Test func capsAndEncodedSize() throws {
         try Fixtures.withRoot { root, _ in
             let lock = try LifecycleLock(in: root)
-            let base = try widest(quotes: 0)
+            let base = try widest(session: UUID(), escaped: false)
             func write(_ j: Journal) throws { try JournalStore.write(j, durable: true, in: root, holding: lock) }
             let path = root.stateDirectory.appending(path: StateRoot.journalName)
             try write(base)
-            let plain = try Data(contentsOf: path)
-            let atLimit = try widest(quotes: 65536 - plain.count)
-            try write(atLimit)
-            guard case .loaded(atLimit, 0) = JournalStore.read(in: root) else { Issue.record("Round trip failed"); return }
-            let before = try Data(contentsOf: path)
-            #expect(before.count == 65536)
-            let over = try widest(quotes: 65537 - plain.count)
-            #expect(try StrictJSON.encode(over).count == 65537)
+            let escaped = try widest(session: base.session, escaped: true)
+            try write(escaped)
+            guard case .loaded(escaped, 0) = JournalStore.read(in: root) else { Issue.record("Round trip failed"); return }
+            var before = try Data(contentsOf: path)
+            before.append(Data(repeating: 32, count: 65536 - before.count))
+            try JournalStore.writeEncoded(before, durable: true, in: root, holding: lock)
+            #expect(try Data(contentsOf: path) == before)
+            guard case .loaded(escaped, 0) = JournalStore.read(in: root) else { Issue.record("Padded journal failed to load"); return }
+            let over = before + Data([32])
+            do { try JournalStore.writeEncoded(over, durable: true, in: root, holding: lock); Issue.record("Accepted oversized encoding") }
+            catch let e as NetworkFailure { #expect(e.message == NetworkFailure.capacity.message) }
+            #expect(try Data(contentsOf: path) == before)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: root.stateDirectory.path) == [StateRoot.journalName])
             func refused(_ value: Journal) throws {
                 do { try write(value); Issue.record("Accepted oversized or invalid journal") }
                 catch let e as NetworkFailure { #expect(e.message == NetworkFailure.capacity.message) }
                 #expect(try Data(contentsOf: path) == before)
                 #expect(try FileManager.default.contentsOfDirectory(atPath: root.stateDirectory.path) == [StateRoot.journalName])
             }
-            try refused(over)
             let mutations: [(inout Journal) -> Void] = [
                 { $0.physical = .init(interface: "en0", serviceID: String(repeating: "s", count: 257)) },
                 { $0.physical = .init(interface: String(repeating: "e", count: 16), serviceID: "A") },
+                { $0.physical = .init(interface: "e" + String(repeating: "\u{301}", count: 8), serviceID: "A") },
                 { $0.resolverDomains.append("extra.test") }, { $0.resolverDomains[0] += "a" },
                 { $0.ipv6Rejects.append("2000::/3") }, { j in
                     let config = j.serviceChanges[0].original
@@ -85,6 +89,8 @@ struct JournalTests {
             var j = base
             j.serviceChanges[0].desired = malformed
             try refused(j)
+            try over.write(to: path)
+            guard case .unreadable = JournalStore.read(in: root) else { Issue.record("Oversized file loaded"); return }
         }
     }
 
@@ -124,13 +130,13 @@ struct JournalTests {
             dict["extra"] = true
             guard case .unreadable = try put(dict) else { Issue.record("Unknown envelope key accepted"); return }
             dict = original
-            dict["resolverDomains"] = ["case.edu", "../x", "bad\0name", String(repeating: "a", count: 300), "case.edu"]
+            dict["resolverDomains"] = ["case.edu", "../x", "bad\0name", (String(repeating: "abc.", count: 52) + "end"), "case.edu"]
             dict["ipv6Rejects"] = ["::/1", "8000::/1", "2000::/3"]
             let route = (original["transportRoutes"] as! [[String: String]])[0]
             var changes = original["serviceChanges"] as! [[String: Any]]
             changes += [changes[0]]
             dict["serviceChanges"] = changes
-            for (key, value) in [("address", "::1"), ("address", "host.example"), ("gateway", "router"), ("interface", "utun3"), ("interface", "lo0"), ("interface", "en/0")] {
+            for (key, value) in [("address", "::1"), ("address", "host.example"), ("gateway", "router"), ("interface", "utun3"), ("interface", "lo0"), ("interface", "en/0"), ("interface", "e" + String(repeating: "\u{301}", count: 8))] {
                 var bad = route; bad[key] = value
                 dict["transportRoutes"] = [route, bad, route]
                 guard case .loaded(let valid, 8) = try put(dict) else { Issue.record("Incorrect invalid claim count"); continue }
@@ -166,14 +172,10 @@ struct JournalTests {
             #expect(chmod(url.path, 0o620) == 0)
             unreadable()
             #expect(chmod(url.path, 0o600) == 0)
-            var groups = [gid_t](repeating: 0, count: Int(NGROUPS_MAX))
-            let count = getgroups(Int32(groups.count), &groups)
-            let other = try #require(groups.prefix(Int(count)).first { $0 != account.gid })
-            #expect(chown(url.path, account.uid, other) == 0)
-            unreadable()
-            #expect(chown(url.path, account.uid, account.gid) == 0)
-            try Data(repeating: 32, count: 65537).write(to: url)
-            unreadable()
+            let other = FileOwner(uid: account.uid ^ 1, gid: account.gid)
+            guard case .unreadable(SystemFailure(EPERM).message) = JournalStore.read(in: root, ownedBy: other) else {
+                Issue.record("Accepted a journal owned by a different UID"); return
+            }
             try FileManager.default.removeItem(at: url)
             #expect(mkfifo(url.path, 0o600) == 0)
             unreadable()

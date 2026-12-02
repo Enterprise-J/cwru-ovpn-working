@@ -10,7 +10,7 @@ package final class FakeSystemNetwork: SystemNetwork {
     package enum Operation: Equatable, Sendable {
         case routes(Int32), lookup(String), add(RouteSpec), delete(RouteSpec), interfaces, primary, service(String)
         case configuration(String, ServiceProtocol), replace(String, ServiceProtocol), dynamic(String, Bool)
-        case resolvers, clat(String), flush, refresh(String), changes
+        case apply(String, ServiceProtocol), resolvers, clat(String), flush, refresh(String), changes
     }
     package struct Point: Equatable, Sendable {
         package let operation: Operation, after: Bool
@@ -18,11 +18,15 @@ package final class FakeSystemNetwork: SystemNetwork {
     package struct State: Sendable {
         package var routes: [RouteEntry], interfaces: [InterfaceInfo]
         package var primary: String?, serviceIDs: [String: String], configs: [String: [ServiceProtocol: ProtocolConfiguration]]
+        package var invalidIPv4 = [RouteEntry](), invalidIPv6 = [RouteEntry]()
+        package var unapplied = [String: [ServiceProtocol: ProtocolConfiguration]]()
         package var dynamicServers = ["192.168.1.1"], dynamicDomains = ["home.test"]
         package var dhcpServers = ["192.168.1.1"], dhcpDomains = ["home.test"]
         package var publication: [ActiveDNSResolver]?, lookups = [String: RouteLookup?]()
         package var clat = false, preserveDeletes = false
     }
+
+    private struct FakeInspectionFailure: MessageError { let message: Message }
 
     private struct Trace {
         var log = [Point]()
@@ -69,11 +73,12 @@ package final class FakeSystemNetwork: SystemNetwork {
 
     package func routes(_ family: Int32) throws -> [RouteEntry] {
         try call(.routes(family)) {
-            snapshot.routes.filter {
+            let state = snapshot
+            return (family == AF_INET ? state.invalidIPv4 : state.invalidIPv6) + state.routes.filter {
                 switch $0.destination {
                 case .ipv4: family == AF_INET
                 case .ipv6: family == AF_INET6
-                case .unrepresentable: true
+                case .unrepresentable: false
                 }
             }
         }
@@ -82,6 +87,7 @@ package final class FakeSystemNetwork: SystemNetwork {
     package func lookup(_ destination: String) throws -> RouteLookup? {
         try call(.lookup(destination)) { () -> RouteLookup? in
             let s = snapshot
+            guard !destination.utf8.contains(37) else { throw SystemFailure(EINVAL) }
             if let result = s.lookups[destination] { return result }
             var best: (RouteEntry, Int)?
             for route in s.routes where !route.flags.contains(.interfaceScope) {
@@ -165,9 +171,13 @@ package final class FakeSystemNetwork: SystemNetwork {
             try state.withLock { state in
                 guard let configs = state.configs[serviceID] else { throw SystemFailure(ENOENT) }
                 let live = try configs[kind] ?? ProtocolConfiguration(enabled: nil, fields: nil)
+                if state.unapplied[serviceID]?[kind] == nil { state.unapplied[serviceID, default: [:]][kind] = live }
                 state.configs[serviceID]?[kind] = try live.merging(desired, from: expected, for: kind)
             }
-            signal(.configuration)
+            try call(.apply(serviceID, kind)) {
+                edit { $0.unapplied[serviceID]?.removeValue(forKey: kind) }
+                signal(.configuration)
+            }
         }
     }
 
@@ -182,20 +192,20 @@ package final class FakeSystemNetwork: SystemNetwork {
         try call(.resolvers) {
             let s = snapshot
             if let fixed = s.publication { return fixed }
-            let fields = try s.primary.flatMap { s.serviceIDs[$0] }.flatMap { try s.configs[$0]?[.dns]?.fields() }
+            let fields = try s.primary.flatMap { s.serviceIDs[$0] }.flatMap { try (s.unapplied[$0]?[.dns] ?? s.configs[$0]?[.dns])?.fields() }
             var list = [ActiveDNSResolver(isScoped: false, port: 53, domain: nil, nameServers: fields?[kSCPropNetDNSServerAddresses as String] as? [String] ?? s.dynamicServers,
                                           searchDomains: fields?[kSCPropNetDNSSearchDomains as String] as? [String] ?? s.dynamicDomains)]
-            if FileManager.default.fileExists(atPath: root.resolverDirectory.path) {
-                let names = try FileManager.default.contentsOfDirectory(atPath: root.resolverDirectory.path)
-                for name in names where NetworkValidation.isValidDomainName(name) {
-                    let url = root.resolverDirectory.appending(path: name)
-                    let bytes = try SecureFile.readRegularFile(at: url, maximumBytes: ResolverDirectory.maximumFileBytes)
-                    let servers = String(decoding: bytes, as: UTF8.self).split(separator: "\n").compactMap { line -> String? in
-                        let fields = line.split(whereSeparator: \.isWhitespace)
-                        return fields.count >= 2 && fields[0] == "nameserver" ? String(fields[1]) : nil
-                    }
-                    list.append(.init(isScoped: false, port: 53, domain: name, nameServers: servers, searchDomains: []))
+            let files = ResolverDirectory(root: root).scan()
+            if let issue = files.failure { throw FakeInspectionFailure(message: issue) }
+            for (name, bytes) in files.managed.sorted(by: { $0.key < $1.key }) {
+                let servers = String(decoding: bytes, as: UTF8.self).split(separator: "\n").compactMap { line -> String? in
+                    let fields = line.split(whereSeparator: \.isWhitespace)
+                    return fields.count >= 2 && fields[0] == "nameserver" ? String(fields[1]) : nil
                 }
+                list.append(.init(isScoped: false, port: 53, domain: name, nameServers: servers, searchDomains: []))
+            }
+            for (name, servers) in files.independent where !servers.isEmpty {
+                list.append(.init(isScoped: false, port: 53, domain: name, nameServers: servers, searchDomains: []))
             }
             return list
         }

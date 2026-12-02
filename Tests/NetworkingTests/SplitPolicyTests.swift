@@ -1,7 +1,6 @@
-import Darwin
 import Foundation
 import Model
-import Networking
+@testable import Networking
 import Synchronization
 import TestSupport
 import Testing
@@ -52,7 +51,11 @@ struct SplitPolicyTests {
                 default:
                     entry = .init(destination: .unrepresentable, gateway: .interface(4), flags: [], interface: scenario == "mask-on-tunnel" ? "utun3" : "en0")
                 }
-                f.system.edit { $0.routes.append(entry) }
+                f.system.edit { state in
+                    if scenario == "mask-on-tunnel" { state.invalidIPv6 = [entry] }
+                    else if scenario == "mask-off-tunnel" { state.invalidIPv4 = [entry] }
+                    else { state.routes.append(entry) }
+                }
                 let result = await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false)
                 if scenario == "scoped" {
                     guard case .ok = result else { Issue.record("Scoped competitor blocked split"); return }
@@ -60,7 +63,7 @@ struct SplitPolicyTests {
                     guard case .failed = result else { Issue.record("Unsafe split was accepted"); return }
                     #expect(!FileManager.default.fileExists(atPath: f.root.resolverDirectory.path))
                 }
-                #expect(f.system.snapshot.routes.contains(entry))
+                #expect((f.system.snapshot.routes + f.system.snapshot.invalidIPv4 + f.system.snapshot.invalidIPv6).contains(entry))
             }
         }
     }
@@ -80,20 +83,72 @@ struct SplitPolicyTests {
     @Test func fullToSplitWaitsForPublication() async throws {
         try await withNetwork(.full) { f in
             _ = try await f.enforce(.full)
-            let seen = Mutex(false)
+            let pinned = try f.system.resolvers()
+            f.system.edit { $0.publication = pinned }
+            #expect(await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) == .failed(NetworkFailure.splitDNS.message))
+            let table = f.system.snapshot.routes
+            #expect(PolicyAssessment.halves.allSatisfy { half in table.contains { $0.destination == .ipv4(half) && $0.interface == "utun3" } })
+            #expect(Journal.halves.allSatisfy { prefix in table.contains { $0.matches(.reject(prefix)) } })
+            #expect(try f.journal.dnsWithdrawal != nil)
+            f.system.edit { $0.publication = nil }
+            _ = try await f.enforce(.split)
+            #expect(try f.journal.ipv6Rejects.isEmpty && f.journal.dnsWithdrawal == nil)
+        }
+    }
+
+    @Test func noIPv4ProbeResult() async throws {
+        for address in ["1.1.1.1", "208.67.222.222"] {
+            try await withNetwork { f in
+                f.system.edit {
+                    $0.routes.append(.init(destination: .ipv4(IPRoute.canonicalIPv4("0/0")!), gateway: .interface(9), flags: [.interfaceScope], interface: "utun3"))
+                    $0.lookups[address] = .some(nil)
+                }
+                #expect(await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) == .failed("Failed to secure split-tunnel routing."))
+            }
+        }
+    }
+
+    @Test func ipv6InstallationRepairAndOwnAddress() async throws {
+        try await withNetwork { f in
+            let tunnel = f.tunnel(ipv6: "2606:EA00:0::1")
+            let spec = RouteSpec(destination: .ipv6(IPRoute.canonicalIPv6("2606:ea00::/32")!), target: .interface(tunnel.name), scopedTo: nil)
+            for _ in 0..<2 {
+                guard case .ok = await f.engine.enforce(.split, tunnel: tunnel, signInPending: false) else { Issue.record("IPv6 split failed"); return }
+                #expect(f.system.snapshot.routes.contains { $0.matches(spec) })
+                f.system.edit { $0.routes.removeAll { $0.matches(spec) } }
+                if !f.system.snapshot.routes.contains(where: { $0.interface == "lo0" }) {
+                    f.system.edit { $0.routes.append(.init(destination: .ipv6(IPRoute.canonicalIPv6(tunnel.vpnIPv6!)!), gateway: .address("2606:ea00::1"), flags: [.host], interface: "lo0")) }
+                }
+            }
+        }
+    }
+}
+
+extension SplitPolicyTests {
+    @Test func identityMustStillMatchBeforeDNS() async throws {
+        try await withNetwork { f in
             f.system.record { point in
-                if point.operation == .resolvers && point.after {
-                    let table = f.system.snapshot.routes
-                    let halves = ["0/1", "128/1"].allSatisfy { prefix in table.contains { $0.destination == .ipv4(IPRoute.canonicalIPv4(prefix)!) } }
-                    if halves && FileManager.default.fileExists(atPath: f.root.resolverDirectory.appending(path: "22.129.in-addr.arpa").path) {
-                        seen.withLock { $0 = true }
+                if case .add = point.operation, point.after {
+                    f.system.edit {
+                        $0.interfaces[1] = .init(name: "utun3", index: 10, ipv4: $0.interfaces[1].ipv4, hasIPv6: true)
                     }
                 }
-                if case .delete(let spec) = point.operation, case .interface = spec.target { #expect(seen.withLock { $0 }) }
             }
-            _ = try await f.enforce(.split)
-            #expect(try f.journal.ipv6Rejects.isEmpty)
-            #expect(try f.journal.dnsWithdrawal == nil)
+            #expect(await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) == .failed("tunnel interface is missing"))
+            #expect(ResolverDirectory(root: f.root).scan().managed.isEmpty)
+        }
+    }
+}
+
+extension SplitPolicyTests {
+    @Test func pushedOnlyServerIsNotALookupTarget() async throws {
+        try await withNetwork { f in
+            let pushed = "198.51.100.7"
+            f.system.record { point in if point.operation == .lookup(pushed) { throw JSONFault.invalid } }
+            guard case .ok(let input) = await f.engine.enforce(.split, tunnel: f.tunnel(servers: [pushed]), signInPending: false) else {
+                Issue.record("Extraneous lookup prevented split enforcement"); return
+            }
+            #expect(input.pushedServers == [pushed])
         }
     }
 }

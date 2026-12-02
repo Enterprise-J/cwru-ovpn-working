@@ -66,6 +66,7 @@ struct RecoveryTests {
     @Test func validSubsetAndOwnerProjection() async throws {
         try await withNetwork { f in
             _ = try f.root.withUserState(of: f.owner, create: true) { _ in () }
+            let initial = f.system.snapshot.configs, session = try f.journal.session
             _ = try await f.enforce(.full)
             let url = f.root.stateDirectory.appending(path: StateRoot.journalName)
             var dict = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
@@ -77,9 +78,10 @@ struct RecoveryTests {
             #expect(await f.recover() == .recoveryRequired(owner: f.owner.uid, detail: message))
             #expect(try Data(contentsOf: url) == bytes)
             guard case .loaded(let projection) = StatusStore.read(for: f.owner, in: f.root) else { Issue.record("Missing recovery projection"); return }
-            #expect(projection == StatusProjection(session: projection.session, phase: .recoveryRequired, recoveryMessage: message))
+            #expect(projection == StatusProjection(session: session, phase: .recoveryRequired, recoveryMessage: message))
             #expect(ResolverDirectory(root: f.root).scan().managed.isEmpty)
             #expect(f.system.snapshot.routes.count == 1)
+            #expect(f.system.snapshot.configs == initial)
             dict["resolverDomains"] = ["case.edu"]
             try JSONSerialization.data(withJSONObject: dict).write(to: url)
             #expect(await f.recover() == .restored(owner: f.owner.uid))
@@ -154,6 +156,159 @@ struct RecoveryTests {
             #expect(f.system.snapshot.routes.contains { $0.destination == .ipv4(IPRoute.canonicalIPv4("8.8.8.8")!) })
             #expect(try FileManager.default.contentsOfDirectory(atPath: f.root.resolverDirectory.path) == ["home.test"])
             guard case .absent = JournalStore.read(in: f.root) else { Issue.record("Journal survived sweep"); return }
+        }
+    }
+}
+
+extension RecoveryTests {
+    @Test func committedPreferenceNeedsSuccessfulApply() async throws {
+        try await withNetwork { f in
+            _ = try await f.enforce(.full)
+            let restoreCalls = Mutex(0)
+            f.system.record { point in
+                if point.operation == .apply("service-A", .ipv6) && !point.after {
+                    restoreCalls.withLock { $0 += 1 }
+                    throw SystemFailure(EIO)
+                }
+            }
+            guard case .recoveryRequired = await f.recover() else { Issue.record("Retired an unapplied change"); return }
+            #expect(restoreCalls.withLock { $0 } == 2)
+            #expect(f.system.snapshot.configs["service-A"]?[.ipv6]?.enabled == true)
+            #expect(f.system.snapshot.unapplied["service-A"]?[.ipv6]?.enabled == false)
+            #expect(try f.journal.serviceChanges.map(\.kind) == [.ipv6])
+            f.system.record()
+            #expect(await f.recover() == .restored(owner: f.owner.uid))
+            #expect(f.system.snapshot.unapplied["service-A"]?[.ipv6] == nil)
+        }
+    }
+
+    @Test func persistedEndpointAfterAmbiguousWrite() async throws {
+        for installed in [false, true] {
+            try await withNetwork { f in
+                let url = f.root.stateDirectory.appending(path: StateRoot.journalName)
+                let old = try f.journal
+                let t = TransportRoute(address: "8.8.8.8", gateway: "192.168.1.1", interface: "en0")
+                try f.system.add(t.spec)
+                try FileManager.default.removeItem(at: url)
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+                guard case .refused = await f.engine.protectTransport(t.address) else { Issue.record("Journal write succeeded"); return }
+                try FileManager.default.removeItem(at: url)
+                var disk = old
+                if installed { disk.transportRoutes = [t] }
+                try JournalStore.write(disk, durable: true, in: f.root, holding: f.lock)
+                #expect(await f.engine.restore(renewDHCP: false) == nil)
+                try await f.engine.retire(keepingEmptyJournal: true)
+                #expect(try f.journal == old)
+                #expect(f.system.snapshot.routes.contains { $0.matches(t.spec) } == !installed)
+            }
+        }
+    }
+
+    @Test func outstandingPublicationSurvivesBothPasses() async throws {
+        try await withNetwork { f in
+            let name = "discovered.test", files = ResolverDirectory(root: f.root)
+            _ = try files.install([name], nameServers: ["192.168.1.2"])
+            var j = try f.journal
+            j.resolverDomains = [name]
+            try JournalStore.write(j, durable: true, in: f.root, holding: f.lock)
+            f.system.edit { $0.publication = [.init(isScoped: false, port: 53, domain: name, nameServers: ["192.168.1.2"], searchDomains: [])] }
+            guard case .recoveryRequired = await f.recover() else { Issue.record("Retired a published domain"); return }
+            #expect(files.scan().managed.isEmpty)
+            #expect(try f.journal.resolverDomains == [name])
+            f.system.edit { $0.publication = [] }
+            #expect(await f.recover() == .restored(owner: f.owner.uid))
+        }
+    }
+
+    @Test func independentCampusDNSAndRenewal() async throws {
+        for configured in [true, false] {
+            try await withNetwork { f in
+                let campus = CampusNetworkPolicy.fixedDNSServers
+                let config = try ProtocolConfiguration(enabled: true, fields: ["ServerAddresses": campus, "SearchDomains": ["case.edu"]])
+                f.system.edit {
+                    if configured { $0.configs["service-A"]?[.dns] = config }
+                    else { $0.dynamicServers = campus; $0.dhcpServers = campus; $0.dhcpDomains = ["case.edu"]; $0.dynamicDomains = ["case.edu"] }
+                }
+                _ = try await f.enforce(.split)
+                f.stopTunnel()
+                f.system.record()
+                #expect(await f.recover(renewDHCP: true) == .restored(owner: f.owner.uid))
+                #expect(f.system.log.first?.operation == .refresh("service-A"))
+            }
+        }
+        try await withNetwork { f in
+            f.system.edit { $0.dynamicServers = CampusNetworkPolicy.fixedDNSServers }
+            #expect(await f.recover() == .restored(owner: f.owner.uid))
+        }
+    }
+
+    @Test func withdrawalUsesRenewedLease() async throws {
+        for initiallyCampus in [false, true] {
+            try await withNetwork { f in
+                let campus = CampusNetworkPolicy.fixedDNSServers, home = ["192.168.1.1"]
+                f.system.edit { $0.dynamicServers = initiallyCampus ? campus : home }
+                _ = try await f.enforce(.split)
+                _ = try await f.enforce(.full)
+                #expect(try f.journal.dnsWithdrawal?.baselineServers.isEmpty == true)
+                f.system.edit { $0.dynamicServers = campus; $0.dhcpServers = initiallyCampus ? home : campus }
+                if initiallyCampus {
+                    guard case .recoveryRequired = await f.recover() else { Issue.record("Stale lease excused VPN DNS"); return }
+                } else { #expect(await f.recover() == .restored(owner: f.owner.uid)) }
+            }
+        }
+    }
+
+    @Test func pendingFlushAndIndependentShrinks() async throws {
+        try await withNetwork { f in
+            _ = try await f.enforce(.split)
+            let calls = Mutex(0)
+            f.system.record { point in
+                if point.operation == .flush && !point.after {
+                    if calls.withLock({ $0 += 1; return $0 }) == 1 { throw SystemFailure(EIO) }
+                }
+            }
+            #expect(await f.recover() == .restored(owner: f.owner.uid))
+            #expect(calls.withLock { $0 } == 2)
+        }
+        try await withNetwork { f in
+            _ = try await f.enforce(.full)
+            f.system.record { point in
+                if point.operation == .configuration("service-A", .ipv6), !point.after { throw SystemFailure(EIO) }
+            }
+            guard case .recoveryRequired = await f.recover() else { Issue.record("Unverified service retired"); return }
+            let disk = try f.journal
+            #expect(disk.serviceChanges.map(\.kind) == [.ipv6] && disk.ipv6Rejects.isEmpty && disk.resolverDomains.isEmpty)
+        }
+    }
+
+    @Test func statusBoundAndOwnerDirectory() throws {
+        try Fixtures.withRoot { root, owner in
+            let status = StatusProjection(session: UUID(), phase: .connected)
+            let dir = root.userState(of: owner), url = dir.appending(path: StateRoot.statusName)
+            #expect(throws: SystemFailure(ENOENT)) { try StatusStore.write(status, for: owner, in: root) }
+            guard case .absent = StatusStore.read(for: owner, in: root) else { Issue.record("Missing state was visible"); return }
+            StatusStore.remove(for: owner, in: root)
+            #expect(!FileManager.default.fileExists(atPath: dir.path))
+            _ = try root.withUserState(of: owner, create: true) { _ in () }
+            let tooBig = StatusProjection(session: status.session, phase: .connected, configFilePath: String(repeating: "a", count: 16384))
+            #expect(throws: NetworkFailure.self) { try StatusStore.write(tooBig, for: owner, in: root) }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+            try StatusStore.write(status, for: owner, in: root)
+            let bytes = try Data(contentsOf: url)
+            func invalid() {
+                guard case .invalid = StatusStore.read(for: owner, in: root) else { Issue.record("Unsafe projection accepted"); return }
+            }
+            try (bytes + Data(repeating: 32, count: 16385 - bytes.count)).write(to: url)
+            invalid()
+            try bytes.write(to: url)
+            #expect(chmod(url.path, 0o620) == 0)
+            invalid()
+            try FileManager.default.removeItem(at: url)
+            #expect(mkfifo(url.path, 0o600) == 0)
+            invalid()
+            try FileManager.default.removeItem(at: url)
+            #expect(symlink("missing", url.path) == 0)
+            invalid()
         }
     }
 }
