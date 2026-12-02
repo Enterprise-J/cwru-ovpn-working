@@ -28,7 +28,6 @@ package final class TunnelClient: TunnelControlling, @unchecked Sendable {
         }
     }
     private let state = Mutex(State())
-    private let indexQueue = DispatchQueue(label: "cwru-ovpn.tunnel-index")
     private let coreLogToStandardError: Bool
     private let deliver: @MainActor @Sendable (UInt64, TunnelEvent) -> Void
 
@@ -38,14 +37,10 @@ package final class TunnelClient: TunnelControlling, @unchecked Sendable {
     }
 
     package func setPhysicalInterface(index: UInt32) {
-        indexQueue.sync {
-            let handle = state.withLock { value in
-                value.index = index
-                return value.borrow()
-            }
-            if let handle {
+        state.withLock { value in
+            value.index = index
+            if let handle = value.handle {
                 cwru_tunnel_set_physical_index(handle.pointer, index)
-                handle.calls.leave()
             }
         }
     }
@@ -76,13 +71,10 @@ package final class TunnelClient: TunnelControlling, @unchecked Sendable {
             throw failure
         }
         handle.calls.enter()
-        let stop = indexQueue.sync {
-            let (index, stop) = state.withLock { value in
-                value.handle = handle
-                return (value.index, value.stopRequested)
-            }
-            cwru_tunnel_set_physical_index(handle.pointer, index)
-            return stop
+        let stop = state.withLock { value in
+            value.handle = handle
+            cwru_tunnel_set_physical_index(handle.pointer, value.index)
+            return value.stopRequested
         }
         if stop { cwru_tunnel_stop(handle.pointer) }
         let started = cwru_tunnel_start(handle.pointer, profile, AppIdentity.reportedClientVersion.text, serverOverride)
@@ -239,15 +231,6 @@ private struct EventReader {
         }
         let name = try text(raw.device), v4 = try text(raw.ipv4), v6 = try text(raw.ipv6)
         let serverHost = try text(raw.server_host), ip = try text(raw.server_ip)
-        let invalid = TunnelFailure("The VPN connection snapshot contains an invalid field.")
-        let host: String
-        if NetworkValidation.isValidIPAddress(serverHost) { host = serverHost }
-        else {
-            host = NetworkValidation.normalizedDomain(serverHost)
-            guard NetworkValidation.isValidDomainName(host) else { throw invalid }
-        }
-        guard NetworkValidation.isSafeInterfaceName(name), v4.isEmpty || NetworkValidation.isValidIPv4Address(v4),
-              v6.isEmpty || NetworkValidation.isValidIPv6Address(v6), NetworkValidation.isValidIPv4Address(ip) else { throw invalid }
         let search = try domains(raw.search_domains, raw.search_domain_count)
         var servers: [TunnelDNS.Server] = []
         for server in rawServers {
@@ -256,6 +239,11 @@ private struct EventReader {
             let security = try text(server.security), transport = try text(server.transport), sni = try text(server.sni)
             servers.append(.init(priority: Int(server.priority), addresses: addresses, ports: endpoints.map(\.port),
                                  domains: try domains(server.domains, server.domain_count), security: security, transport: transport, sni: sni))
+        }
+        guard NetworkValidation.isSafeInterfaceName(name), v4.isEmpty || NetworkValidation.isValidIPv4Address(v4),
+              v6.isEmpty || NetworkValidation.isValidIPv6Address(v6), let host = admittedHost(serverHost),
+              NetworkValidation.isValidIPv4Address(ip) else {
+            throw TunnelFailure("The VPN connection snapshot contains an invalid field.")
         }
         return TunnelSnapshot(name: name, index: raw.device_index, vpnIPv4: v4.isEmpty ? nil : v4, vpnIPv6: v6.isEmpty ? nil : v6,
                               serverHost: host, serverIP: ip, dns: TunnelDNS(servers: servers, searchDomains: search))

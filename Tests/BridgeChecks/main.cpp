@@ -133,5 +133,11 @@ int main()
     text_cases(client, capture);
     gateway_cases(client);
     snapshot_cases();
+    api::OpenVPNClient &base = client;
+    const std::string nul("a\0b", 3);
+    check(!base.socket_protect(-1, nul, false) && capture.only(CWRU_TUNNEL_OVERFLOW), "active IPv4 NUL endpoint");
+    check(!base.socket_protect(-1, nul, true) && capture.kinds.empty(), "IPv6 NUL endpoint");
+    client.request_stop();
+    check(!base.socket_protect(-1, nul, false) && capture.kinds.empty(), "stopped IPv4 NUL endpoint");
     return failures ? 1 : 0;
 }

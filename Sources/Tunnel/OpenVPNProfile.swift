@@ -1,6 +1,12 @@
 import Foundation
 import Model
 
+func admittedHost(_ host: String) -> String? {
+    if NetworkValidation.isValidIPAddress(host) { return host }
+    let domain = NetworkValidation.normalizedDomain(host)
+    return NetworkValidation.isValidDomainName(domain) ? domain : nil
+}
+
 package struct PreparedProfile: Sendable, Equatable {
     package let connectContent: String, firstRemoteHost: String?
 }
@@ -76,13 +82,7 @@ package enum OpenVPNProfile {
                 case "auth-user-pass":
                     guard values.isEmpty else { throw refused("auth-user-pass") }
                 case "remote":
-                    guard let host = values.first else { throw refused("remote") }
-                    let admitted: String
-                    if NetworkValidation.isValidIPAddress(host) { admitted = host }
-                    else {
-                        admitted = NetworkValidation.normalizedDomain(host)
-                        guard NetworkValidation.isValidDomainName(admitted) else { throw refused("remote") }
-                    }
+                    guard let host = values.first, let admitted = admittedHost(host) else { throw refused("remote") }
                     if directRemote == nil { directRemote = admitted }
                 default:
                     guard directives.contains(name) else { throw unsupported }

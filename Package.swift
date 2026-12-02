@@ -63,8 +63,9 @@ func libraryPrefix(_ variable: String, _ formula: String) -> String {
     }
     let paths = [environment[variable], prefix].compactMap { $0 } + brew.map { $0 + "/opt/" + formula }
     if let existing = paths.first(where: FileManager.default.fileExists(atPath:)) { return existing }
+    if let specified = environment[variable] ?? prefix { return specified }
     let base = brew.first(where: FileManager.default.fileExists(atPath:)) ?? brew[0]
-    return environment[variable] ?? prefix ?? (base + "/opt/" + formula)
+    return base + "/opt/" + formula
 }
 let ssl = libraryPrefix("OPENSSL_PREFIX", "openssl@4")
 let lz4 = libraryPrefix("LZ4_PREFIX", "lz4")

@@ -14,7 +14,17 @@ struct CoreTest: TestTrait, TestScoping {
 }
 
 enum ChildCheck {
-    static let selected = ProcessInfo.processInfo.environment["CWRU_S5_CHILD"]
+    private static func arguments(test: String, bundle: String) -> [String] {
+        ["--test-bundle-path", bundle, "--filter", test, bundle, "--testing-library", "swift-testing"]
+    }
+
+    static func selected(test: String, modes: [String]) -> String? {
+        let args = ProcessInfo.processInfo.arguments
+        guard args.count > 2, args[0].hasSuffix("/swiftpm-testing-helper"),
+              args.dropFirst().elementsEqual(arguments(test: test, bundle: args[2])),
+              let mode = ProcessInfo.processInfo.environment["CWRU_S5_CHILD"], modes.contains(mode) else { return nil }
+        return mode
+    }
 
     static func completed(_ name: String) throws {
         try FileHandle.standardOutput.write(contentsOf: Data(("completed " + name + "\n").utf8))
@@ -26,7 +36,7 @@ enum ChildCheck {
         let bundle = args[bundleFlag + 1]
         let child = Process()
         child.executableURL = URL(fileURLWithPath: args[0])
-        child.arguments = ["--test-bundle-path", bundle, "--filter", test, bundle, "--testing-library", "swift-testing"]
+        child.arguments = arguments(test: test, bundle: bundle)
         var environment = ProcessInfo.processInfo.environment
         environment["CWRU_S5_CHILD"] = name
         let runtimes = (0..<_dyld_image_count()).compactMap { _dyld_get_image_name($0).map(String.init(cString:)) }.filter { image in
@@ -168,11 +178,12 @@ struct ProfileTests {
         for (profile, expected) in cases { #expect(failure(Data(profile.utf8)) == expected) }
     }
 
-    @Test(CoreTest()) func opensslConfiguration() async throws {
+    @Test(CoreTest()) func opensslConfiguration() throws {
         let configuration = Data("invalid configuration without an equals sign\n".utf8)
-        guard let mode = ChildCheck.selected else {
-            for name in ["explicit", "eligibility", "create"] {
-                try ChildCheck.run(name, test: "ProfileTests/opensslConfiguration", configuration: configuration)
+        let test = "ProfileTests/opensslConfiguration", modes = ["explicit", "eligibility", "create"]
+        guard let mode = ChildCheck.selected(test: test, modes: modes) else {
+            for name in modes {
+                try ChildCheck.run(name, test: test, configuration: configuration)
             }
             return
         }

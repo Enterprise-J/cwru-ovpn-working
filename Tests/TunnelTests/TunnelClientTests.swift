@@ -14,6 +14,7 @@ private final class EventLog {
     var events: [(UInt64, TunnelEvent)] = []
     let stream: AsyncStream<(UInt64, TunnelEvent)>
     private let continuation: AsyncStream<(UInt64, TunnelEvent)>.Continuation
+    private var stopWaiter: (instance: UInt64, notification: CheckedContinuation<Void, Never>)?
 
     init() {
         (stream, continuation) = AsyncStream.makeStream()
@@ -22,14 +23,28 @@ private final class EventLog {
     func record(_ instance: UInt64, _ event: TunnelEvent) {
         events.append((instance, event))
         continuation.yield((instance, event))
+        if event == .stopped, let waiter = stopWaiter, waiter.instance == instance {
+            stopWaiter = nil
+            waiter.notification.resume()
+        }
     }
 
     func receiver(debug: Bool = false) -> TunnelEventReceiver {
         TunnelEventReceiver(coreLogToStandardError: debug, stopped: { $0.append(.stopped) }) { [self] in record(1, $0) }
     }
 
-    func untilStopped() async {
-        for await (_, event) in stream where event == .stopped { return }
+    func untilStopped(_ instance: UInt64 = 1, requestingStop: () -> Void = {}) async {
+        if events.contains(where: { $0 == (instance, .stopped) }) { return }
+        requestingStop()
+        await withCheckedContinuation { stopWaiter = (instance, $0) }
+    }
+
+    func whileRunning(_ instance: UInt64 = 1, stop: () -> Void, body: () async throws -> Void) async throws {
+        let result: Result<Void, Error>
+        do { result = .success(try await body()) }
+        catch { result = .failure(error) }
+        await untilStopped(instance, requestingStop: stop)
+        try result.get()
     }
 }
 
@@ -68,11 +83,15 @@ private final class Listener {
         let result = poll(&watched, 1, timeout)
         #expect(result >= 0)
         guard result == 1 else { return false }
-        #expect(watched.revents & Int16(POLLIN) != 0)
-        guard watched.revents & Int16(POLLIN) != 0 else { return false }
+        guard watched.revents & Int16(POLLIN) != 0 else {
+            Issue.record("Listener poll returned events \(watched.revents) without POLLIN.")
+            return false
+        }
         let peer = accept(fd, nil, nil)
-        #expect(peer >= 0)
-        guard peer >= 0 else { return false }
+        guard peer >= 0 else {
+            Issue.record(SystemFailure())
+            return false
+        }
         close(peer)
         return true
     }
@@ -93,7 +112,7 @@ private final class NativeWorker: @unchecked Sendable {
     private let context: Context
     let handle: OpaquePointer
 
-    init(receiver: TunnelEventReceiver, holdEndpoints: Bool = false) throws {
+    private init(receiver: TunnelEventReceiver, holdEndpoints: Bool) throws {
         context = Context(receiver: receiver, holdEndpoints: holdEndpoints)
         let created = cwru_tunnel_create({ opaque, event in
             let context = Unmanaged<Context>.fromOpaque(opaque!).takeUnretainedValue()
@@ -105,7 +124,17 @@ private final class NativeWorker: @unchecked Sendable {
     }
 
     func releaseEndpoint() { context.release.signal() }
-    func destroy() { withExtendedLifetime(context) { cwru_tunnel_destroy(handle) } }
+    @MainActor static func run(profile: String, log: EventLog, index: UInt32 = 0, holdEndpoints: Bool = false,
+                               body: (NativeWorker) async throws -> Void) async throws {
+        let worker = try NativeWorker(receiver: log.receiver(), holdEndpoints: holdEndpoints)
+        defer { withExtendedLifetime(worker.context) { cwru_tunnel_destroy(worker.handle) } }
+        cwru_tunnel_set_physical_index(worker.handle, index)
+        try #require(cwru_tunnel_start(worker.handle, profile, "test", nil))
+        try await log.whileRunning(stop: {
+            cwru_tunnel_stop(worker.handle)
+            if holdEndpoints { worker.releaseEndpoint() }
+        }) { try await body(worker) }
+    }
 }
 
 @MainActor
@@ -119,33 +148,31 @@ struct TunnelClientTests {
         let tunnel = TunnelClient(coreLogToStandardError: false, deliver: log.record)
         do {
             try tunnel.start(instance: 1, profile: "<ca>\n", serverOverride: nil)
+            tunnel.stop(instance: 1)
+            await log.untilStopped(1)
             Issue.record("Invalid profile started a worker.")
         } catch {
             #expect(Message(error) == "The OpenVPN client could not start.")
         }
         try tunnel.start(instance: 2, profile: profile(), serverOverride: nil)
         tunnel.stop(instance: 2)
-        await log.untilStopped()
+        await log.untilStopped(2)
         #expect(log.events.allSatisfy { $0.0 == 2 })
         #expect(log.events.filter { $0.1 == .stopped }.count == 1)
     }
 
-    private func race(_ operation: @escaping @Sendable (Int) -> Void) {
-        let ready = DispatchGroup(), finished = DispatchGroup(), start = DispatchSemaphore(value: 0)
-        for i in 0..<2 {
-            ready.enter()
-            finished.enter()
-            Thread.detachNewThread {
-                ready.leave()
-                start.wait()
-                operation(i)
-                finished.leave()
-            }
+    private func race(_ first: () throws -> Void, _ second: @escaping @Sendable () -> Void) rethrows {
+        let ready = DispatchSemaphore(value: 0), start = DispatchSemaphore(value: 0), finished = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            ready.signal()
+            start.wait()
+            second()
+            finished.signal()
         }
         ready.wait()
         start.signal()
-        start.signal()
-        finished.wait()
+        defer { finished.wait() }
+        try first()
     }
 
     @Test(CoreTest()) func immediateAndConcurrentStop() async throws {
@@ -154,9 +181,10 @@ struct TunnelClientTests {
         let content = try profile()
         for instance in 1...2 as ClosedRange<UInt64> {
             try tunnel.start(instance: instance, profile: content, serverOverride: nil)
-            race { _ in tunnel.stop(instance: instance) }
+            let stop: @Sendable () -> Void = { tunnel.stop(instance: instance) }
+            race(stop, stop)
             tunnel.stop(instance: instance)
-            await log.untilStopped()
+            await log.untilStopped(instance)
         }
         #expect(log.events.filter { $0.1 == .stopped }.map(\.0) == [1, 2])
         let tags = log.events.map(\.0)
@@ -172,35 +200,77 @@ struct TunnelClientTests {
         let instance: UInt64 = 7
         let content = try OpenVPNProfile.prepare(Data(listener.profile.utf8)).connectContent
         try tunnel.start(instance: instance, profile: content, serverOverride: nil)
-        var number: UInt64 = 0
-        for await (tag, event) in log.stream {
-            #expect(tag == instance)
-            if event == .stopped { break }
-            guard case let .endpoint(request, address) = event else {
-                if number == 0 { checkBeforeResolution(event) }
-                continue
+        try await log.whileRunning(instance, stop: { tunnel.stop(instance: instance) }) {
+            var number: UInt64 = 0
+            for await (tag, event) in log.stream {
+                #expect(tag == instance)
+                if event == .stopped { break }
+                guard case let .endpoint(request, address) = event else {
+                    if number == 0 { checkBeforeResolution(event) }
+                    continue
+                }
+                number += 1
+                #expect(request == number && address == "127.0.0.1")
+                if number <= 2 {
+                    let before = log.events.count
+                    tunnel.resolveEndpoint(instance: instance, request: 0, allowed: true)
+                    tunnel.resolveEndpoint(instance: instance, request: request + 1, allowed: true)
+                    tunnel.resolveEndpoint(instance: instance - 1, request: request, allowed: true)
+                    if request > 1 { tunnel.resolveEndpoint(instance: instance, request: request - 1, allowed: true) }
+                    try await Task.sleep(for: .milliseconds(100))
+                    #expect(log.events.count == before)
+                    if number == 1 { for (_, pending) in log.events { checkBeforeResolution(pending) } }
+                    #expect(!listener.takePeer())
+                    if number == 2 { tunnel.setPhysicalInterface(index: 0) }
+                    tunnel.resolveEndpoint(instance: instance, request: request, allowed: number == 2)
+                } else {
+                    #expect(!listener.takePeer())
+                    tunnel.stop(instance: instance)
+                    tunnel.resolveEndpoint(instance: instance, request: request, allowed: true)
+                }
             }
-            number += 1
-            #expect(request == number && address == "127.0.0.1")
-            if number <= 2 {
-                let before = log.events.count
-                tunnel.resolveEndpoint(instance: instance, request: 0, allowed: true)
-                tunnel.resolveEndpoint(instance: instance, request: request + 1, allowed: true)
-                tunnel.resolveEndpoint(instance: instance - 1, request: request, allowed: true)
-                if request > 1 { tunnel.resolveEndpoint(instance: instance, request: request - 1, allowed: true) }
-                try await Task.sleep(for: .milliseconds(100))
-                #expect(log.events.count == before)
-                if number == 1 { for (_, pending) in log.events { checkBeforeResolution(pending) } }
-                #expect(!listener.takePeer())
-                if number == 2 { tunnel.setPhysicalInterface(index: 0) }
-                tunnel.resolveEndpoint(instance: instance, request: request, allowed: number == 2)
-            } else {
-                #expect(!listener.takePeer())
-                tunnel.stop(instance: instance)
-                tunnel.resolveEndpoint(instance: instance, request: request, allowed: true)
+            #expect(number == 3 && log.events.filter { $0.1 == .stopped }.count == 1)
+        }
+    }
+
+    @Test(CoreTest()) func startupIndex() async throws {
+        enum Scenario { case cleared, bound, concurrentClear }
+        let loopback = if_nametoindex("lo0")
+        try #require(loopback != 0)
+        for scenario: Scenario in [.cleared, .bound, .concurrentClear] {
+            let listener = try Listener(), log = EventLog()
+            let client = TunnelClient(coreLogToStandardError: false, deliver: log.record)
+            let content = try OpenVPNProfile.prepare(Data(listener.profile.utf8)).connectContent
+            func start() throws { try client.start(instance: 1, profile: content, serverOverride: nil) }
+            client.setPhysicalInterface(index: scenario == .bound ? 0 : loopback)
+            switch scenario {
+            case .concurrentClear:
+                try race(start, { client.setPhysicalInterface(index: 0) })
+            case .cleared, .bound:
+                client.setPhysicalInterface(index: scenario == .bound ? loopback : 0)
+                try start()
+            }
+            try await log.whileRunning(stop: { client.stop(instance: 1) }) {
+                var firstRequest: UInt64?
+                for await (_, event) in log.stream {
+                    if event == .stopped { break }
+                    guard case let .endpoint(request, _) = event else { continue }
+                    if let firstRequest {
+                        #expect(request > firstRequest)
+                        #expect(!listener.takePeer())
+                        return
+                    }
+                    #expect(request == 1)
+                    firstRequest = request
+                    client.resolveEndpoint(instance: 1, request: request, allowed: true)
+                    if scenario == .bound {
+                        #expect(listener.takePeer(timeout: 5000))
+                        return
+                    }
+                }
+                Issue.record("Missing endpoint request.")
             }
         }
-        #expect(number == 3 && log.events.filter { $0.1 == .stopped }.count == 1)
     }
 
     private func checkBeforeResolution(_ event: TunnelEvent) {
@@ -213,59 +283,53 @@ struct TunnelClientTests {
         try #require(loopback != 0)
         let log = EventLog()
         let content = try OpenVPNProfile.prepare(Data(listener.profile.utf8)).connectContent
-        let receiver = log.receiver()
-        let worker = try NativeWorker(receiver: receiver, holdEndpoints: true)
-        defer { worker.destroy() }
-        cwru_tunnel_set_physical_index(worker.handle, loopback)
-        try #require(cwru_tunnel_start(worker.handle, content, "test", nil))
-        var number: UInt64 = 0
-        for await (_, event) in log.stream {
-            if event == .stopped { break }
-            guard case let .endpoint(request, address) = event else {
-                if number == 0 { checkBeforeResolution(event) }
-                continue
-            }
-            number += 1
-            #expect(request == number && address == "127.0.0.1")
-            let peerFromPreviousRequest = listener.takePeer()
-            if number != 5 { #expect(!peerFromPreviousRequest) }
-            switch number {
-            case 1:
-                cwru_tunnel_resolve_endpoint(worker.handle, request, false)
-                cwru_tunnel_resolve_endpoint(worker.handle, request, true)
-            case 2:
-                cwru_tunnel_set_physical_index(worker.handle, 0)
-                cwru_tunnel_resolve_endpoint(worker.handle, request, true)
-            case 3:
-                cwru_tunnel_set_physical_index(worker.handle, loopback)
-                cwru_tunnel_resolve_endpoint(worker.handle, request, true)
-                cwru_tunnel_resolve_endpoint(worker.handle, request, false)
-            case 4:
-                race { i in cwru_tunnel_resolve_endpoint(worker.handle, request, i == 0) }
-            default:
-                race { i in
-                    if i == 0 { cwru_tunnel_stop(worker.handle) }
-                    else { cwru_tunnel_resolve_endpoint(worker.handle, request, false) }
+        try await NativeWorker.run(profile: content, log: log, index: loopback, holdEndpoints: true) { worker in
+            var number: UInt64 = 0
+            for await (_, event) in log.stream {
+                if event == .stopped { break }
+                guard case let .endpoint(request, address) = event else {
+                    if number == 0 { checkBeforeResolution(event) }
+                    continue
                 }
-                cwru_tunnel_resolve_endpoint(worker.handle, request, true)
+                number += 1
+                #expect(request == number && address == "127.0.0.1")
+                let peerFromPreviousRequest = listener.takePeer()
+                if number != 5 { #expect(!peerFromPreviousRequest) }
+                switch number {
+                case 1:
+                    cwru_tunnel_resolve_endpoint(worker.handle, request, false)
+                    cwru_tunnel_resolve_endpoint(worker.handle, request, true)
+                case 2:
+                    cwru_tunnel_set_physical_index(worker.handle, 0)
+                    cwru_tunnel_resolve_endpoint(worker.handle, request, true)
+                case 3:
+                    cwru_tunnel_set_physical_index(worker.handle, loopback)
+                    cwru_tunnel_resolve_endpoint(worker.handle, request, true)
+                    cwru_tunnel_resolve_endpoint(worker.handle, request, false)
+                case 4:
+                    race({ cwru_tunnel_resolve_endpoint(worker.handle, request, true) },
+                         { cwru_tunnel_resolve_endpoint(worker.handle, request, false) })
+                default:
+                    race({ cwru_tunnel_stop(worker.handle) }, { cwru_tunnel_resolve_endpoint(worker.handle, request, false) })
+                    cwru_tunnel_resolve_endpoint(worker.handle, request, true)
+                }
+                worker.releaseEndpoint()
+                if number == 3 { #expect(listener.takePeer(timeout: 5000)) }
             }
-            worker.releaseEndpoint()
-            if number == 3 { #expect(listener.takePeer(timeout: 5000)) }
+            cwru_tunnel_resolve_endpoint(worker.handle, number, true)
+            #expect(number == 5 && log.events.filter { $0.1 == .stopped }.count == 1)
         }
-        cwru_tunnel_resolve_endpoint(worker.handle, number, true)
-        #expect(number == 5 && log.events.filter { $0.1 == .stopped }.count == 1)
     }
 
     @Test(CoreTest()) func failedWorkerIsSingleUse() async throws {
         let log = EventLog()
         let content = try profile()
-        let worker = try NativeWorker(receiver: log.receiver())
-        defer { worker.destroy() }
-        try #require(cwru_tunnel_start(worker.handle, content + "\nfragment 1200", "test", nil))
-        await log.untilStopped()
-        let terminal = TunnelEvent.state(.other, name: "CORE_STATUS", info: "", isError: true, isFatal: true)
-        #expect(log.events.map(\.1) == [terminal, .stopped])
-        #expect(!cwru_tunnel_start(worker.handle, content, "test", nil))
+        try await NativeWorker.run(profile: content + "\nfragment 1200", log: log) { worker in
+            await log.untilStopped()
+            let terminal = TunnelEvent.state(.other, name: "CORE_STATUS", info: "", isError: true, isFatal: true)
+            #expect(log.events.map(\.1) == [terminal, .stopped])
+            #expect(!cwru_tunnel_start(worker.handle, content, "test", nil))
+        }
     }
 
     @Test(CoreTest()) func unreachableRemote() async throws {
@@ -277,21 +341,23 @@ struct TunnelClientTests {
         let local = Fixtures.profile.replacingOccurrences(of: "192.0.2.1 1194 udp", with: "127.0.0.1 9 tcp")
         try tunnel.start(instance: 3, profile: OpenVPNProfile.prepare(Data((local + "\nserver-poll-timeout 1").utf8)).connectContent,
                          serverOverride: nil)
-        var attempted = false, retried = false
-        for await (_, event) in log.stream {
-            switch event {
-            case .endpoint(let request, let address):
-                #expect(address == "127.0.0.1")
-                attempted = true
-                tunnel.resolveEndpoint(instance: 3, request: request, allowed: true)
-            case .state(.reconnecting, _, _, _, _):
-                retried = true
-                tunnel.stop(instance: 3)
-            case .stopped:
-                #expect(attempted && retried)
-                #expect(log.events.filter { $0.1 == .stopped }.count == 1)
-                return
-            default: break
+        try await log.whileRunning(3, stop: { tunnel.stop(instance: 3) }) {
+            var attempted = false, retried = false
+            for await (_, event) in log.stream {
+                switch event {
+                case .endpoint(let request, let address):
+                    #expect(address == "127.0.0.1")
+                    attempted = true
+                    tunnel.resolveEndpoint(instance: 3, request: request, allowed: true)
+                case .state(.reconnecting, _, _, _, _):
+                    retried = true
+                    tunnel.stop(instance: 3)
+                case .stopped:
+                    #expect(attempted && retried)
+                    #expect(log.events.filter { $0.1 == .stopped }.count == 1)
+                    return
+                default: break
+                }
             }
         }
     }
@@ -320,25 +386,62 @@ struct TunnelClientTests {
         #expect(log.events.map(\.1) == [.info("first"), .info("marker"), .stopped])
     }
 
+    private func withParkedBorrower(_ client: TunnelClient, log: EventLog, content: String,
+                                    body: () async throws -> Void) async throws {
+        try client.start(instance: 1, profile: content, serverOverride: nil)
+        let release = DispatchSemaphore(value: 0)
+        try await log.whileRunning(stop: { client.stop(instance: 1) }) {
+            await withCheckedContinuation { entered in
+                DispatchQueue.global().async {
+                    client.withHandle(1) { pointer in
+                        cwru_tunnel_stop(pointer)
+                        entered.resume()
+                        release.wait()
+                        cwru_tunnel_resolve_endpoint(pointer, 1, true)
+                    }
+                }
+            }
+            defer { release.signal() }
+            try await body()
+        }
+    }
+
     @Test(CoreTest()) func retainedOperation() async throws {
         let log = EventLog()
         let client = TunnelClient(coreLogToStandardError: false, deliver: log.record)
-        try client.start(instance: 1, profile: profile(), serverOverride: nil)
-        let release = DispatchSemaphore(value: 0)
-        await withCheckedContinuation { entered in
-            DispatchQueue.global().async {
-                client.withHandle(1) { pointer in
-                    cwru_tunnel_stop(pointer)
-                    entered.resume()
-                    release.wait()
-                    cwru_tunnel_resolve_endpoint(pointer, 1, true)
+        try await withParkedBorrower(client, log: log, content: profile()) {
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(!log.events.contains { $0.1 == .stopped })
+        }
+    }
+
+    @Test(CoreTest()) func cancellationRetiresWorkers() async throws {
+        let content = try profile(), log = EventLog()
+        let client = TunnelClient(coreLogToStandardError: false, deliver: log.record)
+        func cancel() throws {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try Task.checkCancellation()
+        }
+        let borrower = Task {
+            try await withParkedBorrower(client, log: log, content: content) { try cancel() }
+        }
+        await #expect(throws: CancellationError.self) { try await borrower.value }
+        #expect(log.events.last?.1 == .stopped)
+
+        let rawLog = EventLog()
+        let endpoint = Task {
+            try await NativeWorker.run(profile: content, log: rawLog, holdEndpoints: true) { _ in
+                for await (_, event) in rawLog.stream {
+                    if case .endpoint = event { try cancel() }
+                    if event == .stopped { break }
                 }
             }
         }
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(!log.events.contains { $0.1 == .stopped })
-        release.signal()
-        await log.untilStopped()
+        await #expect(throws: CancellationError.self) { try await endpoint.value }
+        #expect(rawLog.events.last?.1 == .stopped)
+        try client.start(instance: 2, profile: content, serverOverride: nil)
+        client.stop(instance: 2)
+        await log.untilStopped(2)
     }
 
     @Test(CoreTest()) func successiveWorkers() async throws {
@@ -346,34 +449,40 @@ struct TunnelClientTests {
             let content: String
             let log = EventLog()
             var current: UInt64 = 1
+            var continuing = true
             lazy var client: TunnelClient = TunnelClient(coreLogToStandardError: false) { [unowned self] instance, event in
                 #expect(instance == current)
                 log.record(instance, event)
                 if case .endpoint = event { client.stop(instance: instance) }
-                if event == .stopped && instance < 10 {
-                    current += 1
-                    do { try start() }
-                    catch { Issue.record(error); log.record(10, .stopped) }
+                if event == .stopped && continuing && instance < 10 {
+                    do { try start(instance + 1) }
+                    catch { continuing = false; Issue.record(error) }
                 }
             }
             init(_ content: String) { self.content = content }
-            func start() throws { try client.start(instance: current, profile: content, serverOverride: nil) }
+            func start(_ instance: UInt64) throws {
+                try client.start(instance: instance, profile: content, serverOverride: nil)
+                current = instance
+            }
         }
         let owner = try Owner(profile())
-        try owner.start()
+        try owner.start(1)
         do {
             try owner.client.start(instance: 2, profile: owner.content, serverOverride: nil)
             Issue.record("Second start occupied an active slot.")
         } catch { #expect(Message(error) == "The OpenVPN client could not start.") }
-        for await (instance, event) in owner.log.stream where instance == 10 && event == .stopped { break }
+        for await (instance, event) in owner.log.stream where event == .stopped && (instance == 10 || !owner.continuing) { break }
+        owner.continuing = false
+        await owner.log.untilStopped(owner.current) { owner.client.stop(instance: owner.current) }
         let expected = Array(UInt64(1)...10)
         #expect(owner.log.events.filter { $0.1 == .stopped }.map(\.0) == expected)
         #expect(owner.log.events.filter { if case .endpoint = $0.1 { true } else { false } }.map(\.0) == expected)
     }
 
     @Test(CoreTest()) func exitAfterRetirement() async throws {
-        guard ChildCheck.selected == "retired" else {
-            try ChildCheck.run("retired", test: "TunnelClientTests/exitAfterRetirement")
+        let test = "TunnelClientTests/exitAfterRetirement"
+        guard ChildCheck.selected(test: test, modes: ["retired"]) != nil else {
+            try ChildCheck.run("retired", test: test)
             return
         }
         let log = EventLog()
@@ -422,9 +531,13 @@ struct TunnelClientTests {
         }
     }
 
-    private func connection(_ receiver: TunnelEventReceiver, addresses: Int = 1, search: Int = 1,
-                            serverDomains: Int = 0, domain: String = " CASE.Edu. ", device: String = "utun3",
-                            address: String = "192.0.2.44", sni: String = "", secondServer: Bool = false) {
+    private struct SnapshotText {
+        var device = "utun3", ipv4 = "129.22.1.9", ipv6 = "2001:db8::2", host = "VPN.CASE.EDU.", ip = "192.0.2.1"
+        var search = " CASE.Edu. ", address = "192.0.2.44", domain = " CASE.Edu. ", security = "Unset", transport = "Unset", sni = ""
+    }
+
+    private func connection(_ receiver: TunnelEventReceiver, _ fields: SnapshotText = .init(),
+                            addresses: Int = 1, search: Int = 1, serverDomains: Int = 0, lastServer: Bool = false) {
         var raw = cwru_tunnel_connection_t()
         var server = cwru_tunnel_dns_server_t()
         raw.device_index = 9
@@ -435,25 +548,31 @@ struct TunnelClientTests {
             }
             next([])
         }
-        strings([device, "129.22.1.9", "VPN.CASE.EDU.", "192.0.2.1", domain, address, "Unset", sni]) { p in
+        strings([fields.device, fields.ipv4, fields.ipv6, fields.host, fields.ip, fields.search, fields.address,
+                 fields.domain, fields.security, fields.transport, fields.sni]) { p in
             raw.device = p[0]
             raw.ipv4 = p[1]
-            raw.server_host = p[2]
-            raw.server_ip = p[3]
-            server.security = p[6]
-            server.transport = p[6]
-            server.sni = p[7]
-            let domains = Array(repeating: Optional(p[4]), count: max(search, serverDomains))
-            let endpoints = Array(repeating: cwru_tunnel_dns_address_t(address: p[5], port: 53), count: addresses)
+            raw.ipv6 = p[2]
+            raw.server_host = p[3]
+            raw.server_ip = p[4]
+            server.security = p[8]
+            server.transport = p[9]
+            server.sni = p[10]
+            let domains = Array(repeating: Optional(p[5]), count: search) + Array(repeating: Optional(p[7]), count: serverDomains)
+            let endpoints = Array(repeating: cwru_tunnel_dns_address_t(address: p[6], port: 53), count: addresses)
             domains.withUnsafeBufferPointer { domains in
                 endpoints.withUnsafeBufferPointer { endpoints in
                     raw.search_domains = domains.baseAddress
                     raw.search_domain_count = search
-                    server.domains = domains.baseAddress
+                    server.domains = domains.baseAddress?.advanced(by: search)
                     server.domain_count = serverDomains
                     server.addresses = endpoints.baseAddress
                     server.address_count = endpoints.count
-                    let servers = secondServer ? [server, server] : [server]
+                    var servers = [server]
+                    if lastServer {
+                        server.address_count = 1
+                        servers.append(server)
+                    }
                     servers.withUnsafeBufferPointer { s in
                         raw.servers = s.baseAddress
                         raw.server_count = s.count
@@ -470,35 +589,62 @@ struct TunnelClientTests {
     }
 
     @Test(CoreTest()) func snapshotAdmission() async throws {
-        let log = EventLog()
-        let receiver = log.receiver()
-        connection(receiver, addresses: 16, search: 31, serverDomains: 1)
-        connection(receiver, addresses: 17)
-        connection(receiver, search: 32, serverDomains: 1)
-        let long = String(repeating: "a", count: 1025)
-        connection(receiver, addresses: 9, sni: long, secondServer: true)
-        connection(receiver, search: 1, serverDomains: 16, sni: long, secondServer: true)
-        connection(receiver, device: "utunK")
-        connection(receiver, device: String(repeating: "a", count: 1025))
-        Self.emit(CWRU_TUNNEL_STOPPED, to: receiver)
-        await log.untilStopped()
-        let events = log.events.map(\.1)
-        guard case .connected(let snapshot) = try #require(events.first) else { Issue.record("Missing snapshot."); return }
+        typealias Field = WritableKeyPath<SnapshotText, String>
+        let identities: [(Field, String)] = [(\.device, "utunK"), (\.ipv4, "10.8.0"), (\.ipv6, "fe80::zz"),
+                                             (\.host, "vpn..example"), (\.ip, "2001:db8::1")]
+        let fields: [Field] = identities.map(\.0) + [\.search, \.address, \.domain, \.security, \.transport, \.sni]
+        let long = String(repeating: "!", count: 1025)
+        let after = TunnelEvent.info("after")
+        let excess = TunnelEvent.rejected("The VPN server pushed more DNS settings than this client accepts.")
+        let invalid = TunnelEvent.rejected("The VPN connection snapshot contains an invalid field.")
+
+        func events(_ text: SnapshotText, addresses: Int = 1, search: Int = 1, lastServer: Bool = false) async -> [TunnelEvent] {
+            let log = EventLog(), receiver = log.receiver()
+            connection(receiver, text, addresses: addresses, search: search, serverDomains: 1, lastServer: lastServer)
+            Self.emit(CWRU_TUNNEL_INFO, info: "after", to: receiver)
+            Self.emit(CWRU_TUNNEL_STOPPED, to: receiver)
+            await log.untilStopped()
+            return log.events.map(\.1)
+        }
+
+        let accepted = await events(.init(), addresses: 16, search: 31)
+        guard case .connected(let snapshot) = try #require(accepted.first) else { Issue.record("Missing snapshot."); return }
+        #expect(accepted.dropFirst().elementsEqual([after, .stopped]))
         #expect(snapshot.serverHost == "vpn.case.edu" && snapshot.dns.searchDomains == Array(repeating: "case.edu", count: 31))
         #expect(snapshot.dns.addresses == ["192.0.2.44"] && snapshot.name == "utun3")
         #expect(snapshot.dns.servers.first?.addresses.count == 16 && snapshot.dns.servers.first?.domains == ["case.edu"])
-        let excess = TunnelEvent.rejected("The VPN server pushed more DNS settings than this client accepts.")
-        #expect(Array(events.dropFirst()) == [excess, excess, excess, excess,
-                .rejected("The VPN connection snapshot contains an invalid field."), Self.overflow, .stopped])
+
+        var bounded: [(Field?, SnapshotText)] = [(nil, SnapshotText())]
+        for (field, value) in identities {
+            var text = SnapshotText()
+            text[keyPath: field] = value
+            #expect(await events(text) == [invalid, after, .stopped])
+            bounded.append((field, text))
+        }
+        for (invalidField, text) in bounded {
+            for (addresses, search) in [(16, 1), (1, 31)] {
+                #expect(await events(text, addresses: addresses, search: search, lastServer: true) == [excess, after, .stopped])
+                for field: Field in [\.device, \.sni] where field != invalidField {
+                    var mixed = text
+                    mixed[keyPath: field] = long
+                    #expect(await events(mixed, addresses: addresses, search: search, lastServer: true) == [excess, after, .stopped])
+                }
+            }
+            for field in fields where field != invalidField {
+                var mixed = text
+                mixed[keyPath: field] = long
+                #expect(await events(mixed) == [Self.overflow, .stopped])
+            }
+        }
     }
 
     @Test(CoreTest()) func pushedDNSPolicy() async throws {
         let log = EventLog()
         let receiver = log.receiver()
-        connection(receiver, domain: "case.edu..")
-        connection(receiver, address: "fe80::1%utunK")
-        connection(receiver, search: 0, serverDomains: 1, domain: ".")
-        connection(receiver, sni: ".")
+        connection(receiver, .init(search: "case.edu.."))
+        connection(receiver, .init(address: "fe80::1%utunK"))
+        connection(receiver, .init(domain: "."), search: 0, serverDomains: 1)
+        connection(receiver, .init(sni: "."))
         Self.emit(CWRU_TUNNEL_STOPPED, to: receiver)
         await log.untilStopped()
         let reasons: [Message] = [
@@ -542,11 +688,12 @@ struct TunnelClientTests {
     }
 
     @Test(CoreTest()) func logOutput() async throws {
-        if ChildCheck.selected == "stderr" {
+        let test = "TunnelClientTests/logOutput"
+        if ChildCheck.selected(test: test, modes: ["stderr"]) != nil {
             try await Self.checkLogOutput()
             try ChildCheck.completed("stderr")
         } else {
-            try ChildCheck.run("stderr", test: "TunnelClientTests/logOutput")
+            try ChildCheck.run("stderr", test: test)
         }
     }
 
@@ -557,19 +704,18 @@ struct TunnelClientTests {
             let pipe = Pipe()
             let saved = dup(STDERR_FILENO)
             try #require(saved >= 0)
+            defer { close(saved) }
             let lines: [[UInt8]] = [[0x61, 0xff], Array("UDP send exception: send: Network is down".utf8)]
-            do {
-                defer { _ = dup2(saved, STDERR_FILENO); close(saved) }
-                try #require(dup2(pipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO) >= 0)
-                for line in lines {
-                    (line + [0]).withUnsafeBytes { bytes in
-                        var raw = cwru_tunnel_event_t()
-                        raw.kind = CWRU_TUNNEL_LOG
-                        raw.info = bytes.baseAddress!.assumingMemoryBound(to: CChar.self)
-                        receiver.receive(raw)
-                    }
+            try #require(dup2(pipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO) >= 0)
+            for line in lines {
+                (line + [0]).withUnsafeBytes { bytes in
+                    var raw = cwru_tunnel_event_t()
+                    raw.kind = CWRU_TUNNEL_LOG
+                    raw.info = bytes.baseAddress!.assumingMemoryBound(to: CChar.self)
+                    receiver.receive(raw)
                 }
             }
+            try #require(dup2(saved, STDERR_FILENO) >= 0)
             try pipe.fileHandleForWriting.close()
             let output = try pipe.fileHandleForReading.readToEnd() ?? Data()
             #expect(output == (enabled ? Data(lines.flatMap { $0 + [10] }) : Data()))

@@ -9,6 +9,7 @@
 #include "ovpncli.hpp"
 
 namespace api = openvpn::ClientAPI;
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
 
 static cwru_tunnel_state_t state_kind(const std::string &name)
 {
@@ -61,8 +62,8 @@ static void connected(const DeviceRecord &device, const api::ConnectionInfo &inf
         for (const auto &domain : info.dnsOptions.search_domains)
             search.push_back(text(domain.domain));
         cwru_tunnel_connection_t snapshot{text(device.name), device.index,
-                                          device.ipv4.empty() ? nullptr : text(device.ipv4),
-                                          device.ipv6.empty() ? nullptr : text(device.ipv6),
+                                          device.ipv4.empty() ? nullptr : device.ipv4.c_str(),
+                                          device.ipv6.empty() ? nullptr : device.ipv6.c_str(),
                                           text(info.serverHost), text(info.serverIp), servers.data(), servers.size(),
                                           search.data(), search.size()};
         emit({.kind = CWRU_TUNNEL_CONNECTED, .connection = &snapshot});
@@ -157,13 +158,14 @@ private:
 
     bool socket_protect(openvpn_io::detail::socket_type socket, std::string remote, bool ipv6) override
     {
-        if (has_nul(remote)) {
-            emit({.kind = CWRU_TUNNEL_OVERFLOW});
-            return false;
-        }
         std::unique_lock lock(mutex_);
         if (ipv6 || stopping_)
             return false;
+        if (has_nul(remote)) {
+            lock.unlock();
+            emit({.kind = CWRU_TUNNEL_OVERFLOW});
+            return false;
+        }
         const auto request = ++sequence_;
         outstanding_ = request;
         decision_.reset();
