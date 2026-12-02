@@ -63,7 +63,7 @@ package actor NetworkEngine: NetworkControlling {
 
     private func capture() throws -> (PhysicalNetwork, PhysicalService) {
         func usable(_ name: String, _ gateway: String) -> Bool {
-            NetworkValidation.isSafeInterfaceName(name) && !NetworkValidation.isNonPhysicalUplinkInterface(name) && NetworkValidation.isValidIPv4Address(gateway)
+            Journal.physicalInterface(name) && NetworkValidation.isValidIPv4Address(gateway)
         }
         let name: String, gateway: String
         if let route = try system.lookup("default"), !route.isRejected, let ip = route.gateway, usable(route.interface, ip) {
@@ -79,7 +79,8 @@ package actor NetworkEngine: NetworkControlling {
             guard let selected else { throw NetworkFailure.physical }
             (name, gateway) = (selected.0, selected.1)
         }
-        guard let interface = try system.interfaces().first(where: { $0.name == name }), let service = try system.activeService(on: name) else {
+        guard let interface = try system.interfaces().first(where: { $0.name == name }),
+              let service = try system.activeService(on: name), Journal.serviceID(service.serviceID) else {
             throw NetworkFailure.physical
         }
         return (PhysicalNetwork(gateway: gateway, interface: name, index: interface.index), service)
@@ -88,9 +89,9 @@ package actor NetworkEngine: NetworkControlling {
     private func readBaseline(_ path: PhysicalNetwork, _ service: PhysicalService, keeping defaults: [String]? = nil) throws -> Baseline {
         let configured = DNSPublication.addresses(service.dnsServers)
         let servers = configured.isEmpty ? try DNSPublication.addresses(system.dynamicDNS(serviceID: service.serviceID, dhcpOnly: false).servers) : configured
-        let captured = try defaults ?? system.resolvers().filter { !$0.isScoped && $0.isDefault }.flatMap(\.searchDomains).map(NetworkValidation.normalizedDomain).uniqued()
+        let captured = try defaults ?? DNSPublication.admittedDomains(system.resolvers().filter { !$0.isScoped && $0.isDefault }.flatMap(\.searchDomains)).uniqued()
         return Baseline(path: path, id: service.serviceID, configured: configured, servers: servers,
-                        domains: service.searchDomains.map(NetworkValidation.normalizedDomain).uniqued(), defaults: captured, ipv6Mode: service.ipv6Mode)
+                        domains: DNSPublication.admittedDomains(service.searchDomains).uniqued(), defaults: captured, ipv6Mode: service.ipv6Mode)
     }
 
     package func open(session: UUID, owner: uid_t, mode: AppTunnelMode) throws -> PhysicalNetwork {

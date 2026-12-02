@@ -80,6 +80,19 @@ struct SplitPolicyTests {
         }
     }
 
+    @Test func physicalIPv6ModeDetail() async throws {
+        try await withNetwork { f in
+            let input = try await f.enforce(.split)
+            for (mode, detail): (String, Message) in [("oFf", "physical IPv6 is off"), ("OFF ", "public IPv6 avoids the CWRU tunnel")] {
+                let config = try ProtocolConfiguration(enabled: true, fields: ["ConfigMethod": mode])
+                f.system.edit { $0.configs["service-A"]?[.ipv6] = config }
+                let view = try NetworkEngine.observe(f.system, root: f.root, mode: .split, policy: .fixed, inputs: input)
+                let assessment = PolicyAssessment(mode: .split, policy: .fixed, inputs: input, observation: view, settling: false)
+                #expect(assessment.healthChecks().first { $0.name == "ipv6" } == .init(status: .pass, name: "ipv6", detail: detail))
+            }
+        }
+    }
+
     @Test func fullToSplitWaitsForPublication() async throws {
         try await withNetwork(.full) { f in
             _ = try await f.enforce(.full)

@@ -36,11 +36,11 @@ package struct Journal: Codable, Equatable, Sendable {
 
     static let halves = ["::/1", "8000::/1"]
 
-    private static func serviceID(_ value: String) -> Bool {
+    static func serviceID(_ value: String) -> Bool {
         (1...256).contains(value.utf8.count) && value.utf8.allSatisfy { (32...126).contains($0) && $0 != 47 }
     }
 
-    private static func physicalInterface(_ name: String) -> Bool {
+    static func physicalInterface(_ name: String) -> Bool {
         name.utf8.count <= 15 && NetworkValidation.isSafeInterfaceName(name) && !NetworkValidation.isNonPhysicalUplinkInterface(name)
     }
 

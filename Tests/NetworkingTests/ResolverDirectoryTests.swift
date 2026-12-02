@@ -40,8 +40,11 @@ struct ResolverDirectoryTests {
             #expect(!FileManager.default.fileExists(atPath: root.resolverDirectory.path))
             _ = try files.install([domain], nameServers: [invalid, "001.001.001.001", "1.1.1.1"])
             let data = try Data(contentsOf: root.resolverDirectory.appending(path: domain))
-            let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
-            #expect(lines.filter { $0.split(whereSeparator: { $0 == " " || $0 == "\t" }).first == "nameserver" } == ["nameserver 1.1.1.1"])
+            let lines = data.split(whereSeparator: { $0 == 13 || $0 == 10 })
+            let records = lines.filter { line in
+                line.split(maxSplits: 1, whereSeparator: { $0 == 32 || $0 == 9 }).first?.elementsEqual("nameserver".utf8) == true
+            }
+            #expect(records == [Data("nameserver 1.1.1.1".utf8)])
         }
     }
 

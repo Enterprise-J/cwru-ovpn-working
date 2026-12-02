@@ -83,13 +83,27 @@ struct AddressAndPolicyTests {
 
     @Test func domainNormalizationAndBoundaries() {
         #expect(NetworkValidation.normalizedDomain(" EXAMPLE.COM.\n") == "example.com")
-        #expect(NetworkValidation.normalizedDomain("\tCASE.EDU. ") == "case.edu")
         let unchanged = "\u{212A}\u{00A0}"
         #expect(NetworkValidation.normalizedDomain(unchanged).utf8.elementsEqual(unchanged.utf8))
         for name in ["case.edu", "x.case.edu", "x\u{0D4E}.case.edu"] {
             #expect(NetworkValidation.isDomain(name, under: "case.edu"))
         }
         #expect(!NetworkValidation.isDomain("xcase.edu", under: "case.edu"))
+    }
+
+    @Test func domainFoldIsIdempotent() {
+        for (text, expected, campus) in [
+            ("case.edu..", "case.edu..", false), ("case.edu.", "case.edu", true), ("case.edu", "case.edu", true),
+            ("Case.Edu.. ", "case.edu..", false), ("case.edu. .", "case.edu. .", false), (".", "", false),
+            ("\tCASE.EDU. ", "case.edu", true), (" CASE.EDU. ", "case.edu", true),
+            ("x\u{0D4E}.case.edu.", "x\u{0D4E}.case.edu", true)
+        ] {
+            let folded = NetworkValidation.normalizedDomain(text)
+            #expect(folded.utf8.elementsEqual(expected.utf8))
+            #expect(NetworkValidation.normalizedDomain(folded).utf8.elementsEqual(folded.utf8))
+            #expect(CampusNetworkPolicy.isCWRUDomain(text) == campus)
+            #expect(CampusNetworkPolicy.isCWRUDomain(folded) == campus)
+        }
     }
 
     @Test func campusPolicy() {

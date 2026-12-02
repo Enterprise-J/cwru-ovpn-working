@@ -40,7 +40,10 @@ package enum NetworkValidation {
         func whitespace(_ byte: UInt8) -> Bool { byte == 32 || (9...13).contains(byte) }
         var bytes = value.utf8.drop(while: whitespace)
         while let last = bytes.last, whitespace(last) { bytes = bytes.dropLast() }
-        if bytes.last == 46 { bytes = bytes.dropLast() }
+        if bytes.last == 46 {
+            let stem = bytes.dropLast()
+            if stem.last.map({ $0 != 46 && !whitespace($0) }) ?? true { bytes = stem }
+        }
         return String(decoding: bytes.map { (65...90).contains($0) ? $0 + 32 : $0 }, as: UTF8.self)
     }
 

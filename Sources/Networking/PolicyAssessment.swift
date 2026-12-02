@@ -195,7 +195,9 @@ package struct PolicyAssessment: Sendable {
                                     detail: fileFault ?? "\(desired.count) scoped resolver files match the fixed split policy")
             let ipv6: Message
             if ipv6Fault != nil { ipv6 = "public IPv6 uses the CWRU tunnel" }
-            else if o.physicalIPv6Mode?.lowercased() == "off" { ipv6 = v6.isEmpty ? "physical IPv6 is off" : "physical IPv6 is off, and split IPv6 is limited to split routes" }
+            else if let mode = o.physicalIPv6Mode, mode.utf8.elementsEqual("off".utf8, by: { $0 == $1 || $0 == $1 - 32 }) {
+                ipv6 = v6.isEmpty ? "physical IPv6 is off" : "physical IPv6 is off, and split IPv6 is limited to split routes"
+            }
             else { ipv6 = "public IPv6 avoids the CWRU tunnel" }
             var result = [ipv4Check, ipv6Routes, publication.check, files, .init(status: ipv6Fault == nil ? .pass : .fail, name: "ipv6", detail: ipv6)]
             let gaps = CampusNetworkPolicy.fixedIPv4Routes.compactMap(IPRoute.canonicalIPv4).filter { r in !v4.contains { IPRoute.ipv4Route($0, contains: r) } }.map(\.routeString)

@@ -101,7 +101,9 @@ extension DNSPublicationTests {
             try FileManager.default.createDirectory(at: root.resolverDirectory, withIntermediateDirectories: false)
             for literal in literals {
                 let identity = try #require(DNSPublication.identities([literal]).first)
-                let spelling = try #require(DNSPublication.addresses([literal]).first)
+                let spellings = DNSPublication.addresses([literal])
+                #expect(DNSPublication.addresses(spellings) == spellings)
+                let spelling = try #require(spellings.first)
                 let resolvers = try DNSPublication.parse("DNS configuration\nresolver #1\nnameserver[0] : \(spelling)\n")
                 #expect(DNSPublication.identities(resolvers.flatMap(\.nameServers)) == [identity])
                 try writeResolverFixture(Data("nameserver \(spelling)\n".utf8), to: root.resolverDirectory.appending(path: domain))
@@ -182,8 +184,27 @@ extension DNSPublicationTests {
                                  vpnServers: [], vpnDomains: [pushed], baselineServers: [], baselineDomains: [],
                                  dhcpDomains: [], pendingServers: [], pendingDomains: [])
         }
-        #expect(publication("office.example.") == .matches)
+        #expect(publication("office.example.") == .domainLeak)
         #expect(publication("office.example") == .domainLeak)
+    }
+
+    @Test func splitSearchDomainAdmission() {
+        let cases: [(String, [String], [String], DNSPublication.Split)] = [
+            ("case.edu", [], [], .domainLeak), ("case.edu", ["case.edu.."], [], .domainLeak),
+            ("case.edu..", [], [], .matches), ("case.edu..", ["case.edu.."], [], .matches),
+            ("case.edu.", [], [], .domainLeak), ("case.edu.", ["Case.Edu."], [], .matches),
+            ("x_y.case.edu", ["x_y.case.edu"], [], .domainLeak), ("x_y.case.edu", [], ["x_y.case.edu"], .domainLeak)
+        ]
+        for (published, baseline, dhcp, expected) in cases {
+            for fold in [false, true] {
+                func argument(_ domains: [String]) -> [String] { fold ? domains.map(NetworkValidation.normalizedDomain) : domains }
+                let resolver = ActiveDNSResolver(isScoped: false, port: 53, domain: nil, nameServers: ["192.0.2.1"], searchDomains: argument([published]))
+                let result = DNSPublication.split([resolver], files: ResolverScan(), policy: .fixed, retained: [], known: [],
+                                                  vpnServers: [], vpnDomains: [], baselineServers: [], baselineDomains: argument(baseline),
+                                                  dhcpDomains: argument(dhcp), pendingServers: [], pendingDomains: [])
+                #expect(result == expected)
+            }
+        }
     }
 
     @Test func bootstrapPublicationPort() {

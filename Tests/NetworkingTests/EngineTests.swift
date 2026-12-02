@@ -274,6 +274,51 @@ struct EngineTests {
             for change in old { #expect(try f.system.configuration(serviceID: "service-A", kind: change.kind)?.matches(change.original, for: change.kind) == true) }
         }
     }
+
+    @Test func serviceIDAdmissionBeforeMigration() async throws {
+        let id = "service-K", endpoint = "129.22.4.32"
+        try await withNetwork(configure: { system in
+            system.edit { state in
+                state.serviceIDs["en0"] = id
+                state.configs[id] = state.configs["service-A"]
+            }
+        }) { f in
+            guard case .ok = await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) else {
+                Issue.record("Initial split enforcement failed"); return
+            }
+            f.system.edit { $0.serviceIDs["en0"] = "service-\u{212A}" }
+            #expect(await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) == .settling(NetworkFailure.physical.message))
+            let stored = try #require(try f.journal.physical)
+            #expect(stored.serviceID.utf8.elementsEqual(id.utf8))
+            let routes = f.system.snapshot.routes
+            #expect(await f.engine.protectTransport(endpoint) == .refused(NetworkFailure.physical.message))
+            #expect(try f.journal.transportRoutes.isEmpty)
+            #expect(f.system.snapshot.routes == routes)
+            f.system.edit { $0.serviceIDs["en0"] = id }
+            #expect(try await ready(f.engine.protectTransport(endpoint)).1 == [endpoint])
+        }
+    }
+
+    @Test func openRequiresAdmittedPhysicalNetwork() async throws {
+        for (name, id) in [("en0", "service-\u{212A}"), (String(repeating: "e", count: 16), "service-A")] {
+            try await Fixtures.withNetwork { root, owner, lock, system in
+                system.edit { state in
+                    let route = state.routes[0], interface = state.interfaces[0]
+                    state.routes[0] = .init(destination: route.destination, gateway: route.gateway, flags: route.flags, interface: name)
+                    state.interfaces[0] = .init(name: name, index: interface.index, ipv4: interface.ipv4, hasIPv6: interface.hasIPv6)
+                    state.primary = name
+                    state.serviceIDs = [name: id]
+                    state.configs[id] = state.configs["service-A"]
+                }
+                let engine = NetworkEngine(system: system, root: root, policy: .fixed, clock: SystemClock(), holding: lock)
+                do {
+                    _ = try await engine.open(session: UUID(), owner: owner.uid, mode: .split)
+                    Issue.record("Opened a session on an invalid physical network")
+                } catch let error as NetworkFailure { #expect(error.message == NetworkFailure.physical.message) }
+                #expect(!FileManager.default.fileExists(atPath: root.stateDirectory.appending(path: StateRoot.journalName).path))
+            }
+        }
+    }
 }
 extension EngineTests {
     @Test func fifthChangeBeforeMutation() async throws {
@@ -352,6 +397,40 @@ extension NetworkFixture {
 }
 
 extension EngineTests {
+    @Test func splitAdmitsServiceSearchDomains() async throws {
+        for domain in ["case.edu..", "Case.Edu."] {
+            try await withNetwork(configure: { system in
+                let dns = try ProtocolConfiguration(enabled: true, fields: ["SearchDomains": [domain]])
+                system.edit { state in
+                    state.unapplied["service-A"] = state.configs["service-A"]
+                    state.configs["service-A"]?[.dns] = dns
+                }
+            }) { f in
+                f.system.edit { $0.dynamicDomains = ["case.edu"] }
+                let result = await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false)
+                if domain == "case.edu.." {
+                    #expect(result == .failed(NetworkFailure.splitDNS.message))
+                } else {
+                    guard case .ok(let input) = result else { Issue.record("Admitted service domain did not exempt the publication"); return }
+                    #expect(input.baselineSearchDomains == ["case.edu"])
+                }
+            }
+        }
+    }
+
+    @Test func fullOmitsInvalidBaselineSearchDomains() async throws {
+        try await withNetwork(.full, configure: { system in
+            let dns = try ProtocolConfiguration(enabled: true, fields: ["SearchDomains": ["x_y.example"]])
+            system.edit { $0.configs["service-A"]?[.dns] = dns }
+        }) { f in
+            guard case .ok = await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) else {
+                Issue.record("Full enforcement failed with an invalid baseline search domain"); return
+            }
+            let withdrawal = try #require(try f.journal.dnsWithdrawal)
+            #expect(withdrawal.baselineSearchDomains.isEmpty && withdrawal.baselineDefaultSearchDomains.isEmpty)
+        }
+    }
+
     @Test func splitRefresh() async throws {
         try await withNetwork { f in
             _ = try await f.enforce(.split)
