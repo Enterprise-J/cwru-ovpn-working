@@ -128,16 +128,26 @@ struct EngineTests {
         try await withNetwork(.full) { f in
             let versions = Mutex([(ino_t, Journal)]())
             let path = f.root.stateDirectory.appending(path: StateRoot.journalName)
-            f.system.record { point in
+            let original = try #require(f.system.snapshot.configs["service-A"]?[.ipv6])
+            let disabled = try ProtocolConfiguration(enabled: false, fields: original.fields())
+            var candidate = try f.journal
+            candidate.physical = .init(interface: "en0", serviceID: "service-A")
+            candidate.resolverDomains = CampusNetworkPolicy.fixedDNSDomains
+            candidate.ipv6Rejects = Journal.halves
+            candidate.serviceChanges = [.init(serviceID: "service-A", kind: .ipv6, original: original, previous: original, desired: disabled)]
+            let first = candidate
+            @Sendable func sample() throws -> Journal {
                 let j = try f.journal
                 var info = stat()
                 guard stat(path.path, &info) == 0 else { throw SystemFailure() }
                 versions.withLock { if $0.last?.0 != info.st_ino { $0.append((info.st_ino, j)) } }
+                return j
+            }
+            f.system.record { point in
+                let j = try sample()
                 guard !point.after else { return }
                 switch point.operation {
-                case .add:
-                    #expect(j.ipv6Rejects == Journal.halves)
-                    #expect(j.serviceChanges.contains { $0.kind == .ipv6 })
+                case .add: #expect(j == first)
                 case .replace(_, .dns):
                     #expect(j.dnsWithdrawal?.servers == CampusNetworkPolicy.fixedDNSServers)
                     #expect(j.serviceChanges.contains { $0.kind == .dns })
@@ -146,9 +156,9 @@ struct EngineTests {
                 }
             }
             _ = try await f.enforce(.full)
+            _ = try sample()
             let changes = versions.withLock { $0.map(\.1).filter(\.hasClaims) }
             #expect(changes.count == 2)
-            #expect(changes.first?.dnsWithdrawal == nil)
         }
     }
 
@@ -505,14 +515,19 @@ extension EngineTests {
         }
     }
 
-    @Test func mixedCaseBootstrap() async throws {
+    @Test func staleResolverSpelling() async throws {
         try await withNetwork { f in
-            let files = ResolverDirectory(root: f.root), name = "OpenVPN.Com"
-            _ = try files.install([name], nameServers: ["::1"])
-            _ = try await f.enforce(.split, pending: true)
-            #expect(files.scan().managed[name] != nil)
-            _ = try await f.enforce(.split)
-            #expect(files.scan().managed[name] == nil)
+            let files = ResolverDirectory(root: f.root), name = "Case.Edu"
+            try FileManager.default.createDirectory(at: f.root.resolverDirectory, withIntermediateDirectories: false)
+            for stale in [name, "OpenVPN.Com"] {
+                try files.contents(domain: stale, nameServers: ["::1"]).write(to: f.root.resolverDirectory.appending(path: stale))
+            }
+            guard case .ok = await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: true) else {
+                Issue.record("Stale spelling survived split enforcement"); return
+            }
+            let managed = files.scan().managed
+            #expect(managed[name] == nil && managed["OpenVPN.Com"] == nil)
+            #expect(managed["case.edu"] == files.contents(domain: "case.edu", nameServers: CampusNetworkPolicy.fixedDNSServers))
         }
     }
 
@@ -540,6 +555,146 @@ extension EngineTests {
             guard case .loaded(let before, 0) = JournalStore.read(in: root) else { Issue.record("Invalid journal"); return }
             #expect(before.resolverDomains.isEmpty && ResolverDirectory(root: root).scan().managed.isEmpty)
             #expect(await engine.restore(renewDHCP: false) == nil)
+        }
+    }
+}
+
+extension EngineTests {
+    @Test func retryAfterVerifiedEndpointRemoval() async throws {
+        try await withNetwork { f in
+            let ip = "8.8.8.8"
+            _ = try await ready(f.engine.protectTransport(ip))
+            let claim = try #require(f.journal.transportRoutes.first)
+            f.system.record { point in
+                if point.operation == .routes(AF_INET), point.after, !f.system.snapshot.routes.contains(where: { $0.matches(claim.spec) }) {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+            #expect(await Task { await f.engine.protectTransport("8.8.4.4") }.value == .cancelled)
+            f.system.record()
+            #expect(try await ready(f.engine.protectTransport(ip)).1 == [ip])
+            #expect(try f.journal.transportRoutes == [claim])
+            #expect(await f.recover() == .restored(owner: f.owner.uid))
+            #expect(!f.system.snapshot.routes.contains { $0.matches(claim.spec) })
+        }
+    }
+
+    @Test func teardownWithObstructedJournal() async throws {
+        try await withNetwork(.full) { f in
+            let before = f.system.snapshot
+            _ = try await f.enforce(.full)
+            let url = f.root.stateDirectory.appending(path: StateRoot.journalName)
+            try FileManager.default.removeItem(at: url)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            guard case .refused = await f.engine.protectTransport("8.8.8.8") else { Issue.record("Obstructed claim succeeded"); return }
+            #expect(await f.engine.withdrawDNS() == nil)
+            #expect(f.system.snapshot.configs["service-A"]?[.dns] == before.configs["service-A"]?[.dns])
+            #expect(ResolverDirectory(root: f.root).scan().managed.isEmpty)
+            f.stopTunnel()
+            #expect(await f.engine.restore(renewDHCP: false) == nil)
+            #expect(f.system.snapshot.configs == before.configs && f.system.snapshot.routes == before.routes)
+            await #expect(throws: SystemFailure.self) { try await f.engine.retire(keepingEmptyJournal: false) }
+        }
+    }
+
+    @Test func migrationDelivery() async throws {
+        for result in ["refused", "cancelled", "ready"] {
+            try await withNetwork { f in
+                _ = try await f.enforce(.split)
+                let ip = "8.8.8.8"
+                f.system.edit { s in
+                    let old = s.interfaces[0]
+                    s.interfaces[0] = .init(name: old.name, index: 7, ipv4: old.ipv4, hasIPv6: old.hasIPv6)
+                    if result == "refused" {
+                        s.routes.append(.init(destination: .ipv4(IPRoute.canonicalIPv4(ip)!), gateway: .address("192.168.1.254"),
+                                              flags: [.gateway, .host, .interfaceScope, .isStatic], interface: old.name))
+                    }
+                }
+                switch result {
+                case "ready":
+                    let (path, _, migrated) = try await ready(f.engine.protectTransport(ip))
+                    #expect(migrated && path.index == 7)
+                case "refused":
+                    guard case .refused = await f.engine.protectTransport(ip) else { Issue.record("Foreign endpoint accepted"); return }
+                default:
+                    f.system.record { point in
+                        if point.operation == .lookup("1.1.1.1") { withUnsafeCurrentTask { $0?.cancel() } }
+                    }
+                    #expect(await Task { await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) }.value == .cancelled)
+                    f.system.record()
+                }
+                let audit = await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false)
+                if result == "ready" {
+                    guard case .ok = audit else { Issue.record("Migration delivered twice"); return }
+                } else {
+                    guard case .migrated(_, 7, true) = audit else { Issue.record("Owed migration lost"); return }
+                }
+            }
+        }
+    }
+
+    @Test func refusedMigrationRetainsVerifiedRemovals() async throws {
+        try await withNetwork(.full) { f in
+            _ = try await ready(f.engine.protectTransport("8.8.8.8"))
+            _ = try await f.enforce(.full)
+            let original = try f.journal.serviceChanges
+            let dns = try ProtocolConfiguration(enabled: true, fields: ["SearchDomains": (0...16).map { "site\($0).test" }])
+            f.system.edit { s in
+                s.serviceIDs["en0"] = "B"
+                s.configs["B"] = [.dns: dns, .ipv6: original.first { $0.kind == .ipv6 }!.original]
+                s.routes[0] = .init(destination: s.routes[0].destination, gateway: .address("192.168.1.254"), flags: [.gateway], interface: "en0")
+            }
+            #expect(await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) == .failed(NetworkFailure.capacity.message))
+            for change in original { #expect(f.system.snapshot.configs["service-A"]?[change.kind] == change.original) }
+            f.system.record()
+            #expect(await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) == .failed(NetworkFailure.capacity.message))
+            #expect(!f.system.log.contains { point in
+                switch point.operation { case .replace("service-A", _), .add: true; default: false }
+            })
+        }
+    }
+
+    @Test func observationRejectsReplacementTunnel() async throws {
+        for duringPublication in [false, true] {
+            try await withNetwork { f in
+                if duringPublication { _ = try await f.enforce(.full) }
+                let boundary = Mutex<Int?>(nil)
+                f.system.record { point in
+                    let trigger = duringPublication ? point.operation == .changes : point.operation == .lookup("1.1.1.1")
+                    if trigger && !point.after && boundary.withLock({ $0 == nil }) {
+                        f.system.edit { s in
+                            s.interfaces[1] = .init(name: f.tunnel.name, index: 10, ipv4: [], hasIPv6: false)
+                        }
+                        boundary.withLock { $0 = f.system.log.count }
+                    }
+                }
+                #expect(await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) == .tunnelMissing)
+                let offset = try #require(boundary.withLock { $0 })
+                #expect(!f.system.log.dropFirst(offset).contains { point in
+                    switch point.operation {
+                    case .add(let route), .delete(let route): route.target == .interface(f.tunnel.name)
+                    default: false
+                    }
+                })
+            }
+        }
+    }
+
+    @Test func repeatUnreturnedApply() async throws {
+        for kind in [ServiceProtocol.dns, .ipv6] {
+            try await withNetwork(.full) { f in
+                f.system.record { point in
+                    if point.operation == .apply("service-A", kind) && !point.after { throw SystemFailure(EIO) }
+                }
+                #expect(await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) == .failed(SystemFailure(EIO).message))
+                f.system.record()
+                guard case .ok = await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) else { Issue.record("Apply retry failed"); return }
+                #expect(f.system.log.contains { $0.operation == .replace("service-A", kind) })
+                #expect(f.system.snapshot.unapplied["service-A"]?[kind] == nil)
+                f.system.record()
+                _ = try await f.enforce(.full)
+                #expect(!f.system.log.contains { if case .replace = $0.operation { true } else { false } })
+            }
         }
     }
 }

@@ -118,12 +118,40 @@ extension FullIPv6PolicyTests {
                         f.system.signal(.routes)
                     }
                 }
-                #expect(await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) == .failed("Failed to secure full-tunnel IPv6 traffic."))
+                let expected: EnforceResult = switch fault {
+                case "v4": .failed("Could not inspect public IPv4 routing safely.")
+                case "v6": .failed("Could not inspect public IPv6 routing safely.")
+                case "half": .failed("Failed to secure full-tunnel IPv4 traffic.")
+                default: .tunnelMissing
+                }
+                #expect(await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) == expected)
                 let j = try f.journal
                 #expect(j.dnsWithdrawal == nil && j.serviceChanges.map(\.kind) == [.ipv6])
                 #expect(ResolverDirectory(root: f.root).scan().managed.isEmpty)
                 #expect(!f.system.log.contains { $0.operation == .replace("service-A", .dns) })
             }
+        }
+    }
+}
+
+extension FullIPv6PolicyTests {
+    @Test func missingRejectAfterStabilization() async throws {
+        try await withNetwork(.full) { f in
+            let input = try await f.enforce(.full)
+            let reject = RouteSpec.reject("8000::/1")
+            f.system.record { point in
+                if point.operation == .flush && point.after {
+                    f.system.edit {
+                        $0.routes.removeAll { $0.matches(reject) }
+                        for ip in PolicyAssessment.public6 { $0.lookups[ip] = .some(nil) }
+                    }
+                }
+            }
+            #expect(await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) == .failed("Failed to secure full-tunnel IPv6 traffic."))
+            let view = try NetworkEngine.observe(f.system, root: f.root, mode: .full, policy: .fixed, inputs: input)
+            let assessment = PolicyAssessment(mode: .full, policy: .fixed, inputs: input, observation: view, settling: true)
+            #expect(view.physicalIPv6Mode == "Off" && assessment.ipv6Fault != nil && !assessment.isSafeWhileSettling)
+            #expect(assessment.healthChecks().first?.status == .fail)
         }
     }
 }

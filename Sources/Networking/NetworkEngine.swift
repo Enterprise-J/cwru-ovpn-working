@@ -9,9 +9,14 @@ package actor NetworkEngine: NetworkControlling {
     package nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
     private let system: any SystemNetwork, root: StateRoot, policy: CampusNetworkPolicy, clock: any SessionClock
     private let lock: LifecycleLock, rewriting: Bool, files: ResolverDirectory
-    private var journal: Journal!, persisted: Journal?
-    private enum WriteState { case confirmed, refused, uncertain }
-    private var writeState = WriteState.confirmed, flushPending = false
+    private var journal: Journal!, written: Journal?
+    private var flushPending = false
+    private var owedMigration: Bool?
+    private struct ServiceKey: Hashable {
+        let id: String, kind: ServiceProtocol
+        init(_ change: ServiceChange) { id = change.serviceID; kind = change.kind }
+    }
+    private var unreturned = Set<ServiceKey>()
     private var baseline: Baseline?, mode: AppTunnelMode = .split
     private var lastFullServers = [String]()
 
@@ -40,41 +45,20 @@ package actor NetworkEngine: NetworkControlling {
         self.rewriting = rewriting
         self.files = ResolverDirectory(root: root)
         self.journal = journal
-        self.persisted = journal
+        self.written = journal
+        self.flushPending = !journal.resolverDomains.isEmpty || journal.dnsWithdrawal != nil || journal.serviceChanges.contains { $0.kind == .dns }
     }
 
     private func save(_ candidate: Journal) throws {
-        try Task.checkCancellation()
-        let growing = writeState == .uncertain || (persisted.map(candidate.grows) ?? true)
-        if rewriting && (writeState == .uncertain || candidate != persisted) {
-            do { try JournalStore.write(candidate, durable: growing, in: root, holding: lock) }
-            catch {
-                journal = candidate
-                if writeState != .uncertain { writeState = error is NetworkFailure ? .refused : .uncertain }
-                throw error
-            }
-            persisted = candidate
-            writeState = .confirmed
-        } else if !rewriting && growing { throw NetworkFailure.capacity }
-        journal = candidate
-    }
-
-    private func reconcileWrite() throws {
-        switch writeState {
-        case .confirmed: return
-        case .refused:
-            journal = persisted
-            writeState = .confirmed
-            return
-        case .uncertain: break
+        let growing = candidate.grows(from: journal)
+        if growing { try Task.checkCancellation() }
+        else { journal = candidate }
+        if rewriting && written != candidate {
+            do { try JournalStore.write(candidate, durable: growing || written == nil, in: root, holding: lock) }
+            catch { written = nil; throw error }
+            written = candidate
         }
-        switch JournalStore.read(in: root) {
-        case .loaded(let disk, 0) where disk.session == journal.session && disk.owner == journal.owner:
-            persisted = disk
-            journal = disk
-        case .unreadable(let error): throw NetworkFailure(error)
-        default: throw NetworkFailure("The recovery record holds entries that are not valid.")
-        }
+        if growing { journal = candidate }
     }
 
     private func capture() throws -> (PhysicalNetwork, PhysicalService) {
@@ -109,10 +93,11 @@ package actor NetworkEngine: NetworkControlling {
     }
 
     package func open(session: UUID, owner: uid_t, mode: AppTunnelMode) throws -> PhysicalNetwork {
+        journal = Journal(session: session, owner: owner)
         let (network, service) = try capture()
         baseline = try readBaseline(network, service)
         self.mode = mode
-        try save(Journal(session: session, owner: owner))
+        try save(journal)
         return network
     }
 
@@ -141,7 +126,6 @@ package actor NetworkEngine: NetworkControlling {
 
     package func installBootstrapResolvers(_ servers: [String]) throws {
         guard !servers.isEmpty else { return }
-        try reconcileWrite()
         var candidate = journal!
         candidate.resolverDomains = try (candidate.resolverDomains + CampusNetworkPolicy.bootstrapDomains + scan().domainsToRecover).uniqued()
         try save(candidate)
@@ -178,13 +162,22 @@ package actor NetworkEngine: NetworkControlling {
         journal.transportRoutes.filter { $0.gateway == path.gateway && $0.interface == path.interface }.map(\.address)
     }
 
-    private func restoreChange(_ change: ServiceChange) throws {
-        guard let live = try system.configuration(serviceID: change.serviceID, kind: change.kind) else { return }
-        guard try live.matches(change.original, for: change.kind) || live.matches(change.desired, for: change.kind)
-            || live.matches(change.previous, for: change.kind) else { throw NetworkFailure.conflict }
+    private func replace(_ change: ServiceChange, live: ProtocolConfiguration, with desired: ProtocolConfiguration) throws {
         try Task.checkCancellation()
         if change.kind == .dns { flushPending = true }
-        try system.replace(serviceID: change.serviceID, kind: change.kind, expected: live, desired: change.original)
+        let key = ServiceKey(change)
+        do { try system.replace(serviceID: change.serviceID, kind: change.kind, expected: live, desired: desired) }
+        catch { unreturned.insert(key); throw error }
+        unreturned.remove(key)
+    }
+
+    @discardableResult
+    private func restoreChange(_ change: ServiceChange) throws -> Bool {
+        guard let live = try system.configuration(serviceID: change.serviceID, kind: change.kind) else { return false }
+        guard try live.matches(change.original, for: change.kind) || live.matches(change.desired, for: change.kind)
+            || live.matches(change.previous, for: change.kind) else { throw NetworkFailure.conflict }
+        try replace(change, live: live, with: change.original)
+        return true
     }
 
     private func restored(_ change: ServiceChange) throws -> Bool {
@@ -192,13 +185,26 @@ package actor NetworkEngine: NetworkControlling {
         return try live.matches(change.original, for: change.kind)
     }
 
-    private func migrate(_ path: PhysicalNetwork, _ service: PhysicalService) throws -> Bool? {
+    private func migrate(_ path: PhysicalNetwork, _ service: PhysicalService) throws {
         guard let old = baseline else {
             baseline = try readBaseline(path, service)
-            return nil
+            return
         }
         let serviceChanged = old.id != service.serviceID
         let pathChanged = old.path != path
+        let refreshService = mode == .split && journal.dnsWithdrawal == nil
+        let next: Baseline
+        if serviceChanged || (pathChanged && refreshService) {
+            next = try readBaseline(path, service)
+        } else if pathChanged {
+            next = Baseline(path: path, id: old.id, configured: old.configured, servers: old.servers,
+                            domains: old.domains, defaults: [], ipv6Mode: old.ipv6Mode)
+        } else {
+            guard refreshService else { return }
+            next = try readBaseline(path, service, keeping: old.defaults)
+            guard old.configured != next.configured || old.servers != next.servers || old.domains != next.domains
+                    || old.ipv6Mode != next.ipv6Mode else { return }
+        }
         if serviceChanged {
             for change in journal.serviceChanges where change.serviceID == old.id {
                 if change.kind == .dns { try dnsMutation { try restoreChange(change) } }
@@ -216,19 +222,6 @@ package actor NetworkEngine: NetworkControlling {
                 }
             }
         }
-        let refreshService = mode == .split && journal.serviceChanges.allSatisfy { $0.kind != .dns }
-        let next: Baseline
-        if serviceChanged || (pathChanged && refreshService) {
-            next = try readBaseline(path, service)
-        } else if pathChanged {
-            next = Baseline(path: path, id: old.id, configured: old.configured, servers: old.servers,
-                            domains: old.domains, defaults: [], ipv6Mode: old.ipv6Mode)
-        } else {
-            guard refreshService else { return nil }
-            next = try readBaseline(path, service, keeping: old.defaults)
-            guard old.configured != next.configured || old.servers != next.servers || old.domains != next.domains
-                    || old.ipv6Mode != next.ipv6Mode else { return nil }
-        }
         if journal.physical != nil {
             var candidate = journal!
             candidate.physical = .init(interface: path.interface, serviceID: next.id)
@@ -239,16 +232,15 @@ package actor NetworkEngine: NetworkControlling {
             try save(candidate)
         }
         baseline = next
-        return serviceChanged || pathChanged
+        owedMigration = owedMigration == true || serviceChanged || pathChanged
     }
 
     package func protectTransport(_ address: String) -> TransportProtection {
         guard TransportRoute.accepts(address) else { return .refused("The VPN transport endpoint \(address: address) is not a usable IPv4 address.") }
         do {
             try Task.checkCancellation()
-            try reconcileWrite()
             let (path, service) = try capture()
-            let migrated = try migrate(path, service) != nil
+            try migrate(path, service)
             let claim = TransportRoute(address: address, gateway: path.gateway, interface: path.interface), spec = claim.spec
             var entries = try system.routes(AF_INET)
             for entry in entries where entry.occupies(spec) && !entry.isKernelCacheEntry && !entry.matches(spec) {
@@ -260,23 +252,24 @@ package actor NetworkEngine: NetworkControlling {
                 guard journal.transportRoutes.count < 4 else { throw NetworkFailure.capacity }
                 candidate.transportRoutes.append(claim)
             }
-            if writeState == .uncertain || persisted?.transportRoutes.contains(claim) != true { try save(candidate) }
+            try save(candidate)
             try delete(spec, from: entries)
             try Task.checkCancellation()
             try system.add(spec)
             guard try system.routes(AF_INET).filter({ $0.matches(spec) }).count == 1 else {
                 throw NetworkFailure(spec.installFailure)
             }
-            try Task.checkCancellation()
             try save(journal)
-            return .ready(path, transportAddresses: transportAddresses(on: path), migrated: migrated)
+            try Task.checkCancellation()
+            defer { owedMigration = nil }
+            return .ready(path, transportAddresses: transportAddresses(on: path), migrated: owedMigration != nil)
         } catch is CancellationError { return .cancelled }
         catch { return .refused(Message(error)) }
     }
 
     private func inputs(_ tunnel: TunnelSnapshot, full: [String]) throws -> HealthInputs {
         let base = baseline!
-        let servers = try base.configured.isEmpty && (journal.dnsWithdrawal != nil || journal.serviceChanges.contains { $0.kind == .dns && $0.serviceID == base.id })
+        let servers = try base.configured.isEmpty && journal.dnsWithdrawal != nil
             ? DNSPublication.addresses(system.dynamicDNS(serviceID: base.id, dhcpOnly: true).servers) : base.servers
         return HealthInputs(tunnelName: tunnel.name, tunnelIndex: tunnel.index, vpnIPv4: tunnel.vpnIPv4, vpnIPv6: tunnel.vpnIPv6,
                             physicalInterface: base.path.interface, physicalGateway: base.path.gateway, physicalServiceID: base.id,
@@ -295,8 +288,17 @@ package actor NetworkEngine: NetworkControlling {
                                       dhcpSearchDomains: system.dynamicDNS(serviceID: inputs.physicalServiceID, dhcpOnly: true).domains)
     }
 
+    private struct TunnelMissing: Error {}
+
+    private static func checkedObservation(_ system: any SystemNetwork, root: StateRoot, mode: AppTunnelMode,
+                                           policy: CampusNetworkPolicy, inputs: HealthInputs) throws -> NetworkObservation {
+        let view = try observe(system, root: root, mode: mode, policy: policy, inputs: inputs)
+        guard view.interfaces.contains(where: { $0.name == inputs.tunnelName && $0.index == inputs.tunnelIndex }) else { throw TunnelMissing() }
+        return view
+    }
+
     private func observation(_ mode: AppTunnelMode, _ inputs: HealthInputs) throws -> NetworkObservation {
-        try Self.observe(system, root: root, mode: mode, policy: policy, inputs: inputs)
+        try Self.checkedObservation(system, root: root, mode: mode, policy: policy, inputs: inputs)
     }
 
     private func assess(_ mode: AppTunnelMode, _ inputs: HealthInputs, _ observation: NetworkObservation, settling: Bool = false) -> PolicyAssessment {
@@ -326,21 +328,22 @@ package actor NetworkEngine: NetworkControlling {
     private func apply(_ kind: ServiceProtocol, id: String) throws {
         guard let change = journal.serviceChanges.first(where: { $0.kind == kind && $0.serviceID == id }) else { return }
         let live = try configuration(id, kind)
-        guard try !live.matches(change.desired, for: kind) else { return }
-        guard try live.matches(change.previous, for: kind) || live.matches(change.original, for: kind) else { throw NetworkFailure.conflict }
-        try Task.checkCancellation()
-        if kind == .dns { flushPending = true }
-        try system.replace(serviceID: id, kind: kind, expected: live, desired: change.desired)
+        if try live.matches(change.desired, for: kind) {
+            guard unreturned.contains(ServiceKey(change)) else { return }
+        } else if try !live.matches(change.previous, for: kind) && !live.matches(change.original, for: kind) {
+            throw NetworkFailure.conflict
+        }
+        try replace(change, live: live, with: change.desired)
     }
 
     private func stableIPv6(_ inputs: HealthInputs) async throws {
         let deadline = clock.now + .milliseconds(2500)
         let system = system, policy = policy, root = root
-        let claimed = journal.ipv6Rejects.map(RouteSpec.reject)
         let safe = try await converge(until: deadline, clock: clock, wakeOn: system.changes(), resample: .milliseconds(50), consecutive: 2) {
-            let observation = try Self.observe(system, root: root, mode: .full, policy: policy, inputs: inputs)
+            let observation = try Self.checkedObservation(system, root: root, mode: .full, policy: policy, inputs: inputs)
             let assessment = PolicyAssessment(mode: .full, policy: policy, inputs: inputs, observation: observation, settling: false)
-            return assessment.routingFault == nil && assessment.ipv6Fault == nil && claimed.allSatisfy { route in observation.ipv6.contains { $0.matches(route) } }
+            if let fault = assessment.routingFault { throw NetworkFailure(fault) }
+            return assessment.ipv6Fault == nil
         }
         guard safe else { throw NetworkFailure("Failed to secure full-tunnel IPv6 traffic.") }
     }
@@ -352,8 +355,8 @@ package actor NetworkEngine: NetworkControlling {
             else {
                 for change in journal.serviceChanges where change.kind == .dns { try restoreChange(change) }
             }
-            let retained = DNSPublication.domains(desired + (signInPending ? CampusNetworkPolicy.bootstrapDomains : []))
-            let stale = try scan().domainsToRecover.filter { !retained.contains(NetworkValidation.normalizedDomain($0)) }
+            let retained = Set(desired + (signInPending ? CampusNetworkPolicy.bootstrapDomains : []))
+            let stale = try scan().domainsToRecover.filter { !retained.contains($0) }
             try files.remove(stale) { flushPending = true }
         }
     }
@@ -364,7 +367,7 @@ package actor NetworkEngine: NetworkControlling {
 
     private func publication(_ request: Publication, retained: [String]) async throws {
         let deadline = clock.now + .seconds(2)
-        let system = system, files = files, policy = policy, claim = journal!, original = baseline
+        let system = system, files = files, policy = policy, withdrawal = journal.dnsWithdrawal
         let clean = try await converge(until: deadline, clock: clock, wakeOn: system.changes(), resample: .milliseconds(200)) {
             let resolvers = try system.resolvers()
             switch request {
@@ -373,16 +376,15 @@ package actor NetworkEngine: NetworkControlling {
                 let routed = try Set(ips.filter { try NetworkObservation.through(inputs.tunnelName, $0, lookup: system.lookup) })
                 return DNSPublication.full(resolvers, servers: inputs.fullServers, domains: retained, throughTunnel: routed.contains) == .matches
             case .split(let inputs, let known):
-                let withdrawal = claim.dnsWithdrawal
-                let service = try original == nil && withdrawal == nil ? claim.physical.flatMap { try system.activeService(on: $0.interface) } : nil
-                let id = original?.id ?? withdrawal?.serviceID ?? service?.serviceID ?? claim.physical?.serviceID
+                let id = inputs?.physicalServiceID ?? withdrawal?.serviceID
                 let dhcp = try id.map { try system.dynamicDNS(serviceID: $0, dhcpOnly: true) }
                 let scan = files.scan()
                 if let error = scan.failure { throw NetworkFailure(error) }
-                let configured = original?.configured ?? withdrawal?.baselineServers ?? service?.dnsServers ?? []
-                let servers = configured.isEmpty ? (withdrawal == nil ? inputs?.baselineServers : nil) ?? dhcp?.servers ?? [] : configured
-                let domains = (original?.domains ?? withdrawal?.baselineSearchDomains ?? service?.searchDomains ?? [])
-                    + (original?.defaults ?? withdrawal?.baselineDefaultSearchDomains ?? [])
+                let servers: [String]
+                if let withdrawal { servers = withdrawal.baselineServers.isEmpty ? dhcp?.servers ?? [] : withdrawal.baselineServers }
+                else { servers = inputs?.baselineServers ?? [] }
+                let domains = (inputs?.baselineSearchDomains ?? withdrawal?.baselineSearchDomains ?? [])
+                    + (inputs?.baselineDefaultSearchDomains ?? withdrawal?.baselineDefaultSearchDomains ?? [])
                 return DNSPublication.split(resolvers, files: scan, policy: policy, retained: retained, known: known,
                                             vpnServers: inputs?.pushedServers ?? [], vpnDomains: inputs?.pushedSearchDomains ?? [],
                                             baselineServers: servers, baselineDomains: domains, dhcpDomains: dhcp?.domains ?? [],
@@ -398,7 +400,6 @@ package actor NetworkEngine: NetworkControlling {
     package func enforce(_ requested: AppTunnelMode, tunnel: TunnelSnapshot, signInPending: Bool) async -> EnforceResult {
         do {
             try Task.checkCancellation()
-            try reconcileWrite()
             guard try system.interfaces().contains(where: { $0.name == tunnel.name && $0.index == tunnel.index }) else { return .tunnelMissing }
             let path: PhysicalNetwork, service: PhysicalService
             do { (path, service) = try capture() }
@@ -406,7 +407,7 @@ package actor NetworkEngine: NetworkControlling {
                 guard baseline != nil else { return .failed(Message(error)) }
                 let input = try inputs(tunnel, full: lastFullServers)
                 let check = try assess(mode, input, observation(mode, input), settling: true)
-                return check.isSafeWhileSettling ? .settling(Message(error)) : .failed(check.failure ?? Message(error))
+                return check.isSafeWhileSettling ? .settling(Message(error)) : .failed(check.failure!)
             }
             var ipv6: ProtocolConfiguration?
             if requested == .full {
@@ -425,7 +426,7 @@ package actor NetworkEngine: NetworkControlling {
                 _ = try configuration(service.serviceID, .dns)
             } else if tunnel.vpnIPv4 == nil { throw NetworkFailure("The fixed split-tunnel IPv4 policy requires a tunnel IPv4 address.") }
 
-            let migration = try migrate(path, service)
+            try migrate(path, service)
             let desired = PolicyAssessment.domains(requested, policy: policy, ipv6: tunnel.vpnIPv6 != nil)
             var candidate = journal!
             candidate.physical = .init(interface: path.interface, serviceID: service.serviceID)
@@ -475,22 +476,18 @@ package actor NetworkEngine: NetworkControlling {
             } else {
                 try publish(desired, servers: policy.dnsServers, full: false, signInPending: signInPending)
                 try await publication(.split(input, known: journal.resolverDomains), retained: desired)
-                for half in PolicyAssessment.halves {
-                    let spec = RouteSpec(destination: .ipv4(half), target: .interface(tunnel.name), scopedTo: nil)
-                    try delete(spec, from: view.ipv4)
-                }
-                for change in journal.serviceChanges where change.kind == .ipv6 { try restoreChange(change) }
-                try removeRejects()
-                let after = try observation(requested, input)
-                for entry in assess(requested, input, after).unexpectedRoutes where entry.interface == tunnel.name {
+                view = try observation(requested, input)
+                for entry in assess(requested, input, view).unexpectedRoutes where entry.interface == tunnel.name {
                     try Task.checkCancellation()
                     try system.delete(.init(destination: entry.destination, target: .interface(tunnel.name),
                                             scopedTo: entry.flags.contains(.interfaceScope) ? tunnel.name : nil))
                 }
+                for change in journal.serviceChanges where change.kind == .ipv6 { try restoreChange(change) }
+                for prefix in journal.ipv6Rejects { try delete(.reject(prefix), from: view.ipv6) }
             }
             view = try observation(requested, input)
             if let fault = assess(requested, input, view).failure { throw NetworkFailure(fault) }
-            if !signInPending && view.resolverFiles.managed.keys.contains(where: { CampusNetworkPolicy.bootstrapDomains.contains(NetworkValidation.normalizedDomain($0)) }) {
+            if !signInPending && view.resolverFiles.managed.keys.contains(where: { CampusNetworkPolicy.bootstrapDomains.contains($0) }) {
                 throw NetworkFailure.splitDNS
             }
             candidate = journal
@@ -506,23 +503,20 @@ package actor NetworkEngine: NetworkControlling {
                 candidate.ipv6Rejects.removeAll()
                 candidate.dnsWithdrawal = nil
             }
-            try Task.checkCancellation()
             try save(candidate)
             lastFullServers = requested == .full ? input.fullServers : []
             mode = requested
-            return migration.map { .migrated(input, physicalIndex: path.index, transportAffecting: $0) } ?? .ok(input)
+            try Task.checkCancellation()
+            defer { owedMigration = nil }
+            return owedMigration.map { .migrated(input, physicalIndex: path.index, transportAffecting: $0) } ?? .ok(input)
         } catch is CancellationError { return .cancelled }
+        catch is TunnelMissing { return .tunnelMissing }
         catch { return .failed(Message(error)) }
-    }
-
-    private func removeRejects() throws {
-        let entries = try system.routes(AF_INET6)
-        for prefix in journal.ipv6Rejects { try delete(RouteSpec.reject(prefix), from: entries) }
     }
 
     private struct WithdrawalResult {
         var issue: Message?
-        var verifiedServices = Set<String>()
+        var returned = Set<ServiceKey>()
         var publishedClean = false
         var domains: [String]
 
@@ -534,16 +528,13 @@ package actor NetworkEngine: NetworkControlling {
     private func withdraw(_ known: [String]) async -> WithdrawalResult {
         var result = WithdrawalResult(domains: known)
         for change in journal.serviceChanges where change.kind == .dns {
-            do {
-                try restoreChange(change)
-                guard try restored(change) else { throw NetworkFailure.conflict }
-                result.verifiedServices.insert(change.serviceID)
-            } catch { result.record(error) }
+            do { if try restoreChange(change) { result.returned.insert(ServiceKey(change)) } }
+            catch { result.record(error) }
         }
-        do {
-            result.domains = try (known + scan().domainsToRecover).uniqued()
-            try files.remove(result.domains) { flushPending = true }
-        } catch { result.record(error) }
+        do { result.domains = try (known + scan().domainsToRecover).uniqued() }
+        catch { result.record(error) }
+        do { try files.remove(result.domains) { flushPending = true } }
+        catch { result.record(error) }
         do { try flush() } catch { result.record(error) }
         do {
             try await publication(.split(nil, known: result.domains), retained: [])
@@ -553,52 +544,65 @@ package actor NetworkEngine: NetworkControlling {
     }
 
     package func withdrawDNS() async -> Message? {
-        do { try reconcileWrite() } catch { return Message(error) }
-        return await withdraw(journal.resolverDomains).issue
+        await withdraw(journal.resolverDomains).issue
     }
 
     package func restore(renewDHCP: Bool) async -> Message? {
-        var last: Message?, known = [String]()
+        var last: Message?, known = journal.resolverDomains
         for _ in 0..<2 {
-            do { try reconcileWrite() } catch { last = Message(error); continue }
             var failure: Message?
-            func attempt(_ action: () throws -> Void) {
-                do { try action() } catch { if failure == nil { failure = Message(error) } }
+            @discardableResult
+            func attempt<T>(_ action: () throws -> T) -> T? {
+                do { return try action() }
+                catch { if failure == nil { failure = Message(error) }; return nil }
+            }
+            func undoRoutes(_ specs: [RouteSpec], family: Int32) {
+                guard !specs.isEmpty, let entries = attempt({ try system.routes(family) }) else { return }
+                for spec in specs { attempt { try delete(spec, from: entries) } }
             }
             if renewDHCP, let id = journal.physical?.serviceID {
                 attempt { try system.refreshDHCP(serviceID: id) }
             }
-            let dns = await withdraw((known + journal.resolverDomains).uniqued())
+            let dns = await withdraw(known)
             known = dns.domains
             if failure == nil { failure = dns.issue }
-            attempt { try removeRejects() }
-            var ipv6Verified = Set<String>()
+            undoRoutes(journal.ipv6Rejects.map(RouteSpec.reject), family: AF_INET6)
+            var returned = dns.returned
             for change in journal.serviceChanges where change.kind == .ipv6 {
+                attempt { if try restoreChange(change) { returned.insert(ServiceKey(change)) } }
+            }
+            undoRoutes(journal.transportRoutes.map(\.spec), family: AF_INET)
+
+            var restored = Set<ServiceKey>()
+            for change in journal.serviceChanges {
                 attempt {
-                    try restoreChange(change)
-                    guard try restored(change) else { throw NetworkFailure.conflict }
-                    ipv6Verified.insert(change.serviceID)
+                    let key = ServiceKey(change)
+                    if let live = try system.configuration(serviceID: change.serviceID, kind: change.kind) {
+                        guard returned.contains(key) else { return }
+                        guard try live.matches(change.original, for: change.kind) else { throw NetworkFailure.conflict }
+                    }
+                    restored.insert(key)
                 }
             }
-            attempt {
-                _ = try removeTransport(journal.transportRoutes, from: system.routes(AF_INET))
-                if let leftover = journal.transportRoutes.first { throw leftover.deletionFailure }
-            }
+            let files = attempt { try scan() }
+            let ipv6 = attempt { try system.routes(AF_INET6) }
+            let ipv4 = attempt { try system.routes(AF_INET) }
+
             var candidate = journal!
-            if dns.publishedClean {
-                attempt {
-                    let files = try scan()
-                    candidate.resolverDomains.removeAll { files.managed[$0] == nil && !files.stagedDomains.contains($0) }
-                }
+            if let ipv6 { candidate.ipv6Rejects.removeAll { half in !ipv6.contains { $0.matches(.reject(half)) } } }
+            if let ipv4 {
+                candidate.transportRoutes.removeAll { claim in !ipv4.contains { $0.matches(claim.spec) } }
+                if failure == nil, let leftover = candidate.transportRoutes.first { failure = leftover.deletionFailure.message }
+            }
+            candidate.serviceChanges.removeAll { restored.contains(ServiceKey($0)) && ($0.kind != .dns || !flushPending) }
+            if let files, !flushPending && dns.publishedClean {
+                candidate.resolverDomains.removeAll { files.managed[$0] == nil && !files.stagedDomains.contains($0) }
+            }
+            if !flushPending && dns.publishedClean && candidate.resolverDomains.isEmpty && !candidate.serviceChanges.contains(where: { $0.kind == .dns }) {
                 candidate.dnsWithdrawal = nil
             }
-            attempt {
-                let entries = try system.routes(AF_INET6)
-                candidate.ipv6Rejects.removeAll { prefix in !entries.contains { $0.matches(RouteSpec.reject(prefix)) } }
-            }
-            candidate.serviceChanges.removeAll { ($0.kind == .dns ? dns.verifiedServices : ipv6Verified).contains($0.serviceID) }
             if !candidate.hasClaims && failure == nil { candidate.physical = nil }
-            attempt { try save(candidate) }
+            try? save(candidate)
             if failure == nil && !journal.hasClaims { return nil }
             last = failure ?? "The network changes could not be restored."
         }
@@ -606,11 +610,12 @@ package actor NetworkEngine: NetworkControlling {
     }
 
     package func retire(keepingEmptyJournal: Bool) throws {
-        guard rewriting else { return }
-        try reconcileWrite()
         guard !journal.hasClaims else { throw NetworkFailure("The network changes could not be restored.") }
         if keepingEmptyJournal { try save(Journal(session: journal.session, owner: journal.owner)) }
-        else { try JournalStore.remove(in: root, holding: lock) }
+        else if rewriting {
+            defer { written = nil }
+            try JournalStore.remove(in: root, holding: lock)
+        }
     }
 
     package func probe(_ tunnel: TunnelSnapshot) async -> String? {

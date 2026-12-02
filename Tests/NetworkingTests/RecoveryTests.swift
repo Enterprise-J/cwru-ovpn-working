@@ -182,7 +182,7 @@ extension RecoveryTests {
         }
     }
 
-    @Test func persistedEndpointAfterAmbiguousWrite() async throws {
+    @Test func refusedEndpointNeverEntersMemory() async throws {
         for installed in [false, true] {
             try await withNetwork { f in
                 let url = f.root.stateDirectory.appending(path: StateRoot.journalName)
@@ -196,10 +196,12 @@ extension RecoveryTests {
                 var disk = old
                 if installed { disk.transportRoutes = [t] }
                 try JournalStore.write(disk, durable: true, in: f.root, holding: f.lock)
+                f.system.record()
                 #expect(await f.engine.restore(renewDHCP: false) == nil)
+                #expect(!f.system.log.contains { $0.operation == .delete(t.spec) })
                 try await f.engine.retire(keepingEmptyJournal: true)
                 #expect(try f.journal == old)
-                #expect(f.system.snapshot.routes.contains { $0.matches(t.spec) } == !installed)
+                #expect(f.system.snapshot.routes.contains { $0.matches(t.spec) })
             }
         }
     }
@@ -309,6 +311,98 @@ extension RecoveryTests {
             try FileManager.default.removeItem(at: url)
             #expect(symlink("missing", url.path) == 0)
             invalid()
+        }
+    }
+}
+
+extension RecoveryTests {
+    @Test func withdrawalEvidenceSurvivesServiceFailure() async throws {
+        try await withNetwork(.full) { f in
+            _ = try await f.enforce(.full)
+            let withdrawal = try #require(f.journal.dnsWithdrawal)
+            let attempts = Mutex(0)
+            f.system.record { point in
+                guard !point.after && point.operation == .replace("service-A", .dns) else { return }
+                let first = attempts.withLock { $0 += 1; return $0 == 1 }
+                f.system.edit { s in
+                    s.publication = first ? [] : [.init(isScoped: false, port: 53, domain: nil, nameServers: withdrawal.servers, searchDomains: [])]
+                }
+                if first { throw SystemFailure(EIO) }
+            }
+            #expect(await f.engine.restore(renewDHCP: false) == NetworkFailure.splitDNS.message)
+            #expect(try f.journal.dnsWithdrawal == withdrawal && f.journal.serviceChanges.isEmpty)
+        }
+    }
+
+    @Test func owedFlushSurvivesRecovery() async throws {
+        try await withNetwork { f in
+            var j = try f.journal
+            j.resolverDomains = ["case.edu"]
+            try JournalStore.write(j, durable: true, in: f.root, holding: f.lock)
+            f.system.record { point in if point.operation == .flush { throw SystemFailure(EIO) } }
+            #expect(await f.recover() == .recoveryRequired(owner: f.owner.uid, detail: SystemFailure(EIO).message))
+            #expect(try f.journal == j)
+            f.system.record()
+            #expect(await f.recover() == .restored(owner: f.owner.uid))
+            #expect(f.system.log.contains { $0.operation == .flush && $0.after })
+        }
+    }
+
+    @Test func independentRouteUndos() async throws {
+        try await withNetwork { f in
+            var j = try f.journal
+            j.transportRoutes = ["8.8.8.8", "8.8.4.4"].map { TransportRoute(address: $0, gateway: "192.168.1.1", interface: "en0") }
+            j.ipv6Rejects = Journal.halves
+            try JournalStore.write(j, durable: true, in: f.root, holding: f.lock)
+            let routes = j.transportRoutes.map(\.spec), rejects = Journal.halves.map(RouteSpec.reject)
+            for spec in routes + rejects { try f.system.add(spec) }
+            f.system.record { point in
+                if !point.after && [.delete(routes[0]), .delete(rejects[0])].contains(point.operation) { throw SystemFailure(EIO) }
+            }
+            #expect(await f.recover() == .recoveryRequired(owner: f.owner.uid, detail: SystemFailure(EIO).message))
+            let remaining = try f.journal
+            #expect(remaining.transportRoutes == [j.transportRoutes[0]] && remaining.ipv6Rejects == [Journal.halves[0]])
+            for spec in [routes[0], rejects[0]] { #expect(f.system.snapshot.routes.contains { $0.matches(spec) }) }
+            for spec in [routes[1], rejects[1]] { #expect(!f.system.snapshot.routes.contains { $0.matches(spec) }) }
+        }
+    }
+
+    @Test func unownedWithdrawalOnCampus() async throws {
+        for scenario in ["withdraw", "recover", "service-gone"] {
+            try await withNetwork(configure: { system in
+                system.edit {
+                    $0.dynamicServers = CampusNetworkPolicy.fixedDNSServers
+                    $0.dynamicDomains = ["case.edu"]
+                    $0.dhcpServers = []
+                    $0.dhcpDomains = []
+                }
+            }) { f in
+                _ = try await f.enforce(.split)
+                if scenario == "service-gone" { f.system.edit { $0.serviceIDs.removeValue(forKey: "en0") } }
+                f.system.record()
+                if scenario == "withdraw" {
+                    #expect(await f.engine.withdrawDNS() == nil)
+                    #expect(await f.engine.restore(renewDHCP: false) == nil)
+                } else {
+                    f.stopTunnel()
+                    #expect(await f.recover() == .restored(owner: f.owner.uid))
+                }
+                #expect(!f.system.log.contains { point in
+                    switch point.operation { case .service, .dynamic: true; default: false }
+                })
+            }
+        }
+    }
+
+    @Test func ownedWithdrawalUsesConfiguredServers() async throws {
+        let servers = [CampusNetworkPolicy.fixedDNSServers[0]]
+        try await withNetwork(.full, configure: { system in
+            let config = try ProtocolConfiguration(enabled: true, fields: ["ServerAddresses": servers])
+            system.edit { $0.configs["service-A"]?[.dns] = config }
+        }) { f in
+            _ = try await f.enforce(.full)
+            #expect(try f.journal.dnsWithdrawal?.baselineServers == servers)
+            #expect(await f.recover() == .restored(owner: f.owner.uid))
         }
     }
 }

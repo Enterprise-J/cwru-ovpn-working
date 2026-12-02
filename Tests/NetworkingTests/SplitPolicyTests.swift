@@ -103,7 +103,7 @@ struct SplitPolicyTests {
                     $0.routes.append(.init(destination: .ipv4(IPRoute.canonicalIPv4("0/0")!), gateway: .interface(9), flags: [.interfaceScope], interface: "utun3"))
                     $0.lookups[address] = .some(nil)
                 }
-                #expect(await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) == .failed("Failed to secure split-tunnel routing."))
+                #expect(await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) == .failed("Could not inspect public IPv4 routing safely."))
             }
         }
     }
@@ -134,7 +134,7 @@ extension SplitPolicyTests {
                     }
                 }
             }
-            #expect(await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) == .failed("tunnel interface is missing"))
+            #expect(await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) == .tunnelMissing)
             #expect(ResolverDirectory(root: f.root).scan().managed.isEmpty)
         }
     }
@@ -149,6 +149,35 @@ extension SplitPolicyTests {
                 Issue.record("Extraneous lookup prevented split enforcement"); return
             }
             #expect(input.pushedServers == [pushed])
+        }
+    }
+}
+
+extension SplitPolicyTests {
+    @Test func ownAddressRequiresSameFamilyGateway() async throws {
+        try await withNetwork { f in
+            let tunnel = f.tunnel(ipv6: "2606:ea00::1")
+            for ipv6 in [false, true] {
+                let entry = RouteEntry(destination: ipv6 ? .ipv6(IPRoute.canonicalIPv6(tunnel.vpnIPv6!)!) : .ipv4(IPRoute.canonicalIPv4(tunnel.vpnIPv4!)!),
+                                       gateway: .address(ipv6 ? tunnel.vpnIPv4! : tunnel.vpnIPv6!), flags: [.host], interface: "lo0")
+                f.system.edit { $0.routes.append(entry) }
+                #expect(await f.engine.enforce(.split, tunnel: tunnel, signInPending: false) ==
+                        .failed("physical routes override protected destinations: \(address: entry.destination.text)"))
+                f.system.edit { $0.routes.removeAll { $0 == entry } }
+            }
+        }
+    }
+
+    @Test func storedNameDecidesStaleResolvers() async throws {
+        try await withNetwork { f in
+            let input = try await f.enforce(.split)
+            let view = try NetworkEngine.observe(f.system, root: f.root, mode: .split, policy: .fixed, inputs: input)
+            var files = view.resolverFiles
+            files.managed["Case.Edu"] = files.managed["case.edu"]
+            let both = NetworkObservation(ipv4: view.ipv4, ipv6: view.ipv6, interfaces: view.interfaces, resolvers: view.resolvers, resolverFiles: files,
+                                          lookups: view.lookups, physicalIPv6Mode: view.physicalIPv6Mode, dhcpSearchDomains: view.dhcpSearchDomains)
+            let check = PolicyAssessment(mode: .split, policy: .fixed, inputs: input, observation: both, settling: false)
+            #expect(check.staleResolvers == ["Case.Edu"] && check.resolverDrift.isEmpty)
         }
     }
 }

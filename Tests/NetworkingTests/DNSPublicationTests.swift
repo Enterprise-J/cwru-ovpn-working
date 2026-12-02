@@ -26,6 +26,7 @@ struct DNSPublicationTests {
         #expect(resolvers[0].searchDomains == ["case.edu"])
         #expect(resolvers[1].domain == "cwru.edu")
         #expect(resolvers[2].port == 5353 && resolvers[2].nameServers == ["fe80::1%en0"])
+        #expect(try DNSPublication.parse("DNS configuration\nresolver #1\ndomain : .").isEmpty)
         #expect(try DNSPublication.parse("No DNS configuration available").isEmpty)
         #expect(try DNSPublication.parse("DNS configuration\nresolver #1\nreach : 2").isEmpty)
     }
@@ -235,8 +236,7 @@ extension DNSPublicationTests {
 
     @Test func mixedCaseIndependentWithdrawal() async throws {
         try await withNetwork { f in
-            let files = ResolverDirectory(root: f.root)
-            _ = try files.install(["Case.Edu"], nameServers: ["::1"])
+            try FileManager.default.createDirectory(at: f.root.resolverDirectory, withIntermediateDirectories: false)
             let path = f.root.resolverDirectory.appending(path: "Case.Edu")
             try Data("nameserver 192.0.2.2\n".utf8).write(to: path)
             #expect(chmod(path.path, 0o644) == 0)

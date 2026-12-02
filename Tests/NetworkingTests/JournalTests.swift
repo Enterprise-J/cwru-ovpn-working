@@ -130,7 +130,7 @@ struct JournalTests {
             dict["extra"] = true
             guard case .unreadable = try put(dict) else { Issue.record("Unknown envelope key accepted"); return }
             dict = original
-            dict["resolverDomains"] = ["case.edu", "../x", "bad\0name", (String(repeating: "abc.", count: 52) + "end"), "case.edu"]
+            dict["resolverDomains"] = ["case.edu", "../x", "bad\0name", String(repeating: "abc.", count: 52) + "end", String(repeating: "a", count: 300), "case.edu"]
             dict["ipv6Rejects"] = ["::/1", "8000::/1", "2000::/3"]
             let route = (original["transportRoutes"] as! [[String: String]])[0]
             var changes = original["serviceChanges"] as! [[String: Any]]
@@ -139,7 +139,7 @@ struct JournalTests {
             for (key, value) in [("address", "::1"), ("address", "host.example"), ("gateway", "router"), ("interface", "utun3"), ("interface", "lo0"), ("interface", "en/0"), ("interface", "e" + String(repeating: "\u{301}", count: 8))] {
                 var bad = route; bad[key] = value
                 dict["transportRoutes"] = [route, bad, route]
-                guard case .loaded(let valid, 8) = try put(dict) else { Issue.record("Incorrect invalid claim count"); continue }
+                guard case .loaded(let valid, 9) = try put(dict) else { Issue.record("Incorrect invalid claim count"); continue }
                 #expect(valid == j)
             }
             dict = original

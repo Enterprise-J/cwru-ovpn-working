@@ -50,7 +50,7 @@ enum DNSPublication {
                 }
             }
         }
-        return list.filter { $0.domain != nil || !$0.nameServers.isEmpty || !$0.searchDomains.isEmpty }
+        return list.filter { !$0.isDefault || !$0.nameServers.isEmpty || !$0.searchDomains.isEmpty }
     }
 
     static func addresses(_ ips: [String]) -> [String] {
@@ -115,7 +115,7 @@ enum DNSPublication {
             let domain = NetworkValidation.normalizedDomain(resolver.domain!)
             let ips = Set(addresses(resolver.nameServers))
             let kept = retained.contains { domain == $0 || domain.hasSuffix("." + $0) } && resolver.port == 53 && ips.isSubset(of: servers)
-            let bootstrap = CampusNetworkPolicy.bootstrapDomains.contains(domain) && files.managed.keys.contains { NetworkValidation.normalizedDomain($0) == domain }
+            let bootstrap = CampusNetworkPolicy.bootstrapDomains.contains(domain) && files.managed[domain] != nil
             let stale = !domains(resolver.searchDomains).isDisjoint(with: withdrawn)
                 || (!bootstrap && !kept && (names.contains(domain) || !ips.isDisjoint(with: pending)))
             if stale && !files.independent.contains(where: { name, servers in
