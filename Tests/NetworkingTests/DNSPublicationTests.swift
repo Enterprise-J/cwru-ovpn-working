@@ -16,7 +16,8 @@ struct DNSPublicationTests {
           reach : 0x2
         resolver #2
           domain : cwru.edu
-          nameserver[0] : 129.22.4.32
+          nameserver[0] : 001.001.001.001
+          nameserver[1] : 1.1.1.1
         DNS configuration (for scoped queries)
         resolver #12
           nameserver[0] : fe80::1%en0
@@ -24,7 +25,7 @@ struct DNSPublicationTests {
         """)
         #expect(resolvers.map(\.isScoped) == [false, false, true])
         #expect(resolvers[0].searchDomains == ["case.edu"])
-        #expect(resolvers[1].domain == "cwru.edu")
+        #expect(resolvers[1].domain == "cwru.edu" && resolvers[1].nameServers == ["1.1.1.1"])
         #expect(resolvers[2].port == 5353 && resolvers[2].nameServers == ["fe80::1%en0"])
         #expect(try DNSPublication.parse("DNS configuration\nresolver #1\ndomain : .").isEmpty)
         #expect(try DNSPublication.parse("No DNS configuration available").isEmpty)
@@ -59,14 +60,50 @@ extension DNSPublicationTests {
     }
 
     @Test func canonicalIPv4Servers() {
-        func publication(_ server: String, baseline: [String] = [], pushed: [String] = []) -> DNSPublication.Split {
+        func publication(_ server: String, baseline: [String] = [], pushed: [String] = [],
+                         policy: CampusNetworkPolicy = .fixed, withdrawn: [String] = []) -> DNSPublication.Split {
             let resolver = ActiveDNSResolver(isScoped: false, port: 53, domain: nil, nameServers: [server], searchDomains: [])
-            return DNSPublication.split([resolver], files: ResolverScan(), policy: .fixed, retained: [], known: [],
+            return DNSPublication.split([resolver], files: ResolverScan(), policy: policy, retained: [], known: [],
                                         vpnServers: pushed, vpnDomains: [], baselineServers: baseline, baselineDomains: [],
-                                        dhcpDomains: [], pendingServers: [], pendingDomains: [])
+                                        dhcpDomains: [], pendingServers: withdrawn, pendingDomains: [])
         }
         #expect(publication("129.22.4.32", baseline: ["129.22.004.32"]) == .matches)
         #expect(publication("198.51.100.7", pushed: ["198.51.100.007"]) == .serverLeak)
+        let ip = "198.51.100.7", long = "198.051.100.0007"
+        #expect(publication(ip, baseline: [long], pushed: [ip]) == .serverLeak)
+        let resolver = ActiveDNSResolver(isScoped: false, port: 53, domain: nil, nameServers: [ip], searchDomains: [])
+        for invalid in [long, "198.51.100.256", "fe80:0000:0000:0000:0000:0000:0000:0001%utun123"] {
+            #expect(DNSPublication.addresses([invalid, ip]) == [ip])
+            #expect(publication(ip, baseline: [invalid]) == .matches)
+            #expect(publication(ip, pushed: [invalid]) == .mismatched)
+            #expect(publication(ip, withdrawn: [invalid]) == .mismatched)
+            #expect(publication(ip, policy: .init(ipv4Routes: [], dnsDomains: [], dnsServers: [invalid])) == .mismatched)
+            #expect(DNSPublication.full([resolver], servers: [ip, invalid], domains: [], throughTunnel: { _ in true }) == .mismatched)
+        }
+    }
+
+    @Test func pushedSearchDomainGrammar() {
+        let resolver = ActiveDNSResolver(isScoped: true, port: 53, domain: nil, nameServers: ["192.0.2.1"], searchDomains: ["office.example"])
+        func publication(_ pushed: String) -> DNSPublication.Split {
+            DNSPublication.split([resolver], files: ResolverScan(), policy: .fixed, retained: [], known: [],
+                                 vpnServers: [], vpnDomains: [pushed], baselineServers: [], baselineDomains: [],
+                                 dhcpDomains: [], pendingServers: [], pendingDomains: [])
+        }
+        #expect(publication("office.example.") == .matches)
+        #expect(publication("office.example") == .domainLeak)
+    }
+
+    @Test func bootstrapPublicationPort() {
+        var files = ResolverScan()
+        files.managed["openvpn.com"] = ResolverDirectory.bytes(domain: "openvpn.com", servers: ["1.1.1.1"])
+        func publication(_ port: Int) -> DNSPublication.Split {
+            let resolver = ActiveDNSResolver(isScoped: false, port: port, domain: "openvpn.com", nameServers: ["1.1.1.1"], searchDomains: [])
+            return DNSPublication.split([resolver], files: files, policy: .fixed, retained: [], known: [],
+                                        vpnServers: [], vpnDomains: [], baselineServers: [], baselineDomains: [],
+                                        dhcpDomains: [], pendingServers: [], pendingDomains: [])
+        }
+        #expect(publication(53) == .matches)
+        #expect(publication(5353) == .mismatched)
     }
 
     @Test func splitBaselines() async throws {

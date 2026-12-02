@@ -47,19 +47,22 @@ package struct ResolverDirectory: Sendable {
 
     package func contents(domain: String, nameServers: [String]) -> Data { Self.bytes(domain: domain, servers: nameServers) }
 
+    static func nameServers(in data: Data) -> [String]? {
+        guard let contents = String(data: data, encoding: .utf8) else { return nil }
+        return DNSPublication.addresses(contents.split(whereSeparator: \.isNewline).compactMap { line in
+            let fields = line.split { $0 == " " || $0 == "\t" }
+            return fields.count >= 2 && fields[0] == "nameserver" ? String(fields[1]) : nil
+        })
+    }
+
     private enum File {
         case missing, managed(Data), independent(Data?), partial
 
         var isIndependent: Bool { if case .independent = self { true } else { false } }
 
         var independentServers: [String]? {
-            guard case .independent(let data?) = self, let contents = String(data: data, encoding: .utf8) else { return nil }
-            return contents.split(whereSeparator: \.isNewline).compactMap { line in
-                let fields = line.split { $0 == " " || $0 == "\t" }
-                guard fields.count >= 2, fields[0] == "nameserver" else { return nil }
-                let ip = String(fields[1])
-                return NetworkValidation.isValidIPAddress(ip) ? ip : nil
-            }
+            guard case .independent(let data?) = self else { return nil }
+            return ResolverDirectory.nameServers(in: data)
         }
     }
 
@@ -160,13 +163,13 @@ package struct ResolverDirectory: Sendable {
         NetworkFailure("A resolver file for '\(host: name)' already exists and was not created by cwru-ovpn. Remove or back up /etc/resolver/\(host: name) and reconnect.")
     }
 
-    private struct RecoveryResult {
+    struct RecoveryResult {
         var names: [[UInt8]: String]
         var removed = [String]()
         var firstError: (any Error)?
     }
 
-    private func recover(_ fd: Int32, changed: () -> Void) throws -> RecoveryResult {
+    func recover(_ fd: Int32, changed: () -> Void) throws -> RecoveryResult {
         var result = try RecoveryResult(names: names(fd))
         for name in result.names.values.sorted() {
             try Task.checkCancellation()
@@ -300,11 +303,13 @@ package struct ResolverDirectory: Sendable {
     func remove(_ domains: [String], changed: () -> Void) throws -> [String] {
         try directory { fd in
             var recovery = try recover(fd, changed: changed)
-            for domain in domains.uniqued() {
+            var visited = Set<[UInt8]>()
+            for domain in domains {
                 try Task.checkCancellation()
                 do {
                     try check(domain)
-                    if domain == NetworkValidation.normalizedDomain(domain), recovery.names[Array(domain.utf8)] != nil,
+                    let bytes = Array(domain.utf8)
+                    if visited.insert(bytes).inserted, domain == NetworkValidation.normalizedDomain(domain), recovery.names[bytes] != nil,
                        try removeManaged(domain, in: fd, changed: changed) {
                         recovery.removed.append(domain)
                     }

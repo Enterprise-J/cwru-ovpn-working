@@ -48,7 +48,7 @@ package struct PolicyAssessment: Sendable {
     }
 
     package static func lookupTargets(mode: AppTunnelMode, policy: CampusNetworkPolicy, inputs _: HealthInputs) -> [String] {
-        mode == .full ? public6 : (policy.dnsServers + public4 + public6.prefix(2)).uniqued()
+        mode == .full ? public6 : (DNSPublication.addresses(policy.dnsServers) + public4 + public6.prefix(2)).uniqued()
     }
 
     package init(mode: AppTunnelMode, policy: CampusNetworkPolicy, inputs: HealthInputs, observation o: NetworkObservation, settling: Bool) {
@@ -116,7 +116,8 @@ package struct PolicyAssessment: Sendable {
         }
         let missing = missingRoutes
         let identityFault: Message? = o.interfaces.contains { $0.name == name && $0.index == inputs.tunnelIndex } ? nil : "tunnel interface is missing"
-        let campusReachable = mode == .full || policy.dnsServers.allSatisfy { o.through(name, $0) }
+        let servers = DNSPublication.addresses(mode == .split ? policy.dnsServers : inputs.fullServers)
+        let campusReachable = mode == .full || servers.allSatisfy { o.through(name, $0) }
         func member(_ destination: RouteDestination, ipv6: Bool) -> Bool {
             switch destination { case .ipv4: !ipv6; case .ipv6: ipv6; case .unrepresentable: false }
         }
@@ -159,7 +160,6 @@ package struct PolicyAssessment: Sendable {
         preDNSFault = mode == .full ? routingFault : required4 ?? required6
 
         let desired = Self.domains(mode, policy: policy, ipv6: inputs.vpnIPv6 != nil)
-        let servers = mode == .split ? policy.dnsServers : inputs.fullServers
         resolverDrift = desired.filter { domain in
             o.resolverFiles.managed[domain] != ResolverDirectory.bytes(domain: domain, servers: servers)
         }
@@ -170,7 +170,7 @@ package struct PolicyAssessment: Sendable {
         else if let domain = (resolverDrift + staleResolvers).first { fileFault = "scoped files differ: \(host: domain)" }
         else { fileFault = nil }
         if mode == .full {
-            let publication = DNSPublication.full(o.resolvers, servers: servers, domains: desired, throughTunnel: { o.through(name, $0) })
+            let publication = DNSPublication.full(o.resolvers, servers: inputs.fullServers, domains: desired, throughTunnel: { o.through(name, $0) })
             let detail: Message? = switch publication {
             case .matches: nil
             case .mismatched: NetworkFailure.fullDNS.message

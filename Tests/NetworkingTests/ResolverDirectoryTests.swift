@@ -57,29 +57,36 @@ struct ResolverDirectoryTests {
             let files = ResolverDirectory(root: root), domain = "case.edu", dir = root.resolverDirectory
             _ = try files.install([domain], nameServers: ["::1"])
             let url = dir.appending(path: domain), managed = try Data(contentsOf: url), independent = Data("nameserver ::1\n".utf8)
+            let fd = open(dir.path, O_RDONLY | O_DIRECTORY)
+            guard fd != -1 else { throw SystemFailure() }
+            defer { close(fd) }
+            func recover() throws {
+                let result = try files.recover(fd, changed: {})
+                #expect(result.firstError == nil)
+            }
             for suffix in ["tmp", "remove"] {
                 let name = ".\(domain).\(UUID()).\(suffix)", stage = dir.appending(path: name)
                 for bytes in [Data(), Data("# Managed".utf8), Data(ResolverDirectory.marker.utf8), managed] {
                     try writeResolverFixture(bytes, to: stage)
-                    _ = try files.remove([])
+                    try recover()
                     #expect(!FileManager.default.fileExists(atPath: stage.path))
                 }
                 try FileManager.default.removeItem(at: url)
                 if suffix == "remove" {
                     try writeResolverFixture(managed, to: stage)
-                    _ = try files.remove([])
+                    try recover()
                     #expect(try Data(contentsOf: url) == managed)
                     try FileManager.default.removeItem(at: url)
                 }
                 try independent.write(to: stage)
-                _ = try files.remove([])
+                try recover()
                 #expect(try Data(contentsOf: url) == independent)
                 try writeResolverFixture(managed, to: url)
                 try independent.write(to: stage)
-                _ = try files.remove([])
+                try recover()
                 #expect(try Data(contentsOf: url) == independent)
                 try Data("other".utf8).write(to: stage)
-                _ = try files.remove([])
+                try recover()
                 #expect(files.scan().conflicts[name] == domain)
                 #expect(try Data(contentsOf: stage) == Data("other".utf8))
                 #expect(try Data(contentsOf: url) == independent)
@@ -167,9 +174,16 @@ extension ResolverDirectoryTests {
     @Test func batchRemovalKeepsFirstError() throws {
         try Fixtures.withRoot { root, _ in
             let files = ResolverDirectory(root: root)
-            _ = try files.install(["last.test"], nameServers: ["::1"])
-            #expect(throws: NetworkFailure.self) { try files.remove(["bad/name", "last.test"]) }
-            #expect(files.scan().managed.isEmpty)
+            for first in [["bad/name"], ["K.test", "K.test"], ["K.test", "K.test"]] {
+                _ = try files.install(["last.test"], nameServers: ["::1"])
+                do {
+                    _ = try files.remove(first + ["last.test"])
+                    Issue.record("Removal accepted an invalid domain")
+                } catch let failure as NetworkFailure {
+                    #expect(failure.message == "The resolver domain is invalid.")
+                }
+                #expect(try FileManager.default.contentsOfDirectory(atPath: root.resolverDirectory.path).isEmpty)
+            }
         }
     }
 }
@@ -181,9 +195,12 @@ extension ResolverDirectoryTests {
             _ = try files.install(["case.edu"], nameServers: ["::1"])
             let stage = dir.appending(path: ".case.edu.\(UUID()).tmp")
             try writeResolverFixture(Data(ResolverDirectory.marker.utf8), to: stage)
+            let fd = open(dir.path, O_RDONLY | O_DIRECTORY)
+            guard fd != -1 else { throw SystemFailure() }
+            defer { close(fd) }
             let task = Task {
                 withUnsafeCurrentTask { $0?.cancel() }
-                _ = try files.remove([])
+                _ = try files.recover(fd, changed: {})
             }
             await #expect(throws: CancellationError.self) { try await task.value }
             #expect(try Data(contentsOf: stage) == Data(ResolverDirectory.marker.utf8))
@@ -236,24 +253,33 @@ extension ResolverDirectoryTests {
 }
 
 extension ResolverDirectoryTests {
-    @Test func aliasOutsideDomainGrammar() throws {
+    @Test(arguments: ["caſe.edu", "\u{FEFF}case.edu"]) func aliasOutsideDomainGrammar(_ alias: String) throws {
         try Fixtures.withRoot { root, _ in
             let files = ResolverDirectory(root: root), dir = root.resolverDirectory
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
-            let alias = "caſe.edu", domain = "case.edu"
+            let domain = "case.edu", plain = dir.appending(path: domain)
             let original = files.contents(domain: alias, nameServers: ["::2"])
             try writeResolverFixture(original, to: dir.appending(path: alias))
             let scan = files.scan()
             #expect(scan.failure == nil && scan.managed.isEmpty && scan.independent.isEmpty && scan.stagedDomains.isEmpty && scan.conflicts.isEmpty)
             #expect(try files.remove([domain]).isEmpty)
-            do {
+            let aliasesPlainName = FileManager.default.fileExists(atPath: plain.path)
+            if aliasesPlainName {
+                do {
+                    _ = try files.install([domain], nameServers: ["::1"])
+                    Issue.record("Installed over a resolver alias")
+                } catch let failure as NetworkFailure {
+                    #expect(failure.message == "A resolver file for 'case.edu' already exists and was not created by cwru-ovpn. Remove or back up /etc/resolver/case.edu and reconnect.")
+                }
+            } else {
                 #expect(try files.install([domain], nameServers: ["::1"]))
-                #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == [domain, alias].sorted())
-                #expect(try Data(contentsOf: dir.appending(path: domain)) == files.contents(domain: domain, nameServers: ["::1"]))
-            } catch let failure as NetworkFailure {
-                #expect(failure.message == "A resolver file for 'case.edu' already exists and was not created by cwru-ovpn. Remove or back up /etc/resolver/case.edu and reconnect.")
-                #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == [alias])
+                let installed = files.scan()
+                #expect(installed.failure == nil && installed.managed == [domain: files.contents(domain: domain, nameServers: ["::1"])])
             }
+            let listed = try AnchoredFileIO.withAncestor(at: dir, systemOwner: root.systemOwner) {
+                try AnchoredFileIO.names(in: $0, maximumEntries: 2, requireComplete: true)
+            }
+            #expect(Set(listed) == (aliasesPlainName ? [alias] : [domain, alias]))
             #expect(try Data(contentsOf: dir.appending(path: alias)) == original)
         }
     }

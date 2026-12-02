@@ -34,10 +34,11 @@ struct NetworkFixture {
     func stopTunnel() { system.edit { $0.interfaces.removeAll { $0.name == tunnel.name }; $0.routes.removeAll { $0.interface == tunnel.name } } }
 }
 
-func withNetwork(_ mode: AppTunnelMode = .split, clock: any SessionClock = SystemClock(), configure: (FakeSystemNetwork) throws -> Void = { _ in }, _ body: (NetworkFixture) async throws -> Void) async throws {
+func withNetwork(_ mode: AppTunnelMode = .split, clock: any SessionClock = SystemClock(), policy: CampusNetworkPolicy = .fixed,
+                 configure: (FakeSystemNetwork) throws -> Void = { _ in }, _ body: (NetworkFixture) async throws -> Void) async throws {
     try await Fixtures.withNetwork { root, owner, lock, system in
         try configure(system)
-        let engine = NetworkEngine(system: system, root: root, policy: .fixed, clock: clock, holding: lock)
+        let engine = NetworkEngine(system: system, root: root, policy: policy, clock: clock, holding: lock)
         _ = try await engine.open(session: UUID(), owner: owner.uid, mode: mode)
         try await body(NetworkFixture(root: root, owner: owner, lock: lock, system: system, engine: engine))
     }
@@ -89,10 +90,11 @@ struct EngineTests {
     @Test func refusedEndpoints() async throws {
         try await withNetwork { f in
             f.system.record()
-            for endpoint in ["0.0.0.0", "127.0.0.1", "224.0.0.1", "255.255.255.255", "::1", "example.com"] {
+            for endpoint in ["0.0.0.0", "127.0.0.1", "224.0.0.1", "255.255.255.255", "::1", "example.com", "198.051.100.0007"] {
                 #expect(await f.engine.protectTransport(endpoint) == .refused("The VPN transport endpoint \(address: endpoint) is not a usable IPv4 address."))
             }
             #expect(f.system.log.isEmpty)
+            #expect(try f.journal.transportRoutes.isEmpty)
             for n in 1...4 {
                 f.system.edit { $0.preserveDeletes = true }
                 _ = try await ready(f.engine.protectTransport("8.8.8.\(n)"))
@@ -164,12 +166,37 @@ struct EngineTests {
 
     @Test func bootstrapLifetime() async throws {
         try await withNetwork { f in
-            try await f.engine.installBootstrapResolvers(["1.1.1.1"])
+            try await f.engine.installBootstrapResolvers(["1.1.1.1", "001.001.001.001"])
             _ = try await f.enforce(.split, pending: true)
             let dir = ResolverDirectory(root: f.root)
-            #expect(CampusNetworkPolicy.bootstrapDomains.allSatisfy { dir.scan().managed[$0] != nil })
+            let managed = dir.scan().managed
+            #expect(CampusNetworkPolicy.bootstrapDomains.allSatisfy { managed[$0] == dir.contents(domain: $0, nameServers: ["1.1.1.1"]) })
             _ = try await f.enforce(.split)
             #expect(Set(dir.scan().managed.keys).isDisjoint(with: CampusNetworkPolicy.bootstrapDomains))
+        }
+    }
+
+    @Test func canonicalPolicyServers() async throws {
+        let servers = ["1.1.1.1", "001.001.001.001"]
+        let policy = CampusNetworkPolicy(ipv4Routes: ["1.1.1.1/32"], dnsDomains: ["case.edu"], dnsServers: servers)
+        try await withNetwork(policy: policy) { f in
+            _ = try await f.enforce(.split)
+            let files = ResolverDirectory(root: f.root)
+            #expect(files.scan().managed["case.edu"] == files.contents(domain: "case.edu", nameServers: ["1.1.1.1"]))
+            let input = try await f.enforce(.full)
+            #expect(input.fullServers == ["1.1.1.1"])
+            let journal = try f.journal
+            let change = try #require(journal.serviceChanges.first { $0.kind == .dns })
+            #expect(try change.desired.fields()?["ServerAddresses"] as? [String] == ["1.1.1.1"])
+            #expect(journal.dnsWithdrawal?.servers == ["1.1.1.1"])
+            #expect(!f.system.log.contains { $0.operation == .lookup(servers[1]) })
+        }
+    }
+
+    @Test func splitRejectsInvalidPushedServer() async throws {
+        try await withNetwork { f in
+            let tunnel = f.tunnel(servers: ["1.1.1.1", "198.051.100.0007"])
+            #expect(await f.engine.enforce(.split, tunnel: tunnel, signInPending: false) == .failed(NetworkFailure.splitDNS.message))
         }
     }
 
@@ -721,11 +748,15 @@ extension EngineTests {
         }
     }
 
-    @Test func withdrawnServerDuringSplitObservations() async throws {
-        for atRelease in [true, false] {
+    @Test func splitFailuresBeforeReleaseAndRetirement() async throws {
+        enum Fault { case withdrawn, bootstrap, campus, missingRouteAndCampus }
+        let cases: [(fault: Fault, atRelease: Bool)] = [(.withdrawn, true), (.withdrawn, false), (.bootstrap, true),
+                                                        (.bootstrap, false), (.campus, false), (.missingRouteAndCampus, false)]
+        for (fault, atRelease) in cases {
             try await withNetwork(.full) { f in
-                let server = "198.51.100.7"
-                guard case .ok = await f.engine.enforce(.full, tunnel: f.tunnel(servers: [server]), signInPending: false) else {
+                let server = "198.51.100.7", pending = fault == .bootstrap
+                if pending { try await f.engine.installBootstrapResolvers(["1.1.1.1"]) }
+                guard case .ok = await f.engine.enforce(.full, tunnel: f.tunnel(servers: [server]), signInPending: pending) else {
                     Issue.record("Full session setup failed"); return
                 }
                 let sample = Mutex<Int?>(nil)
@@ -737,9 +768,30 @@ extension EngineTests {
                         count = prior + 1
                         return count == (atRelease ? 2 : 3)
                     }
-                    if inject { f.system.edit { $0.dynamicServers = [server] } }
+                    guard inject else { return }
+                    switch fault {
+                    case .withdrawn: f.system.edit { $0.dynamicServers = [server] }
+                    case .bootstrap:
+                        var publication = try f.system.resolvers()
+                        let index = try #require(publication.firstIndex { $0.domain == "openvpn.com" })
+                        publication[index].nameServers = [server]
+                        f.system.edit { $0.publication = publication }
+                    case .campus, .missingRouteAndCampus:
+                        f.system.edit { state in
+                            state.dynamicServers = [CampusNetworkPolicy.fixedDNSServers[0]]
+                            if fault == .missingRouteAndCampus {
+                                state.routes.removeAll { $0.interface == "utun3" && $0.destination.text == "129.22.0.0/16" }
+                            }
+                        }
+                    }
                 }
-                #expect(await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) == .failed(NetworkFailure.splitDNS.message))
+                let expected: Message = switch fault {
+                case .campus: "default resolver is using CWRU scoped DNS servers"
+                case .missingRouteAndCampus: "missing on utun3: 129.22.0.0/16"
+                case .bootstrap where !atRelease: DNSPublication.Split.mismatched.check.detail
+                default: NetworkFailure.splitDNS.message
+                }
+                #expect(await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: pending) == .failed(expected))
                 if atRelease {
                     #expect(!f.system.log.contains { point in
                         switch point.operation { case .delete, .replace(_, .ipv6): true; default: false }
@@ -747,10 +799,12 @@ extension EngineTests {
                 } else {
                     let withdrawal = try f.journal.dnsWithdrawal
                     #expect(withdrawal?.servers == [server])
-                    f.system.record()
-                    #expect(await f.engine.restore(renewDHCP: false) == NetworkFailure.splitDNS.message)
-                    f.system.edit { $0.dynamicServers = $0.dhcpServers }
-                    #expect(await f.engine.restore(renewDHCP: false) == nil)
+                    if fault == .withdrawn {
+                        f.system.record()
+                        #expect(await f.engine.restore(renewDHCP: false) == NetworkFailure.splitDNS.message)
+                        f.system.edit { $0.dynamicServers = $0.dhcpServers }
+                        #expect(await f.engine.restore(renewDHCP: false) == nil)
+                    }
                 }
             }
         }

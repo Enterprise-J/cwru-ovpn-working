@@ -77,6 +77,17 @@ struct AnchoredFileTests {
         }
     }
 
+    @Test func listedNamePreservesUTF8() throws {
+        try Fixtures.withRoot { root, _ in
+            try root.withStateDirectory(create: true) { dir in
+                let name = "\u{FEFF}case.edu"
+                try AnchoredFileIO.writeOwnedRegularFileAtomically(Data(), in: dir, name: name, owner: root.systemOwner)
+                let names = try AnchoredFileIO.names(in: dir, maximumEntries: 1, requireComplete: true)
+                #expect(names.map { Array($0.utf8) } == [Array(name.utf8)])
+            }
+        }
+    }
+
     @Test func regularFileBoundary() throws {
         try Fixtures.withRoot { root, _ in
             try root.withStateDirectory(create: true) { dir in

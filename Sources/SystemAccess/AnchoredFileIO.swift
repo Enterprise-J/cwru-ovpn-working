@@ -218,7 +218,7 @@ package enum AnchoredFileIO {
             let bytes = UnsafeRawBufferPointer(start: start, count: length)
             if bytes.elementsEqual(".".utf8) || bytes.elementsEqual("..".utf8) { continue }
             guard names.count < maximumEntries else { throw SystemFailure(EFBIG) }
-            guard let name = String(bytes: bytes, encoding: .utf8) else { throw SystemFailure(EILSEQ) }
+            guard let name = String(validating: bytes, as: UTF8.self) else { throw SystemFailure(EILSEQ) }
             names.append(name)
         }
         return names

@@ -36,8 +36,8 @@ enum DNSPublication {
                     key.starts(with: prefix.utf8) && key.last == 93 && decimal(key.dropFirst(prefix.utf8.count).dropLast())
                 }
                 if indexed("nameserver[") {
-                    guard list[current].nameServers.count < 32, NetworkValidation.isValidIPAddress(string) else { throw parseFailure }
-                    list[current].nameServers.append(string)
+                    guard list[current].nameServers.count < 32, let ip = address(string) else { throw parseFailure }
+                    list[current].nameServers.append(ip)
                 } else if indexed("search domain[") {
                     guard list[current].searchDomains.count < 64, (1...253).contains(value.count) else { throw parseFailure }
                     list[current].searchDomains.append(string)
@@ -50,16 +50,24 @@ enum DNSPublication {
                 }
             }
         }
+        for index in list.indices { list[index].nameServers = list[index].nameServers.uniqued() }
         return list.filter { !$0.isDefault || !$0.nameServers.isEmpty || !$0.searchDomains.isEmpty }
     }
 
+    private static func address(_ ip: String) -> String? {
+        if let address = IPRoute.canonicalIPv4Address(ip) { return IPRoute.ipv4String(fromAddress: address) }
+        guard NetworkValidation.isValidIPv6Address(ip) else { return nil }
+        let address = IPRoute.canonicalIPv6(ip)!.addressString
+        return ip.unicodeScalars.firstIndex(of: "%").map { address + ip[$0...] } ?? address
+    }
+
     static func addresses(_ ips: [String]) -> [String] {
-        ips.map { ip in
-            if let address = IPRoute.canonicalIPv4Address(ip) { return IPRoute.ipv4String(fromAddress: address) }
-            guard NetworkValidation.isValidIPv6Address(ip) else { return ip }
-            let address = IPRoute.canonicalIPv6(ip)!.addressString
-            return ip.unicodeScalars.firstIndex(of: "%").map { address + ip[$0...] } ?? address
-        }.uniqued()
+        ips.compactMap(address).uniqued()
+    }
+
+    static func checkedAddresses(_ ips: [String]) -> [String]? {
+        let parsed = ips.compactMap(address)
+        return parsed.count == ips.count ? parsed.uniqued() : nil
     }
 
     static func domains(_ strings: [String]) -> Set<String> { Set(strings.map(NetworkValidation.normalizedDomain)) }
@@ -76,7 +84,8 @@ enum DNSPublication {
     enum Full { case matches, missingDefaultResolver, mismatched }
 
     static func full(_ resolvers: [ActiveDNSResolver], servers: [String], domains forward: [String], throughTunnel: (String) -> Bool) -> Full {
-        let expected = Set(addresses(servers))
+        guard let parsed = checkedAddresses(servers) else { return .mismatched }
+        let expected = Set(parsed)
         let ordinary = resolvers.filter { !$0.isScoped }, defaults = ordinary.filter(\.isDefault)
         guard !expected.isEmpty, defaults.allSatisfy({ $0.port == 53 && !$0.nameServers.isEmpty && Set(addresses($0.nameServers)).isSubset(of: expected) }),
               supplemental(ordinary, retained: domains(forward), servers: expected),
@@ -99,13 +108,14 @@ enum DNSPublication {
     static func split(_ resolvers: [ActiveDNSResolver], files: ResolverScan, policy: CampusNetworkPolicy, retained: [String],
                           known: [String], vpnServers: [String], vpnDomains: [String], baselineServers: [String],
                           baselineDomains: [String], dhcpDomains: [String], pendingServers: [String], pendingDomains: [String], checkDefault: Bool = true) -> Split {
-        let baseline = Set(addresses(baselineServers)), physicalDomains = domains(baselineDomains + dhcpDomains)
-        let vpn = Set(addresses(policy.dnsServers + CampusNetworkPolicy.fixedDNSServers + vpnServers + pendingServers)).subtracting(baseline)
-        let pending = Set(addresses(pendingServers)).subtracting(baseline)
-        let search = domains(known + CampusNetworkPolicy.fixedDNSDomains + vpnDomains + pendingDomains)
+        guard let policyServers = checkedAddresses(policy.dnsServers), let pushed = checkedAddresses(vpnServers),
+              let withdrawal = checkedAddresses(pendingServers) else { return .mismatched }
+        let servers = Set(policyServers), baseline = Set(addresses(baselineServers)), physicalDomains = domains(baselineDomains + dhcpDomains)
+        let pending = Set(withdrawal).subtracting(baseline)
+        let vpn = servers.union(CampusNetworkPolicy.fixedDNSServers).union(pushed).union(pending).subtracting(baseline)
+        let search = domains(known + CampusNetworkPolicy.fixedDNSDomains + vpnDomains.filter(NetworkValidation.isValidDomainName) + pendingDomains)
         let withdrawn = domains(pendingDomains).subtracting(physicalDomains)
         let retained = domains(retained), names = domains(known + CampusNetworkPolicy.fixedResolverDomains + CampusNetworkPolicy.bootstrapDomains)
-        let servers = Set(addresses(policy.dnsServers))
         let defaults = checkDefault ? resolvers.filter(\.isDefault) : []
         if defaults.contains(where: { !Set(addresses($0.nameServers)).isDisjoint(with: vpn) }) { return .serverLeak }
         if defaults.contains(where: { resolver in
@@ -116,7 +126,8 @@ enum DNSPublication {
             let domain = NetworkValidation.normalizedDomain(resolver.domain!)
             let ips = Set(addresses(resolver.nameServers))
             let kept = retained.contains { domain == $0 || domain.hasSuffix("." + $0) } && resolver.port == 53 && ips.isSubset(of: servers)
-            let bootstrap = CampusNetworkPolicy.bootstrapDomains.contains(domain) && files.managed[domain] != nil
+            let bootstrap = CampusNetworkPolicy.bootstrapDomains.contains(domain) && resolver.port == 53 && !ips.isEmpty
+                && files.managed[domain].flatMap(ResolverDirectory.nameServers).map { ips.isSubset(of: $0) } == true
             let stale = !domains(resolver.searchDomains).isDisjoint(with: withdrawn)
                 || (!bootstrap && !kept && (names.contains(domain) || !ips.isDisjoint(with: pending)))
             if stale && !files.independent.contains(where: { name, servers in

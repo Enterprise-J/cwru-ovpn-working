@@ -125,6 +125,7 @@ package actor NetworkEngine: NetworkControlling {
     }
 
     package func installBootstrapResolvers(_ servers: [String]) throws {
+        let servers = DNSPublication.addresses(servers)
         guard !servers.isEmpty else { return }
         var candidate = journal!
         candidate.resolverDomains = try (candidate.resolverDomains + CampusNetworkPolicy.bootstrapDomains + scan().domainsToRecover).uniqued()
@@ -271,14 +272,17 @@ package actor NetworkEngine: NetworkControlling {
         catch { return .refused(Message(error)) }
     }
 
-    private func inputs(_ tunnel: TunnelSnapshot, full: [String]) throws -> HealthInputs {
+    private func inputs(_ tunnel: TunnelSnapshot, mode: AppTunnelMode, full: [String]) throws -> HealthInputs {
         let base = baseline!
+        guard let pushed = DNSPublication.checkedAddresses(tunnel.dns.addresses) else {
+            throw mode == .split ? NetworkFailure.splitDNS : NetworkFailure.fullDNS
+        }
         let servers = try base.configured.isEmpty && journal.dnsWithdrawal != nil
             ? DNSPublication.addresses(system.dynamicDNS(serviceID: base.id, dhcpOnly: true).servers) : base.servers
         return HealthInputs(tunnelName: tunnel.name, tunnelIndex: tunnel.index, vpnIPv4: tunnel.vpnIPv4, vpnIPv6: tunnel.vpnIPv6,
                             physicalInterface: base.path.interface, physicalGateway: base.path.gateway, physicalServiceID: base.id,
                             baselineServers: servers, baselineSearchDomains: base.domains, baselineDefaultSearchDomains: base.defaults,
-                            pushedServers: DNSPublication.addresses(tunnel.dns.addresses), pushedSearchDomains: tunnel.dns.searchDomains,
+                            pushedServers: pushed, pushedSearchDomains: tunnel.dns.searchDomains,
                             fullServers: full, transportAddresses: transportAddresses(on: base.path))
     }
 
@@ -371,24 +375,12 @@ package actor NetworkEngine: NetworkControlling {
         guard clean else { throw failure }
     }
 
-    private func finishSplit(_ inputs: HealthInputs, retained: [String]) async throws -> NetworkObservation {
-        let known = journal.resolverDomains, withdrawal = journal.dnsWithdrawal, policy = policy
-        @Sendable func matches(_ resolvers: [ActiveDNSResolver], _ files: ResolverScan, _ dhcpDomains: [String]) throws -> Bool {
-            if let error = files.failure { throw NetworkFailure(error) }
-            return DNSPublication.split(resolvers, files: files, policy: policy, retained: retained, known: known,
-                                        vpnServers: inputs.pushedServers, vpnDomains: inputs.pushedSearchDomains,
-                                        baselineServers: inputs.baselineServers, baselineDomains: inputs.baselineSearchDomains + inputs.baselineDefaultSearchDomains,
-                                        dhcpDomains: dhcpDomains, pendingServers: withdrawal?.servers ?? [], pendingDomains: withdrawal?.searchDomains ?? []) == .matches
-        }
-        func checkedObservation() throws -> NetworkObservation {
-            let view = try observation(.split, inputs)
-            guard try matches(view.resolvers, view.resolverFiles, view.dhcpSearchDomains) else { throw NetworkFailure.splitDNS }
-            return view
-        }
+    private func finishSplit(_ inputs: HealthInputs, matches: @Sendable ([ActiveDNSResolver], ResolverScan, [String]) throws -> Bool) async throws {
         try await awaitPublication(.splitDNS) { [system, files] in
             try matches(system.resolvers(), files.scan(), system.dynamicDNS(serviceID: inputs.physicalServiceID, dhcpOnly: true).domains)
         }
-        let view = try checkedObservation()
+        let view = try observation(.split, inputs)
+        guard try matches(view.resolvers, view.resolverFiles, view.dhcpSearchDomains) else { throw NetworkFailure.splitDNS }
         for entry in assess(.split, inputs, view).unexpectedRoutes {
             try Task.checkCancellation()
             try system.delete(.init(destination: entry.destination, target: .interface(inputs.tunnelName),
@@ -396,7 +388,6 @@ package actor NetworkEngine: NetworkControlling {
         }
         for change in journal.serviceChanges where change.kind == .ipv6 { try restoreChange(change) }
         for prefix in journal.ipv6Rejects { try delete(.reject(prefix), from: view.ipv6) }
-        return try checkedObservation()
     }
 
     package func enforce(_ requested: AppTunnelMode, tunnel: TunnelSnapshot, signInPending: Bool) async -> EnforceResult {
@@ -407,7 +398,7 @@ package actor NetworkEngine: NetworkControlling {
             do { (path, service) = try capture() }
             catch {
                 guard baseline != nil else { return .failed(Message(error)) }
-                let input = try inputs(tunnel, full: lastFullServers)
+                let input = try inputs(tunnel, mode: mode, full: lastFullServers)
                 let check = try assess(mode, input, observation(mode, input), settling: true)
                 return check.isSafeWhileSettling ? .settling(Message(error)) : .failed(check.failure!)
             }
@@ -446,7 +437,7 @@ package actor NetworkEngine: NetworkControlling {
                 }
             }
             try save(candidate)
-            var input = try inputs(tunnel, full: requested == .split ? [] : lastFullServers)
+            var input = try inputs(tunnel, mode: requested, full: requested == .split ? [] : lastFullServers)
             var view = try observation(requested, input)
             let missing = assess(requested, input, view).missingRoutes
             for spec in missing.sorted(by: { $0.scopedTo != nil && $1.scopedTo == nil }) {
@@ -456,11 +447,22 @@ package actor NetworkEngine: NetworkControlling {
             view = try observation(requested, input)
             let assessment = assess(requested, input, view)
             if let fault = assessment.preDNSFault { throw NetworkFailure(fault) }
+            guard let policyServers = DNSPublication.checkedAddresses(policy.dnsServers) else {
+                throw requested == .split ? NetworkFailure.splitDNS : NetworkFailure.fullDNS
+            }
+            let matchesSplit: @Sendable ([ActiveDNSResolver], ResolverScan, [String]) throws -> Bool = {
+                [policy, input, known = journal.resolverDomains, withdrawal = journal.dnsWithdrawal] resolvers, files, dhcpDomains in
+                if let error = files.failure { throw NetworkFailure(error) }
+                return DNSPublication.split(resolvers, files: files, policy: policy, retained: desired, known: known,
+                                            vpnServers: input.pushedServers, vpnDomains: input.pushedSearchDomains,
+                                            baselineServers: input.baselineServers, baselineDomains: input.baselineSearchDomains + input.baselineDefaultSearchDomains,
+                                            dhcpDomains: dhcpDomains, pendingServers: withdrawal?.servers ?? [], pendingDomains: withdrawal?.searchDomains ?? []) == .matches
+            }
             if requested == .full {
                 for prefix in journal.ipv6Rejects { try add(RouteSpec.reject(prefix), observing: view.ipv6) }
                 try apply(.ipv6, id: service.serviceID)
                 try await stableIPv6(input)
-                let options = input.pushedServers.isEmpty ? policy.dnsServers : input.pushedServers
+                let options = input.pushedServers.isEmpty ? policyServers : input.pushedServers
                 let servers = try options.filter { try NetworkObservation.through(tunnel.name, $0, lookup: system.lookup) }
                 guard !servers.isEmpty else { throw NetworkFailure.fullDNS }
                 let domains = input.pushedSearchDomains.isEmpty ? policy.dnsDomains : input.pushedSearchDomains
@@ -472,7 +474,7 @@ package actor NetworkEngine: NetworkControlling {
                                                 baselineServers: baseline!.configured, baselineSearchDomains: input.baselineSearchDomains,
                                                 baselineDefaultSearchDomains: input.baselineDefaultSearchDomains)
                 try save(candidate)
-                input = try inputs(tunnel, full: servers)
+                input = try inputs(tunnel, mode: requested, full: servers)
                 try publish(desired, servers: servers, full: true, signInPending: signInPending)
                 try await awaitPublication(.fullDNS) { [system, input] in
                     let resolvers = try system.resolvers()
@@ -480,15 +482,16 @@ package actor NetworkEngine: NetworkControlling {
                     let routed = try Set(ips.filter { try NetworkObservation.through(input.tunnelName, $0, lookup: system.lookup) })
                     return DNSPublication.full(resolvers, servers: input.fullServers, domains: desired, throughTunnel: routed.contains) == .matches
                 }
-                view = try observation(requested, input)
             } else {
-                try publish(desired, servers: policy.dnsServers, full: false, signInPending: signInPending)
-                view = try await finishSplit(input, retained: desired)
+                try publish(desired, servers: policyServers, full: false, signInPending: signInPending)
+                try await finishSplit(input, matches: matchesSplit)
             }
+            view = try observation(requested, input)
             if let fault = assess(requested, input, view).failure { throw NetworkFailure(fault) }
             if !signInPending && view.resolverFiles.managed.keys.contains(where: { CampusNetworkPolicy.bootstrapDomains.contains($0) }) {
                 throw NetworkFailure.splitDNS
             }
+            if requested == .split, try !matchesSplit(view.resolvers, view.resolverFiles, view.dhcpSearchDomains) { throw NetworkFailure.splitDNS }
             candidate = journal
             candidate.resolverDomains.removeAll { view.resolverFiles.managed[$0] == nil && !view.resolverFiles.stagedDomains.contains($0) }
             if requested == .split {
