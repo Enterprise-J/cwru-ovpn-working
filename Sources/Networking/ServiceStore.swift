@@ -167,7 +167,7 @@ struct ServiceStore {
         let deadline = now() + .seconds(2)
         while !acquire() {
             let code = SCError()
-            guard code == kSCStatusPrefsBusy, now() < deadline else { throw failure(code) }
+            guard code == kSCStatusPrefsBusy else { throw failure(code) }
             let next = min(now() + .milliseconds(50), deadline)
             while now() < next {
                 let ms = now().duration(to: next) / .milliseconds(1)

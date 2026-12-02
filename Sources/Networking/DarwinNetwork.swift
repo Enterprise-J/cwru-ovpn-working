@@ -17,13 +17,14 @@ package struct DarwinNetwork: SystemNetwork {
     package func add(_ route: RouteSpec) throws { try RouteSocket.mutate(route, deleting: false) }
     package func delete(_ route: RouteSpec) throws { try RouteSocket.mutate(route, deleting: true) }
 
-    static func ipv4Address(_ sa: UnsafePointer<sockaddr>, mask: UnsafePointer<sockaddr>) throws -> (UInt32, Int) {
+    static func ipv4Address(_ sa: UnsafeRawPointer, mask: UnsafeRawPointer) throws -> (UInt32, Int) {
         let size = MemoryLayout<sockaddr_in>.size
-        guard sa.pointee.sa_len >= size, mask.pointee.sa_len <= size else { throw RouteSocket.malformed }
-        let bytes = UnsafeRawBufferPointer(start: mask, count: Int(mask.pointee.sa_len))
+        let maskLength = Int(mask.loadUnaligned(as: UInt8.self))
+        guard sa.loadUnaligned(as: UInt8.self) >= size, maskLength <= size else { throw RouteSocket.malformed }
+        let bytes = UnsafeRawBufferPointer(start: mask, count: maskLength)
         let start = MemoryLayout<sockaddr_in>.offset(of: \.sin_addr)!
         guard let prefix = RouteSocket.prefix(bytes.dropFirst(start).prefix(MemoryLayout<in_addr>.size)) else { throw RouteSocket.malformed }
-        let ip = UnsafeRawPointer(sa).loadUnaligned(as: sockaddr_in.self).sin_addr.s_addr
+        let ip = sa.loadUnaligned(as: sockaddr_in.self).sin_addr.s_addr
         return (UInt32(bigEndian: ip), prefix)
     }
 

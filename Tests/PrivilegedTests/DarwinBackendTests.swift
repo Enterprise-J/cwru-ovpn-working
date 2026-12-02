@@ -53,8 +53,7 @@ import Testing
         func parse(_ mask: [UInt8]) throws -> (UInt32, Int) {
             try withUnsafePointer(to: &ip) { address in
                 try mask.withUnsafeBytes { bytes in
-                    try DarwinNetwork.ipv4Address(UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr.self),
-                                                 mask: bytes.baseAddress!.assumingMemoryBound(to: sockaddr.self))
+                    try DarwinNetwork.ipv4Address(UnsafeRawPointer(address), mask: bytes.baseAddress!)
                 }
             }
         }
@@ -255,7 +254,8 @@ import Testing
                 try requireLive(entry.flags.contains([.gateway, .reject]) && entry.gateway == .address("::1"))
                 try requireLive(lookup.isRejected)
             } else {
-                try requireLive(entry.gateway == .interface(if_nametoindex(interface)))
+                let index = try RouteSocket.index(interface)
+                try requireLive(entry.gateway == .interface(index))
                 try requireLive(entry.flags.intersection([.gateway, .host, .interfaceScope, .reject, .blackhole]).isEmpty && !lookup.isRejected)
             }
         } cleanup: { try network.delete(spec) }
