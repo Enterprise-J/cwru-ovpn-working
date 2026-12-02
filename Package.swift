@@ -40,6 +40,7 @@ let package = Package(
         .target(name: "CSystemSupport", linkerSettings: [.linkedLibrary("resolv"), .linkedFramework("IOKit")]),
         .target(name: "SystemAccess", dependencies: ["Model", "CSystemSupport"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "Networking", dependencies: ["Model", "SystemAccess"], swiftSettings: [.swiftLanguageMode(.v6)]),
+        .testTarget(name: "PrivilegedTests", dependencies: ["Networking", "SystemAccess", "Model"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .testTarget(name: "NetworkingTests", dependencies: ["Networking", "TestSupport", "SystemAccess", "Model"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "TestSupport", dependencies: ["Model", "SystemAccess", "Networking"], path: "Tests/TestSupport", swiftSettings: [.swiftLanguageMode(.v6)]),
         .testTarget(name: "SystemAccessTests", dependencies: ["SystemAccess", "TestSupport", "Model"], swiftSettings: [.swiftLanguageMode(.v6)]),
