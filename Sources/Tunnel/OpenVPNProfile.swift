@@ -1,0 +1,95 @@
+import Foundation
+import Model
+
+package struct PreparedProfile: Sendable, Equatable {
+    package let connectContent: String, firstRemoteHost: String?
+}
+
+package enum OpenVPNProfile {
+    enum Option {
+        case directive([String]), block(String), connection(String), metadata(String)
+    }
+    private static let directives: Set<String> = [
+        "allow-compression", "auth", "auth-nocache", "auth-retry", "auth-token", "auth-token-user", "auth-user-pass",
+        "cipher", "client", "connect-retry", "connect-retry-max", "connect-timeout", "data-ciphers", "data-ciphers-fallback",
+        "dev", "dev-type", "explicit-exit-notify", "float", "fragment", "hand-window", "inactive", "key-direction", "keepalive",
+        "link-mtu", "mssfix", "mute", "mute-replay-warnings", "ncp-ciphers", "nobind", "persist-key", "persist-remote-ip",
+        "persist-tun", "ping", "ping-exit", "ping-restart", "pull", "proto", "proto-force", "push-peer-info", "rcvbuf",
+        "remote", "remote-cert-eku", "remote-cert-ku", "remote-cert-tls", "remote-random", "remote-random-hostname",
+        "reneg-sec", "replay-window", "resolv-retry", "server-poll-timeout", "sndbuf", "socket-flags", "static-challenge",
+        "tls-cipher", "tls-ciphersuites", "tls-client", "tls-version-max", "tls-version-min", "topology", "tran-window",
+        "tun-mtu", "tun-mtu-extra", "verify-hash", "verify-x509-name", "verb"
+    ]
+    private static let blocks: Set<String> = ["ca", "cert", "extra-certs", "key", "pkcs12", "tls-auth", "tls-crypt", "tls-crypt-v2"]
+    private static let environment: Set<String> = ["CLIENT_CERT", "IV_GUI_VER", "USERNAME", "UV_ASCLI_VER",
+                                                   "UV_ID", "UV_NAME", "UV_PLAT", "UV_PLAT_REL"]
+    private static let metadata: Set<String> = [
+        "AUTOLOGIN", "CLI_PREF_ALLOW_WEB_IMPORT", "CLI_PREF_BASIC_CLIENT", "CLI_PREF_ENABLE_CONNECT", "CLI_PREF_ENABLE_XD_PROXY",
+        "FRIENDLY_NAME", "HOST_LIST", "IS_OPENVPN_WEB_CA", "NO_WEB", "ORGANIZATION", "PROFILE", "USERNAME", "WEB_CA_BUNDLE", "WSHOST"
+    ]
+    private static let filters = """
+    pull-filter ignore "route ''"
+    pull-filter ignore "route-ipv6 ''"
+    pull-filter ignore redirect-gateway
+    pull-filter ignore redirect-private
+    pull-filter ignore block-ipv4
+    pull-filter ignore block-ipv6
+
+    """
+
+    package static func prepare(_ data: Data) throws -> PreparedProfile {
+        guard data.count <= 262_144 else { throw TunnelFailure("The profile could not be parsed.") }
+        guard !data.contains(0) else { throw TunnelFailure("OpenVPN 3 could not parse the profile: the profile contains a NUL byte.") }
+        guard let content = String(validating: data, as: UTF8.self) else {
+            throw TunnelFailure("OpenVPN 3 could not parse the profile: the profile is not UTF-8 text.")
+        }
+        let remote = try inspect(content, connection: false)
+        let filtered = filters + content
+        try checkEligibility(filtered)
+        return PreparedProfile(connectContent: filtered, firstRemoteHost: remote)
+    }
+
+    private static func inspect(_ content: String, connection: Bool) throws -> String? {
+        var directRemote: String?, blockRemote: String?
+        let unsupported = TunnelFailure("OpenVPN profile directive is not supported by cwru-ovpn.")
+        for option in try options(content, connection: connection) {
+            switch option {
+            case .connection(let body):
+                guard !connection else { throw unsupported }
+                let remote = try inspect(body, connection: true)
+                if blockRemote == nil { blockRemote = remote }
+            case .metadata(let key):
+                guard contains(metadata, key) else { throw unsupported }
+            case .block(let name):
+                guard contains(blocks, name) else { throw unsupported }
+            case .directive(let arguments):
+                var args = arguments[...]
+                if !connection && args.count >= 3 && args.starts(with: ["setenv", "opt"]) { args = args.dropFirst(2) }
+                let name = args.first!
+                let values = args.dropFirst()
+                switch name {
+                case "setenv":
+                    guard let key = values.first, contains(environment, key) else { throw refused("setenv") }
+                case "dev", "dev-type":
+                    guard values.elementsEqual(["tun"]) else { throw refused(name == "dev" ? "dev" : "dev-type") }
+                case "allow-compression":
+                    guard values.elementsEqual(["no"]) else { throw refused("allow-compression") }
+                case "auth-user-pass":
+                    guard values.isEmpty else { throw refused("auth-user-pass") }
+                default:
+                    guard contains(directives, name) else { throw unsupported }
+                    if name == "remote", directRemote == nil { directRemote = values.first }
+                }
+            }
+        }
+        return directRemote ?? blockRemote
+    }
+
+    private static func contains(_ list: Set<String>, _ value: String) -> Bool {
+        value.utf8.allSatisfy { $0 < 128 } && list.contains(value)
+    }
+
+    private static func refused(_ name: StaticString) -> TunnelFailure {
+        TunnelFailure("OpenVPN profile directive '\(name)' is not supported by cwru-ovpn.")
+    }
+}

@@ -47,3 +47,42 @@ package enum Fixtures {
     package static let tunnel = TunnelSnapshot(name: "utun3", index: 9, vpnIPv4: "129.22.1.9", vpnIPv6: nil, serverHost: "vpn.case.edu",
                                               serverIP: "129.22.3.4", dns: TunnelDNS(servers: [], searchDomains: []))
 }
+
+extension Fixtures {
+    package static let profile = """
+    client
+    dev tun
+    remote 192.0.2.1 1194 udp
+    <ca>
+    -----BEGIN CERTIFICATE-----
+    MIIBVDCB+6ADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD0NXUlUgUzUg
+    VGVzdCBDQTAeFw0yNjEyMDIxNDE3MThaFw0zNjExMjkxNDE3MThaMBoxGDAWBgNV
+    BAMMD0NXUlUgUzUgVGVzdCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABADF
+    UdmxHKYtMRLCVdQNn6FMcv8mt/W+sk6gxa4LBB3R02pJQjlcrG+/1XECkRlcMaHm
+    Mh9WNs/DblnLmAKvETWjMjAwMB0GA1UdDgQWBBQpkNvhDRt4rmguF9UUuGKZ0ojb
+    6zAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQDdV8lFh0HM20jq
+    2TObtPNNogn4LGODd4CWqSKt5nVcmQIgO6DihHB4dbkLcHiLs/tCQduTy6+CiAqi
+    CGaUOYVqO4g=
+    -----END CERTIFICATE-----
+    </ca>
+    <cert>
+    -----BEGIN CERTIFICATE-----
+    MIIBaTCCAQ+gAwIBAgIBAjAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9DV1JVIFM1
+    IFRlc3QgQ0EwHhcNMjYxMjAyMTQxMzMyWhcNMzYxMTI5MTQxMzMyWjAeMRwwGgYD
+    VQQDDBNDV1JVIFM1IFRlc3QgQ2xpZW50MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcD
+    QgAEZh0pgSmjOFRMvSdpw1KHKHtURjJEwA2z6Lpvbkd+bB70rOfJ0j4aocg+fvHt
+    /fsjSJy8LClRiXS9HhkskZV9NqNCMEAwHQYDVR0OBBYEFAccL1L7ZfBdjshJh51n
+    TwVGvANwMB8GA1UdIwQYMBaAFCmQ2+ENG3iuaC4X1RS4YpnSiNvrMAoGCCqGSM49
+    BAMCA0gAMEUCIQCenszndibTop3VHd2Mzgw6Vkmr10RhSwdslsGhnCgxxwIgJVTa
+    f3H8EviqqHx6OYHypFYZ1IWjR9DTVknugNl44RU=
+    -----END CERTIFICATE-----
+    </cert>
+    <key>
+    -----BEGIN EC PRIVATE KEY-----
+    MHcCAQEEIGAkAkHUkpCzw93T7QtDfFl+8lKojOPDy5WoroFIWenioAoGCCqGSM49
+    AwEHoUQDQgAEZh0pgSmjOFRMvSdpw1KHKHtURjJEwA2z6Lpvbkd+bB70rOfJ0j4a
+    ocg+fvHt/fsjSJy8LClRiXS9HhkskZV9Ng==
+    -----END EC PRIVATE KEY-----
+    </key>
+    """
+}

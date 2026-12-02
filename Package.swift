@@ -32,10 +32,72 @@ guard major >= minimumSupportedMacOSMajor else {
     fatalError("cwru-ovpn \(appIdentityVersion()) supports macOS \(minimumSupportedMacOSMajor) or later.")
 }
 
+let environment = ProcessInfo.processInfo.environment
+let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let parent = repository.deletingLastPathComponent().path
+
+func locate(_ candidates: [String?], _ label: String) -> String {
+    let paths = candidates.compactMap { $0 }
+    guard let path = paths.first(where: FileManager.default.fileExists(atPath:)) else {
+        fatalError("Unable to locate \(label) in \(paths.joined(separator: ", ")).")
+    }
+    return path
+}
+
+let core = locate([environment["OPENVPN3_DIR"], repository.path + "/openvpn3", parent + "/openvpn3"], "OpenVPN 3")
+let markerFile = URL(fileURLWithPath: core + "/openvpn/tun/mac/client/tunsetup.hpp")
+let marker = Data("#define CWRU_OVPN_NATIVE_DNS_DISABLED 1".utf8)
+guard let header = try? Data(contentsOf: markerFile), header.split(separator: 10).contains(where: { $0.elementsEqual(marker) }) else {
+    fatalError("Apply scripts/patches/openvpn3-cwru-policy.patch to the pinned OpenVPN 3 checkout.")
+}
+let asio = locate([environment["ASIO_DIR"], parent + "/asio", parent + "/asio/asio", repository.path + "/asio",
+                   repository.path + "/asio/asio"], "Asio")
+let asioHeaders = locate([asio + "/include", asio + "/asio/include"], "Asio headers")
+let prefix = environment["CWRU_OVPN_THIRD_PARTY_PREFIX"]
+let brew = [environment["HOMEBREW_PREFIX"], "/opt/homebrew"].compactMap { $0 }
+let staticLink = environment["CWRU_OVPN_STATIC_THIRD_PARTY"] == "1"
+
+func libraryPrefix(_ variable: String, _ formula: String) -> String {
+    if staticLink {
+        guard let prefix, !prefix.isEmpty else { fatalError("CWRU_OVPN_THIRD_PARTY_PREFIX is required for static third-party builds.") }
+        return prefix
+    }
+    let paths = [environment[variable], prefix].compactMap { $0 } + brew.map { $0 + "/opt/" + formula }
+    return paths.first(where: FileManager.default.fileExists(atPath:)) ?? paths[0]
+}
+let ssl = libraryPrefix("OPENSSL_PREFIX", "openssl@4")
+let lz4 = libraryPrefix("LZ4_PREFIX", "lz4")
+func distinct(_ paths: [String]) -> [String] {
+    var seen = Set<String>()
+    return paths.filter { seen.insert($0).inserted }
+}
+let roots = [prefix, ssl, lz4].compactMap { $0 } + (staticLink ? [] : brew)
+let includes = distinct([core, asioHeaders] + roots.map { $0 + "/include" } + [core + "/openvpn/crypto"])
+let native: [CXXSetting] = [
+    .unsafeFlags(includes.flatMap { ["-isystem", $0] } + ["-U_LIBCPP_HARDENING_MODE", "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST"]),
+    .define("ASIO_STANDALONE"), .define("USE_ASIO"), .define("HAVE_LZ4"), .define("USE_OPENSSL"),
+    .define("CWRU_OVPN_DISABLE_REMOTE_BYPASS"), .define("USE_TUN_BUILDER")
+]
+let libraries: [LinkerSetting] = {
+    if staticLink {
+        let archives = [ssl + "/lib/libssl.a", ssl + "/lib/libcrypto.a", lz4 + "/lib/liblz4.a"]
+        guard archives.allSatisfy(FileManager.default.fileExists(atPath:)) else { fatalError("Required static third-party archives are missing.") }
+        return [.unsafeFlags(archives)]
+    }
+    return [.unsafeFlags(distinct([ssl, lz4] + brew).map { "-L" + $0 + "/lib" }),
+            .linkedLibrary("ssl"), .linkedLibrary("crypto"), .linkedLibrary("lz4")]
+}()
+
 let package = Package(
     name: "cwru-ovpn",
     platforms: [.macOS(deploymentTarget)],
     targets: [
+        .target(name: "COpenVPN3", cxxSettings: native + [.define("CWRU_OVPN_NATIVE_DNS_DISABLED", to: "1")]),
+        .target(name: "COpenVPNBridge", dependencies: ["COpenVPN3"],
+                cxxSettings: native + [.unsafeFlags(["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow"])],
+                linkerSettings: libraries),
+        .target(name: "Tunnel", dependencies: ["Model", "COpenVPNBridge"], swiftSettings: [.swiftLanguageMode(.v6)]),
+        .testTarget(name: "TunnelTests", dependencies: ["Tunnel", "TestSupport", "Model", "COpenVPNBridge"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "Model", swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "CSystemSupport", linkerSettings: [.linkedLibrary("resolv"), .linkedFramework("IOKit")]),
         .target(name: "SystemAccess", dependencies: ["Model", "CSystemSupport"], swiftSettings: [.swiftLanguageMode(.v6)]),
