@@ -55,6 +55,7 @@ enum DNSPublication {
 
     static func addresses(_ ips: [String]) -> [String] {
         ips.map { ip in
+            if let address = IPRoute.canonicalIPv4Address(ip) { return IPRoute.ipv4String(fromAddress: address) }
             guard NetworkValidation.isValidIPv6Address(ip) else { return ip }
             let address = IPRoute.canonicalIPv6(ip)!.addressString
             return ip.unicodeScalars.firstIndex(of: "%").map { address + ip[$0...] } ?? address

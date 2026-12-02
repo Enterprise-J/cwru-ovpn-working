@@ -37,6 +37,16 @@ struct FullIPv4PolicyTests {
         }
     }
 
+    @Test func paddedTransportAddress() async throws {
+        try await withNetwork(.full) { f in
+            guard case .ready = await f.engine.protectTransport("129.22.4.32") else { Issue.record("Transport setup failed"); return }
+            var input = try await f.enforce(.full)
+            input.transportAddresses = ["129.22.004.32"]
+            let view = try NetworkEngine.observe(f.system, root: f.root, mode: .full, policy: .fixed, inputs: input)
+            #expect(PolicyAssessment(mode: .full, policy: .fixed, inputs: input, observation: view, settling: false).isClean)
+        }
+    }
+
     @Test func physicalExceptions() async throws {
         try await withNetwork(.full) { f in
             let input = try await f.enforce(.full), original = f.system.snapshot.routes

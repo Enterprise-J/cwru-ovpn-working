@@ -473,7 +473,7 @@ extension EngineTests {
             #expect(!f.system.log.contains { $0.operation == .flush })
             let stage = f.root.resolverDirectory.appending(path: ".\(name).\(UUID()).tmp")
             try FileManager.default.moveItem(at: domain, to: stage)
-            try files.contents(domain: name, nameServers: ["::1"]).write(to: domain)
+            try writeResolverFixture(files.contents(domain: name, nameServers: ["::1"]), to: domain)
             f.system.record()
             #expect(await f.engine.withdrawDNS() == nil)
             #expect(f.system.log.contains { $0.operation == .flush })
@@ -520,7 +520,7 @@ extension EngineTests {
             let files = ResolverDirectory(root: f.root), name = "Case.Edu"
             try FileManager.default.createDirectory(at: f.root.resolverDirectory, withIntermediateDirectories: false)
             for stale in [name, "OpenVPN.Com"] {
-                try files.contents(domain: stale, nameServers: ["::1"]).write(to: f.root.resolverDirectory.appending(path: stale))
+                try writeResolverFixture(files.contents(domain: stale, nameServers: ["::1"]), to: f.root.resolverDirectory.appending(path: stale))
             }
             guard case .ok = await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: true) else {
                 Issue.record("Stale spelling survived split enforcement"); return
@@ -694,6 +694,89 @@ extension EngineTests {
                 f.system.record()
                 _ = try await f.enforce(.full)
                 #expect(!f.system.log.contains { if case .replace = $0.operation { true } else { false } })
+            }
+        }
+    }
+}
+
+extension EngineTests {
+    @Test func leaseChangesDuringSplitSwitch() async throws {
+        try await withNetwork(.full) { f in
+            _ = try await f.enforce(.full)
+            let campus = CampusNetworkPolicy.fixedDNSServers[0]
+            f.system.record { point in
+                if point.operation == .replace("service-A", .dns), point.after {
+                    f.system.edit { $0.dhcpServers = [campus]; $0.dynamicServers = [campus] }
+                }
+            }
+            #expect(await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) == .failed(NetworkFailure.splitDNS.message))
+            #expect(!f.system.log.contains { point in
+                switch point.operation { case .delete, .replace(_, .ipv6): true; default: false }
+            })
+            f.system.record()
+            guard case .ok(let inputs) = await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) else {
+                Issue.record("Split retry failed on the updated lease"); return
+            }
+            #expect(inputs.baselineServers == [campus] && inputs.fullServers.isEmpty)
+        }
+    }
+
+    @Test func withdrawnServerDuringSplitObservations() async throws {
+        for atRelease in [true, false] {
+            try await withNetwork(.full) { f in
+                let server = "198.51.100.7"
+                guard case .ok = await f.engine.enforce(.full, tunnel: f.tunnel(servers: [server]), signInPending: false) else {
+                    Issue.record("Full session setup failed"); return
+                }
+                let sample = Mutex<Int?>(nil)
+                f.system.record { point in
+                    if point.operation == .changes, point.after { sample.withLock { $0 = 0 } }
+                    guard point.operation == .resolvers, !point.after else { return }
+                    let inject = sample.withLock { count in
+                        guard let prior = count else { return false }
+                        count = prior + 1
+                        return count == (atRelease ? 2 : 3)
+                    }
+                    if inject { f.system.edit { $0.dynamicServers = [server] } }
+                }
+                #expect(await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) == .failed(NetworkFailure.splitDNS.message))
+                if atRelease {
+                    #expect(!f.system.log.contains { point in
+                        switch point.operation { case .delete, .replace(_, .ipv6): true; default: false }
+                    })
+                } else {
+                    let withdrawal = try f.journal.dnsWithdrawal
+                    #expect(withdrawal?.servers == [server])
+                    f.system.record()
+                    #expect(await f.engine.restore(renewDHCP: false) == NetworkFailure.splitDNS.message)
+                    f.system.edit { $0.dynamicServers = $0.dhcpServers }
+                    #expect(await f.engine.restore(renewDHCP: false) == nil)
+                }
+            }
+        }
+    }
+
+    @Test func canonicalTransportEndpoint() async throws {
+        try await withNetwork { f in
+            let ip = "129.22.4.32"
+            #expect(try await ready(f.engine.protectTransport("129.22.004.32")).1 == [ip])
+            let claims = try f.journal.transportRoutes
+            #expect(claims.map(\.address) == [ip])
+            #expect(try await ready(f.engine.protectTransport(ip)).1 == [ip])
+            #expect(try f.journal.transportRoutes == claims)
+        }
+    }
+
+    @Test func retireBeforeFirstWrite() async throws {
+        for failedOpen in [false, true] {
+            try await Fixtures.withNetwork { root, owner, lock, system in
+                let engine = NetworkEngine(system: system, root: root, policy: .fixed, clock: SystemClock(), holding: lock)
+                if failedOpen {
+                    system.edit { $0.routes.removeAll() }
+                    await #expect(throws: NetworkFailure.self) { try await engine.open(session: UUID(), owner: owner.uid, mode: .split) }
+                }
+                try await engine.retire(keepingEmptyJournal: false)
+                #expect(!FileManager.default.fileExists(atPath: root.stateDirectory.path))
             }
         }
     }

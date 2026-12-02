@@ -101,10 +101,12 @@ extension FullIPv6PolicyTests {
         for fault in ["v4", "v6", "half", "identity"] {
             let clock = ManualClock()
             try await withNetwork(.full, clock: clock) { (f: NetworkFixture) async throws in
-                let sampling = Mutex(false)
+                let healthy = Mutex<FakeSystemNetwork.State?>(nil), samples = Mutex(0)
                 f.system.record { point in
-                    if point.operation == .changes && point.after { sampling.withLock { $0 = true } }
-                    if point.operation == .resolvers && !point.after && sampling.withLock({ $0 }) {
+                    if point.operation == .changes, point.after { healthy.withLock { $0 = f.system.snapshot } }
+                    guard point.operation == .resolvers, !point.after, let original = healthy.withLock({ $0 }) else { return }
+                    let sample = samples.withLock { $0 += 1; return $0 }
+                    if sample == 1 {
                         f.system.edit { state in
                             let bad = RouteEntry(destination: .unrepresentable, gateway: .interface(4), flags: [], interface: "en0")
                             switch fault {
@@ -114,9 +116,9 @@ extension FullIPv6PolicyTests {
                             default: state.interfaces.removeAll { $0.name == f.tunnel.name }
                             }
                         }
-                        clock.advance(by: .milliseconds(100))
-                        f.system.signal(.routes)
-                    }
+                    } else if sample == 2 { f.system.edit { $0 = original } }
+                    clock.advance(by: .milliseconds(100))
+                    f.system.signal(.routes)
                 }
                 let expected: EnforceResult = switch fault {
                 case "v4": .failed("Could not inspect public IPv4 routing safely.")
@@ -125,6 +127,7 @@ extension FullIPv6PolicyTests {
                 default: .tunnelMissing
                 }
                 #expect(await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) == expected)
+                #expect(samples.withLock { $0 } == 1)
                 let j = try f.journal
                 #expect(j.dnsWithdrawal == nil && j.serviceChanges.map(\.kind) == [.ipv6])
                 #expect(ResolverDirectory(root: f.root).scan().managed.isEmpty)

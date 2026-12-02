@@ -154,6 +154,19 @@ extension SplitPolicyTests {
 }
 
 extension SplitPolicyTests {
+    @Test func paddedOwnIPv4Address() async throws {
+        try await withNetwork { f in
+            let tunnel = TunnelSnapshot(name: f.tunnel.name, index: f.tunnel.index, vpnIPv4: "129.22.001.9", vpnIPv6: nil,
+                                        serverHost: f.tunnel.serverHost, serverIP: f.tunnel.serverIP, dns: f.tunnel.dns)
+            let own = RouteEntry(destination: .ipv4(IPRoute.canonicalIPv4("129.22.1.9")!), gateway: .address("129.22.1.9"),
+                                 flags: [.host], interface: "lo0")
+            f.system.edit { $0.routes.append(own) }
+            guard case .ok = await f.engine.enforce(.split, tunnel: tunnel, signInPending: false) else {
+                Issue.record("The loopback route for the tunnel address was refused"); return
+            }
+        }
+    }
+
     @Test func ownAddressRequiresSameFamilyGateway() async throws {
         try await withNetwork { f in
             let tunnel = f.tunnel(ipv6: "2606:ea00::1")

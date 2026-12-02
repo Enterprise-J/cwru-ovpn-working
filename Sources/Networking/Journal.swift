@@ -47,7 +47,7 @@ package struct Journal: Codable, Equatable, Sendable {
     private static func accepts(_ value: Physical) -> Bool { physicalInterface(value.interface) && serviceID(value.serviceID) }
 
     private static func accepts(_ value: TransportRoute) -> Bool {
-        TransportRoute.accepts(value.address) && NetworkValidation.isValidIPv4Address(value.gateway) && physicalInterface(value.interface)
+        TransportRoute.usableAddress(value.address) != nil && NetworkValidation.isValidIPv4Address(value.gateway) && physicalInterface(value.interface)
     }
 
     private static func accepts(_ value: ServiceChange) -> Bool {
@@ -159,11 +159,13 @@ package enum JournalStore {
     }
 
     package static func remove(in root: StateRoot, holding lock: LifecycleLock) throws {
-        try withExtendedLifetime(lock) {
-            try root.withStateDirectory(create: false) { fd in
-                try AnchoredFileIO.removeFileIfPresent(in: fd, name: StateRoot.journalName)
-                guard fsync(fd) == 0 else { throw SystemFailure() }
+        do {
+            try withExtendedLifetime(lock) {
+                try root.withStateDirectory(create: false) { fd in
+                    try AnchoredFileIO.removeFileIfPresent(in: fd, name: StateRoot.journalName)
+                    guard fsync(fd) == 0 else { throw SystemFailure() }
+                }
             }
-        }
+        } catch let error as SystemFailure where error.code == ENOENT { return }
     }
 }

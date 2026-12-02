@@ -59,8 +59,8 @@ package struct PolicyAssessment: Sendable {
             RouteSpec(destination: $0, target: .interface(name), scopedTo: nil)
         }
         let transport = inputs.transportAddresses.compactMap { address -> RouteSpec? in
-            guard TransportRoute.accepts(address) else { return nil }
-            return TransportRoute(address: address, gateway: inputs.physicalGateway, interface: inputs.physicalInterface).spec
+            guard let ip = TransportRoute.usableAddress(address) else { return nil }
+            return TransportRoute.spec(for: ip, gateway: inputs.physicalGateway, interface: inputs.physicalInterface)
         }
         let routes = o.ipv4 + o.ipv6
         missingRoutes = (specs + transport).filter { spec in !routes.contains { $0.matches(spec) } }
@@ -71,31 +71,31 @@ package struct PolicyAssessment: Sendable {
             overrides = []
             ipv6Fault = Self.fullIPv6Safe(inputs, o) ? nil : "Failed to secure full-tunnel IPv6 traffic."
         } else {
+            let ownIPv4 = inputs.vpnIPv4.flatMap(IPRoute.canonicalIPv4Address)
             drift = routes.filter { entry in
                 let scoped = entry.flags.contains(.interfaceScope)
-                let inside: Bool, moreSpecific: Bool, own: Bool, ownAddress: String?, local: Bool
+                let inside: Bool, moreSpecific: Bool, own: Bool, local: Bool
                 switch entry.destination {
                 case .ipv4(let r):
                     inside = v4.contains { IPRoute.ipv4Route($0, contains: r) }
                     moreSpecific = inside && !v4.contains(r)
-                    ownAddress = inputs.vpnIPv4
-                    own = inputs.vpnIPv4.flatMap(IPRoute.canonicalIPv4) == r
+                    own = r.prefixLength == 32 && r.networkAddress == ownIPv4
                     local = r.prefixLength == 0 || Self.local4.contains { IPRoute.ipv4Route($0, contains: r) }
                 case .ipv6(let r):
                     inside = v6.contains { IPRoute.ipv6Route($0, contains: r) }
                     moreSpecific = inside && !v6.contains(r)
                     let address = inputs.vpnIPv6.flatMap(IPRoute.canonicalIPv6)
                     own = address == r
-                    ownAddress = address?.addressString
                     local = r.prefixLength == 0 || Self.local6.contains { IPRoute.ipv6Route($0, contains: r) }
                 case .unrepresentable: return false
                 }
                 if entry.interface == name { return !inside && !(local && scoped) }
                 if moreSpecific && !scoped {
-                    let gatewayOK: Bool = switch entry.gateway {
-                    case .interface: true
-                    case .address(let address): address == ownAddress
-                    case .linkLayer: false
+                    let gatewayOK: Bool = switch (entry.gateway, entry.destination) {
+                    case (.interface, _): true
+                    case let (.address(address), .ipv4(route)): IPRoute.canonicalIPv4Address(address) == route.networkAddress
+                    case let (.address(address), .ipv6(route)): address == route.addressString
+                    default: false
                     }
                     if !(own && gatewayOK && entry.interface == "lo0" && entry.flags.contains(.host) && !entry.flags.blocksTraffic) {
                         competing.append(entry)

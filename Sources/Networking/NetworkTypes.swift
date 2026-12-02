@@ -182,12 +182,17 @@ extension InterfaceInfo {
 
 extension TransportRoute {
     var deletionFailure: NetworkFailure { NetworkFailure("Failed to delete the cwru-ovpn-owned route \(address: spec.destination.text).") }
-    static func accepts(_ address: String) -> Bool {
-        guard let ip = IPRoute.canonicalIPv4Address(address) else { return false }
+    static func usableAddress(_ address: String) -> UInt32? {
+        guard let ip = IPRoute.canonicalIPv4Address(address) else { return nil }
         let first = ip >> 24
-        return first > 0 && first != 127 && first < 224
+        guard first > 0 && first != 127 && first < 224 else { return nil }
+        return ip
     }
-    var spec: RouteSpec { RouteSpec(destination: .ipv4(IPRoute.canonicalIPv4(address)!), target: .gateway(gateway), scopedTo: interface) }
+    static func spec(for address: UInt32, gateway: String, interface: String) -> RouteSpec {
+        let destination = IPRoute.canonicalIPv4(IPRoute.ipv4String(fromAddress: address))!
+        return RouteSpec(destination: .ipv4(destination), target: .gateway(gateway), scopedTo: interface)
+    }
+    var spec: RouteSpec { Self.spec(for: IPRoute.canonicalIPv4Address(address)!, gateway: gateway, interface: interface) }
 }
 
 extension RouteSpec {

@@ -58,6 +58,17 @@ extension DNSPublicationTests {
         #expect(publication([ordinary, forward, scoped]) == .mismatched)
     }
 
+    @Test func canonicalIPv4Servers() {
+        func publication(_ server: String, baseline: [String] = [], pushed: [String] = []) -> DNSPublication.Split {
+            let resolver = ActiveDNSResolver(isScoped: false, port: 53, domain: nil, nameServers: [server], searchDomains: [])
+            return DNSPublication.split([resolver], files: ResolverScan(), policy: .fixed, retained: [], known: [],
+                                        vpnServers: pushed, vpnDomains: [], baselineServers: baseline, baselineDomains: [],
+                                        dhcpDomains: [], pendingServers: [], pendingDomains: [])
+        }
+        #expect(publication("129.22.4.32", baseline: ["129.22.004.32"]) == .matches)
+        #expect(publication("198.51.100.7", pushed: ["198.51.100.007"]) == .serverLeak)
+    }
+
     @Test func splitBaselines() async throws {
         try await withNetwork { f in
             let input = try await f.enforce(.split)
