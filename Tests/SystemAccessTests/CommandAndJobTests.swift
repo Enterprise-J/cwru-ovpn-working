@@ -23,6 +23,8 @@ extension ProcessTests {
         }
 
         @Test func toolOutput() throws {
+            let result = try run("/bin/sh", ["-c", #"printf '\357\273\277X'"#])
+            #expect(result.stdout.utf8.elementsEqual([0xEF, 0xBB, 0xBF, 0x58]))
             for script in ["head -c 1048577 /dev/zero", "printf '\\377'"] {
                 do {
                     _ = try run("/bin/sh", ["-c", script])

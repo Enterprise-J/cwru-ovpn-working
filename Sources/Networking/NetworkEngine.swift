@@ -437,9 +437,7 @@ package actor NetworkEngine: NetworkControlling {
                 }
             }
             try save(candidate)
-            guard let pushed = DNSPublication.checkedAddresses(rawPushed) else {
-                throw requested == .split ? NetworkFailure.splitDNS : NetworkFailure.fullDNS
-            }
+            guard let pushed = DNSPublication.checkedAddresses(rawPushed) else { throw NetworkFailure.splitDNS }
             var input = try inputs(tunnel, pushed: pushed, full: requested == .split ? [] : lastFullServers)
             var view = try observation(requested, input)
             let missing = assess(requested, input, view).missingRoutes

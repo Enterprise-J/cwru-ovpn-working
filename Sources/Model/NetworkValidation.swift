@@ -37,19 +37,29 @@ package enum NetworkValidation {
     }
 
     package static func normalizedDomain(_ value: String) -> String {
-        let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return lower.hasSuffix(".") ? String(lower.dropLast()) : lower
+        func whitespace(_ byte: UInt8) -> Bool { byte == 32 || (9...13).contains(byte) }
+        var bytes = value.utf8.drop(while: whitespace)
+        while let last = bytes.last, whitespace(last) { bytes = bytes.dropLast() }
+        if bytes.last == 46 { bytes = bytes.dropLast() }
+        return String(decoding: bytes.map { (65...90).contains($0) ? $0 + 32 : $0 }, as: UTF8.self)
+    }
+
+    package static func isDomain(_ name: String, under zone: String) -> Bool {
+        let bytes = name.utf8, suffix = ("." + zone).utf8
+        return bytes.elementsEqual(zone.utf8) || bytes.suffix(suffix.count).elementsEqual(suffix)
     }
 
     package static func isSafeInterfaceName(_ value: String) -> Bool {
-        !value.isEmpty && value.first != "-" && value.count <= 32
-            && value.allSatisfy { $0.isLetter || $0.isNumber || "._-".contains($0) }
+        let bytes = value.utf8
+        return (1...32).contains(bytes.count) && bytes.first != 45 && bytes.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 46 || $0 == 95 || $0 == 45
+        }
     }
 
     package static func isNonPhysicalUplinkInterface(_ value: String) -> Bool {
         ["lo", "utun", "ppp", "awdl", "llw", "ap", "nan"].contains { prefix in
-            let suffix = value.dropFirst(prefix.count)
-            return value.hasPrefix(prefix) && !suffix.isEmpty && suffix.allSatisfy(\.isNumber)
+            let suffix = value.utf8.dropFirst(prefix.utf8.count)
+            return value.utf8.starts(with: prefix.utf8) && !suffix.isEmpty && suffix.allSatisfy { (48...57).contains($0) }
         }
     }
 

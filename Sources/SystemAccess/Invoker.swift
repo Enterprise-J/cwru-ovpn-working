@@ -35,13 +35,17 @@ package enum Invoker {
             throw AccessFailure("Refusing to use an invalid sudo identity. SUDO_UID and SUDO_GID must be numeric.")
         }
         let owner = try account(uid: uid)
-        guard owner.name == name else {
+        try validateSudoIdentity(owner, name: name, gid: gid)
+        return owner
+    }
+
+    static func validateSudoIdentity(_ owner: Account, name: String, gid: gid_t) throws {
+        guard owner.name.utf8.elementsEqual(name.utf8) else {
             throw AccessFailure("Refusing to use a mismatched sudo identity. SUDO_USER does not match the passwd entry for SUDO_UID.")
         }
         guard owner.gid == gid else {
             throw AccessFailure("Refusing to use a mismatched sudo identity. SUDO_GID does not match the passwd entry for SUDO_UID.")
         }
-        return owner
     }
 
     package static func account(uid: uid_t) throws -> Account {

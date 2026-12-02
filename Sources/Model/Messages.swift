@@ -36,11 +36,11 @@ package enum SignInURLError: MessageError {
 
 package enum SignInURL {
     package static func parse(info: String) -> Result<URL, SignInURLError>? {
-        let marker = "WEB_AUTH:"
-        guard info.hasPrefix(marker) else { return nil }
-        let payload = info.dropFirst(marker.count)
-        guard let colon = payload.firstIndex(of: ":"),
-              let url = URL(string: String(payload.suffix(from: payload.index(after: colon)))),
+        let marker = "WEB_AUTH:".utf8
+        guard info.utf8.starts(with: marker) else { return nil }
+        let payload = info.utf8.dropFirst(marker.count)
+        guard let colon = payload.firstIndex(of: 0x3A),
+              let url = URL(string: String(decoding: payload[payload.index(after: colon)...], as: UTF8.self)),
               let accepted = validated(url) else { return .failure(.invalidRequest) }
         return .success(accepted)
     }

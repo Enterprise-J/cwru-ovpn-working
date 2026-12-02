@@ -75,12 +75,12 @@ extension AppConfig {
         webAuthSessionMode = try keys.decodeIfPresent(WebAuthSessionMode.self, forKey: .webAuthSessionMode) ?? Self.defaults.webAuthSessionMode
         let servers = try keys.decodeIfPresent([String].self, forKey: .dnsBootstrapServers) ?? []
         let trimmed = servers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        for (index, address) in trimmed.enumerated() where !NetworkValidation.isValidIPAddress(address) {
+            throw ConfigError.invalidServer(index + 1)
+        }
         dnsBootstrapServers = trimmed.uniqued()
         guard dnsBootstrapServers.count <= Self.maximumBootstrapServers else {
             throw ConfigError.tooManyServers(dnsBootstrapServers.count)
-        }
-        for (index, address) in trimmed.enumerated() where !NetworkValidation.isValidIPAddress(address) {
-            throw ConfigError.invalidServer(index + 1)
         }
     }
 }

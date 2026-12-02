@@ -36,6 +36,6 @@ package struct CampusNetworkPolicy: Sendable {
 
     package static func isCWRUDomain(_ value: String) -> Bool {
         let domain = NetworkValidation.normalizedDomain(value)
-        return fixedDNSDomains.contains { domain == $0 || domain.hasSuffix("." + $0) }
+        return fixedDNSDomains.contains { NetworkValidation.isDomain(domain, under: $0) }
     }
 }

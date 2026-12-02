@@ -248,7 +248,11 @@ package struct ProtocolConfiguration: Codable, Equatable, Sendable {
     }
 
     var ipv6Method: String? {
-        get throws { (try fields()?[kSCPropNetIPv6ConfigMethod as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        get throws {
+            guard let method = try fields()?[kSCPropNetIPv6ConfigMethod as String] as? String else { return nil }
+            let bytes = method.trimmingCharacters(in: .whitespacesAndNewlines).utf8
+            return String(decoding: bytes.map { (65...90).contains($0) ? $0 + 32 : $0 }, as: UTF8.self)
+        }
     }
 
     private static func keys(_ kind: ServiceProtocol) -> [String] {

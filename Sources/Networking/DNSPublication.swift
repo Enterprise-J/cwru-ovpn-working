@@ -116,7 +116,7 @@ enum DNSPublication {
         let present = domains(publications.filter { !$0.servers.isEmpty }.compactMap(\.resolver.domain))
         return retained.isSubset(of: present) && publications.allSatisfy { resolver, published in
             guard let domain = resolver.domain.map(NetworkValidation.normalizedDomain),
-                  retained.contains(where: { $0 == domain || domain.hasSuffix("." + $0) }) else { return true }
+                  retained.contains(where: { NetworkValidation.isDomain(domain, under: $0) }) else { return true }
             return resolver.port == 53 && !published.isEmpty && published.isSubset(of: servers)
         }
     }
@@ -165,9 +165,9 @@ enum DNSPublication {
         guard supplemental(published.filter { !$0.resolver.isScoped }, retained: retained, servers: servers) else { return .mismatched }
         for (resolver, ips) in published where !resolver.isDefault && !ips.isEmpty {
             let domain = NetworkValidation.normalizedDomain(resolver.domain!)
-            let kept = retained.contains { domain == $0 || domain.hasSuffix("." + $0) } && resolver.port == 53 && ips.isSubset(of: servers)
+            let kept = retained.contains { NetworkValidation.isDomain(domain, under: $0) } && resolver.port == 53 && ips.isSubset(of: servers)
             let bootstrap = CampusNetworkPolicy.bootstrapDomains.contains(domain) && resolver.port == 53
-                && files.managed[domain].flatMap(ResolverDirectory.nameServers).map { ips.isSubset(of: identities($0)) } == true
+                && files.managed[domain].map { ips.isSubset(of: identities(ResolverDirectory.nameServers(in: $0))) } == true
             let stale = !domains(resolver.searchDomains).isDisjoint(with: withdrawn)
                 || (!bootstrap && !kept && (names.contains(domain) || !ips.isDisjoint(with: pending)))
             if stale && !files.independent.contains(where: { name, servers in

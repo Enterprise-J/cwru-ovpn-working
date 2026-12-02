@@ -47,11 +47,11 @@ package struct ResolverDirectory: Sendable {
 
     package func contents(domain: String, nameServers: [String]) -> Data { Self.bytes(domain: domain, servers: nameServers) }
 
-    static func nameServers(in data: Data) -> [String]? {
-        guard let contents = String(data: data, encoding: .utf8) else { return nil }
-        return DNSPublication.addresses(contents.split(whereSeparator: \.isNewline).compactMap { line in
-            let fields = line.split { $0 == " " || $0 == "\t" }
-            return fields.count >= 2 && fields[0] == "nameserver" ? String(fields[1]) : nil
+    static func nameServers(in data: Data) -> [String] {
+        DNSPublication.addresses(data.split(whereSeparator: { $0 == 10 || $0 == 13 }).compactMap { line in
+            let fields = line.split(maxSplits: 2) { $0 == 32 || $0 == 9 }
+            guard fields.count >= 2, fields[0].elementsEqual("nameserver".utf8) else { return nil }
+            return String(validating: fields[1], as: UTF8.self)
         })
     }
 
@@ -171,7 +171,7 @@ package struct ResolverDirectory: Sendable {
 
     func recover(_ fd: Int32, changed: () -> Void) throws -> RecoveryResult {
         var result = try RecoveryResult(names: names(fd))
-        for name in result.names.values.sorted() {
+        for name in result.names.values.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
             try Task.checkCancellation()
             do { try recover(name, in: fd, result: &result, changed: changed) }
             catch is CancellationError { throw CancellationError() }
@@ -247,9 +247,11 @@ package struct ResolverDirectory: Sendable {
             let recovery = try recover(fd, changed: changed)
             if let error = recovery.firstError { throw error }
             var pending = [(domain: String, data: Data, replacing: Bool)]()
-            for domain in domains.uniqued() {
+            var visited = Set<String>()
+            for domain in domains {
                 try check(domain)
                 guard domain == NetworkValidation.normalizedDomain(domain) else { throw NetworkFailure("The resolver domain is invalid.") }
+                guard visited.insert(domain).inserted else { continue }
                 let data = contents(domain: domain, nameServers: nameServers)
                 guard data.count <= Self.maximumFileBytes else { throw NetworkFailure.capacity }
                 switch try listedFile(domain, in: fd, names: recovery.names) {

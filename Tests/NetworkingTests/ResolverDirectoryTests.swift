@@ -39,7 +39,27 @@ struct ResolverDirectoryTests {
             #expect(throws: NetworkFailure.self) { try files.install([domain], nameServers: [invalid]) }
             #expect(!FileManager.default.fileExists(atPath: root.resolverDirectory.path))
             _ = try files.install([domain], nameServers: [invalid, "001.001.001.001", "1.1.1.1"])
-            #expect(try Data(contentsOf: root.resolverDirectory.appending(path: domain)) == files.contents(domain: domain, nameServers: ["1.1.1.1"]))
+            let data = try Data(contentsOf: root.resolverDirectory.appending(path: domain))
+            let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+            #expect(lines.filter { $0.split(whereSeparator: { $0 == " " || $0 == "\t" }).first == "nameserver" } == ["nameserver 1.1.1.1"])
+        }
+    }
+
+    @Test func unmanagedServerFields() throws {
+        try Fixtures.withRoot { root, _ in
+            let files = ResolverDirectory(root: root), domain = "case.edu"
+            try FileManager.default.createDirectory(at: root.resolverDirectory, withIntermediateDirectories: false)
+            let line = Data("nameserver 192.0.2.53".utf8)
+            let cases: [(Data, [String])] = [
+                (line + Data(" \u{0301}note".utf8), ["192.0.2.53"]),
+                (Data([0xEF, 0xBB, 0xBF]) + line, []),
+                (Data("nameserver\t::1\tnote\r\nnameserver 1.1.1.1\rnameserver 192.0.2.53\n".utf8), ["::1", "1.1.1.1", "192.0.2.53"]),
+                (Data([0xFF, 0x0A]) + line, ["192.0.2.53"])
+            ]
+            for (bytes, expected) in cases {
+                try writeResolverFixture(bytes, to: root.resolverDirectory.appending(path: domain))
+                #expect(try files.unmanagedServers(for: domain) == expected)
+            }
         }
     }
 

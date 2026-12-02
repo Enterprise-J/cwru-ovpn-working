@@ -234,7 +234,7 @@ package struct CommandRunner: Sendable {
             throw error
         }
         let termination = try reap(pid)
-        guard let stdout = String(data: bytes, encoding: .utf8) else {
+        guard let stdout = String(validating: bytes, as: UTF8.self) else {
             throw AccessFailure("\(path: path) wrote output that could not be read.")
         }
         switch termination {

@@ -8,6 +8,13 @@ import Testing
 @testable import Networking
 
 struct FullIPv6PolicyTests {
+    @Test func ipv6MethodFoldsASCII() throws {
+        let linkLocal = try ProtocolConfiguration(enabled: true, fields: ["ConfigMethod": "LinkLocal"])
+        let other = try ProtocolConfiguration(enabled: true, fields: ["ConfigMethod": "Lin\u{212A}Local"])
+        #expect(try linkLocal.ipv6Method == "linklocal")
+        #expect(try other.ipv6Method != "linklocal")
+    }
+
     @Test func refusalsBeforeMutation() async throws {
         for scenario in ["missing", "manual", "clat"] {
             try await withNetwork(.full) { f in

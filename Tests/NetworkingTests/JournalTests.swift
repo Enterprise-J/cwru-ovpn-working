@@ -136,7 +136,8 @@ struct JournalTests {
             var changes = original["serviceChanges"] as! [[String: Any]]
             changes += [changes[0]]
             dict["serviceChanges"] = changes
-            for (key, value) in [("address", "::1"), ("address", "host.example"), ("gateway", "router"), ("interface", "utun3"), ("interface", "lo0"), ("interface", "en/0"), ("interface", "e" + String(repeating: "\u{301}", count: 8))] {
+            for (key, value) in [("address", "::1"), ("address", "host.example"), ("gateway", "router"), ("interface", "utun3"), ("interface", "lo0"),
+                                 ("interface", "en/0"), ("interface", "e" + String(repeating: "\u{301}", count: 8)), ("interface", "en\u{0D4E} ")] {
                 var bad = route; bad[key] = value
                 dict["transportRoutes"] = [route, bad, route]
                 guard case .loaded(let valid, 9) = try put(dict) else { Issue.record("Incorrect invalid claim count"); continue }
@@ -156,8 +157,11 @@ struct JournalTests {
             oversized["desired"] = try overlongPlist()
             dict["serviceChanges"] = [change, oversized]
             dict["physical"] = ["serviceID": "a/\u{301}b", "interface": "en0"]
-            guard case .loaded(let retained, 2) = try put(dict) else { Issue.record("Invalid service claims accepted"); return }
-            #expect(retained.physical == nil && retained.serviceChanges == j.serviceChanges)
+            var withdrawal = original["dnsWithdrawal"] as! [String: Any]
+            withdrawal["serviceID"] = "service-\u{212A}"
+            dict["dnsWithdrawal"] = withdrawal
+            guard case .loaded(let retained, 3) = try put(dict) else { Issue.record("Invalid service claims accepted"); return }
+            #expect(retained.physical == nil && retained.dnsWithdrawal == nil && retained.serviceChanges == j.serviceChanges)
         }
     }
 

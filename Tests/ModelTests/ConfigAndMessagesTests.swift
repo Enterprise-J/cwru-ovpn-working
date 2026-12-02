@@ -177,6 +177,8 @@ struct ConfigAndMessagesTests {
         #expect(SignInURL.presentation(resolved).absoluteString == "https://cwru.openvpn.com/login?embedded=true")
         #expect(SignInURL.parse(info: "unrelated") == nil)
         #expect(throws: SignInURLError.self) { try SignInURL.parse(info: "WEB_AUTH:broken")?.get() }
+        let markedOptions = "WEB_AUTH:\u{0301}x\u{0D4E}:https://cwru.openvpn.com/login"
+        #expect(try SignInURL.parse(info: markedOptions)?.get().absoluteString == "https://cwru.openvpn.com/login")
         let info = "WEB_AUTH::https://cwru.openvpn.com:443/login?x=a%2fb%26c&embedded=false&%65mbedded=x#fragment"
         let request = try #require(SignInURL.parse(info: info))
         let valid = try request.get()

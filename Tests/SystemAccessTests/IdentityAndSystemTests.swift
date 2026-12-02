@@ -9,6 +9,13 @@ struct IdentityAndSystemTests {
         let account = try Invoker.account(uid: getuid())
         let tuple = ["SUDO_USER": account.name, "SUDO_UID": String(account.uid), "SUDO_GID": String(account.gid)]
         #expect(try Invoker.current(privileged: true, environment: tuple) == account)
+        let owner = Account(uid: account.uid, gid: account.gid, name: "user\u{212A}", home: account.home, shell: account.shell)
+        #expect {
+            try Invoker.validateSudoIdentity(owner, name: "userK", gid: owner.gid)
+        } throws: {
+            ($0 as? AccessFailure)?.message == "Refusing to use a mismatched sudo identity. SUDO_USER does not match the passwd entry for SUDO_UID."
+        }
+        try Invoker.validateSudoIdentity(owner, name: "user\u{212A}", gid: owner.gid)
         let keys = Array(tuple.keys)
         for mask in 1..<7 {
             let partial = keys.enumerated().reduce(into: [String: String]()) { subset, element in

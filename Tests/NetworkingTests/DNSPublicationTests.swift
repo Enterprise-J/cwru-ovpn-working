@@ -92,6 +92,46 @@ extension DNSPublicationTests {
         #expect(full([invalid, forward], expecting: [equivalent]) == .mismatched)
     }
 
+    @Test func addressSpellingsRoundTrip() throws {
+        let literals = ["001.001.001.001", "1.1.1.1", "129.22.004.32", "129.22.4.32", "198.51.100.007", "198.51.100.7",
+                        "192.0.2.1", "192.0.2.2", "192.168.1.1", "::1", "2001:db8::1", "FE80:0::1%en0", "fe80::1%en0", "fe80::1%utun3",
+                        "2001:abcd:1234:5678:9abc:def0::1234%utun12345", "2001:ABCD:1234:5678:9ABC:DEF0::1234%utun12345"]
+        try Fixtures.withRoot { root, _ in
+            let files = ResolverDirectory(root: root), domain = "case.edu"
+            try FileManager.default.createDirectory(at: root.resolverDirectory, withIntermediateDirectories: false)
+            for literal in literals {
+                let identity = try #require(DNSPublication.identities([literal]).first)
+                let spelling = try #require(DNSPublication.addresses([literal]).first)
+                let resolvers = try DNSPublication.parse("DNS configuration\nresolver #1\nnameserver[0] : \(spelling)\n")
+                #expect(DNSPublication.identities(resolvers.flatMap(\.nameServers)) == [identity])
+                try writeResolverFixture(Data("nameserver \(spelling)\n".utf8), to: root.resolverDirectory.appending(path: domain))
+                let servers = try #require(try files.unmanagedServers(for: domain))
+                #expect(DNSPublication.identities(servers) == [identity])
+            }
+        }
+    }
+
+    @Test func refusedZoneAndSupplementalDomain() {
+        let invalid = "2001:abcd:1234:5678:9abc:def0::1234%utun1\u{0D4E} "
+        let server = "129.22.4.32"
+        let forward = ActiveDNSResolver(isScoped: false, port: 53, domain: "case.edu", nameServers: [server], searchDomains: [])
+        func split(_ resolvers: [ActiveDNSResolver], pushed: [String]) -> DNSPublication.Split {
+            DNSPublication.split(resolvers, files: ResolverScan(), policy: .fixed, retained: ["case.edu"], known: ["case.edu"],
+                                 vpnServers: pushed, vpnDomains: [], baselineServers: [], baselineDomains: [],
+                                 dhcpDomains: [], pendingServers: [], pendingDomains: [])
+        }
+        var ordinary = forward
+        ordinary.domain = nil
+        #expect(DNSPublication.checkedAddresses([invalid]) == nil)
+        #expect(DNSPublication.full([ordinary, forward], policyServers: [server], pushedServers: [invalid], servers: [server],
+                                    domains: ["case.edu"], throughTunnel: { _ in true }) == .mismatched)
+        #expect(split([forward], pushed: [invalid]) == .mismatched)
+        var child = forward
+        child.domain = "x\u{0D4E}.case.edu"
+        child.nameServers = ["1.1.1.1"]
+        #expect(split([forward, child], pushed: []) == .mismatched)
+    }
+
     @Test func fullAssessmentRejectsInvalidServerLists() async throws {
         try await withNetwork(.full) { f in
             let valid = try await f.enforce(.full)

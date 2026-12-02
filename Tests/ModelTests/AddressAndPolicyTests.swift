@@ -61,13 +61,35 @@ struct AddressAndPolicyTests {
         for name in ["", ".a", "a.", "a..b", "-a", "a-", "a_b", "a\0b", "é", label + "x", longest + "x"] {
             #expect(!NetworkValidation.isValidDomainName(name))
         }
-        #expect(NetworkValidation.normalizedDomain(" EXAMPLE.COM.\n") == "example.com")
-        #expect(NetworkValidation.isSafeInterfaceName("en0.20"))
-        #expect(!NetworkValidation.isSafeInterfaceName("-en0"))
-        #expect(!NetworkValidation.isSafeInterfaceName(String(repeating: "e", count: 33)))
-        #expect(NetworkValidation.isNonPhysicalUplinkInterface("utun10"))
-        #expect(!NetworkValidation.isNonPhysicalUplinkInterface("utun"))
         #expect(!NetworkValidation.isPrintable("host\u{85}"))
+    }
+
+    @Test func interfaceNamesAndZones() {
+        let longest = String(repeating: "e", count: 32), zone = "utun1\u{0D4E} "
+        for name in ["en0", "en0.20", "utun12345", "a.b_c-d", longest] {
+            #expect(NetworkValidation.isSafeInterfaceName(name))
+        }
+        for name in [zone, "utun\u{212A}", "en0\u{0301}", "en\u{0660}", longest + "e", "-en0", ""] {
+            #expect(!NetworkValidation.isSafeInterfaceName(name))
+        }
+        #expect(!NetworkValidation.isValidIPAddress("2001:abcd:1234:5678:9abc:def0::1234%" + zone))
+        #expect(NetworkValidation.isValidIPAddress("fe80::1%utunK"))
+        #expect(!NetworkValidation.isValidIPAddress("fe80::1%utun\u{212A}"))
+        #expect(NetworkValidation.isNonPhysicalUplinkInterface("utun3"))
+        #expect(NetworkValidation.isNonPhysicalUplinkInterface("utun10"))
+        #expect(!NetworkValidation.isNonPhysicalUplinkInterface("utun\u{0663}"))
+        #expect(!NetworkValidation.isNonPhysicalUplinkInterface("utun"))
+    }
+
+    @Test func domainNormalizationAndBoundaries() {
+        #expect(NetworkValidation.normalizedDomain(" EXAMPLE.COM.\n") == "example.com")
+        #expect(NetworkValidation.normalizedDomain("\tCASE.EDU. ") == "case.edu")
+        let unchanged = "\u{212A}\u{00A0}"
+        #expect(NetworkValidation.normalizedDomain(unchanged).utf8.elementsEqual(unchanged.utf8))
+        for name in ["case.edu", "x.case.edu", "x\u{0D4E}.case.edu"] {
+            #expect(NetworkValidation.isDomain(name, under: "case.edu"))
+        }
+        #expect(!NetworkValidation.isDomain("xcase.edu", under: "case.edu"))
     }
 
     @Test func campusPolicy() {

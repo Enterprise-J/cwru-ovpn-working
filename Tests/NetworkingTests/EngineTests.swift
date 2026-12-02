@@ -235,12 +235,13 @@ struct EngineTests {
     @Test func configuredBaselineUsesAdmittedServers() async throws {
         let campus = "129.22.4.32", home = "192.168.1.53", invalid = "198.51.100.256"
         let policy = CampusNetworkPolicy(ipv4Routes: ["129.22.0.0/16"], dnsDomains: ["case.edu"], dnsServers: [campus])
-        for (configured, expected) in [([], [campus]), ([invalid], [campus]), ([invalid, home, campus], [home, campus])] {
+        for (configured, dynamic, expected) in [([], campus, [campus]), ([invalid], campus, [campus]),
+                                                 ([invalid, home, campus], "192.0.2.53", [home, campus])] {
             try await withNetwork(policy: policy, configure: { system in
                 let dns = try ProtocolConfiguration(enabled: true, fields: ["ServerAddresses": configured])
                 system.edit {
                     $0.configs["service-A"]?[.dns] = dns
-                    $0.dynamicServers = [campus]
+                    $0.dynamicServers = [dynamic]
                     $0.publication = [.init(isScoped: false, port: 53, domain: nil, nameServers: [campus], searchDomains: [])]
                         + policy.resolverDomains(forIPv4Routes: policy.ipv4Routes, ipv6Routes: []).map {
                             .init(isScoped: false, port: 53, domain: $0, nameServers: [campus], searchDomains: [])
