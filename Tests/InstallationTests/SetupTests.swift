@@ -28,7 +28,7 @@ private struct SetupFixture: Sendable {
 
     static func run(_ body: (Self) async throws -> Void) async throws {
         let fm = FileManager.default
-        guard let physical = realpath(fm.temporaryDirectory.path(percentEncoded: false), nil) else { throw SystemFailure() }
+        guard let physical = realpath(directoryPath(fm.temporaryDirectory), nil) else { throw SystemFailure() }
         defer { free(physical) }
         let base = URL(filePath: String(cString: physical), directoryHint: .isDirectory).appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try fm.createDirectory(at: base, withIntermediateDirectories: false)
@@ -38,7 +38,7 @@ private struct SetupFixture: Sendable {
             for dir in ["home", "Library", "etc/sudoers.d"] { try fm.createDirectory(at: base.appending(path: dir), withIntermediateDirectories: true) }
             let account = try Invoker.account(uid: getuid())
             let owner = Account(uid: account.uid, gid: account.gid, name: account.name, home: home, shell: "/bin/bash")
-            let root = StateRoot(stateDirectory: base.appending(path: "state", directoryHint: .isDirectory), lockFile: base.appending(path: "lock"),
+            let root = StateRoot(stateDirectory: base.appending(path: "state///", directoryHint: .isDirectory), lockFile: base.appending(path: "lock"),
                                  helperDirectory: base.appending(path: "Library/PrivilegedHelperTools/helper"),
                                  sudoersFile: base.appending(path: "etc/sudoers.d/cwru-ovpn"), resolverDirectory: base.appending(path: "etc/resolver", directoryHint: .isDirectory),
                                  systemOwner: FileOwner(uid: owner.uid, gid: owner.gid), homeOverride: home)
@@ -60,8 +60,8 @@ private struct SetupFixture: Sendable {
         let c = base.appending(path: "fixture.c"), executable = bin.appending(path: AppIdentity.executableName)
         try Data("int main(void) { return 0; }\n".utf8).write(to: c)
         let runner = CommandRunner()
-        try runner.run("/usr/bin/env", ["TMPDIR=" + base.path(percentEncoded: false), "/usr/bin/clang", c.path(percentEncoded: false), "-o", executable.path(percentEncoded: false)], until: .now + .seconds(30))
-        try runner.run("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", "--timestamp=none", source.path(percentEncoded: false)], until: .now + .seconds(30))
+        try runner.run("/usr/bin/env", ["TMPDIR=" + directoryPath(base), "/usr/bin/clang", c.path(percentEncoded: false), "-o", executable.path(percentEncoded: false)], until: .now + .seconds(30))
+        try runner.run("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", "--timestamp=none", directoryPath(source)], until: .now + .seconds(30))
     }
 
     @discardableResult
@@ -86,13 +86,20 @@ private struct SetupFixture: Sendable {
     }
 
     func stages() throws -> [String] {
-        try FileManager.default.subpathsOfDirectory(atPath: base.path(percentEncoded: false)).filter { $0.hasSuffix(".tmp") }
+        try FileManager.default.subpathsOfDirectory(atPath: directoryPath(base)).filter { $0.hasSuffix(".tmp") }
     }
 
     func write(_ bytes: Data, at url: URL, mode: Int = 0o644) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try bytes.write(to: url)
         try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path(percentEncoded: false))
+    }
+
+    func writableRC(_ name: String) throws -> String {
+        let file = home.appending(path: name, directoryHint: .notDirectory)
+        try write(Data("owner text".utf8), at: file, mode: 0o660)
+        let path = file.path(percentEncoded: false)
+        return "\(path): Other users can write to the shell configuration file at \(path). Run chmod go-w on the file and retry."
     }
 
     func inode(_ url: URL) throws -> ino_t {
@@ -114,10 +121,15 @@ struct SetupTests {
                     let count = try f.stages().count
                     #expect(count == 5)
                 }
-                #expect(lines.count == 2 && lines[1].text.hasPrefix("No OpenVPN profile is approved yet."))
+                let selected = [".profile", ".bashrc"]
+                let shortcutLines = selected.map { name in
+                    "Installed cwru-ovpn shell shortcuts in \(f.home.appending(path: name, directoryHint: .notDirectory).path(percentEncoded: false))."
+                }
+                #expect(lines.count == 4 && lines[1].text.hasPrefix("No OpenVPN profile is approved yet."))
+                #expect(lines.dropFirst(2).map(\.text) == shortcutLines)
                 let helper = f.user.appending(path: StateRoot.shellHelperName).path(percentEncoded: false)
                 let block = Data("# >>> cwru-ovpn >>>\n. '\(helper)'\n# <<< cwru-ovpn <<<\n".utf8)
-                for rc in [".profile", ".bashrc"] { #expect(try Data(contentsOf: f.home.appending(path: rc)) == block) }
+                for rc in selected { #expect(try Data(contentsOf: f.home.appending(path: rc)) == block) }
                 for file in f.files.dropFirst(2) { #expect(try !Fixtures.entryIsAbsent(at: file.path(percentEncoded: false))) }
                 for file in f.files.prefix(2) { #expect(try Fixtures.entryIsAbsent(at: file.path(percentEncoded: false))) }
                 #expect(try f.stages().isEmpty)
@@ -184,7 +196,7 @@ struct SetupTests {
                 try f.write(Data("dev bogus".utf8), at: f.files[0], mode: 0o600)
                 do { try f.install(held); Issue.record("Prepared an invalid profile") }
                 catch { #expect(Message(error).text.contains("profile")) }
-                #expect(try Fixtures.entryIsAbsent(at: Setup.directoryPath(f.root.helperDirectory)))
+                #expect(try Fixtures.entryIsAbsent(at: directoryPath(f.root.helperDirectory)))
                 #expect(try f.stages().isEmpty)
             }
         }
@@ -197,7 +209,7 @@ struct SetupTests {
             let entitlements = f.base.appending(path: "entitlements.plist")
             try PropertyListSerialization.data(fromPropertyList: ["com.apple.security.get-task-allow": true], format: .xml, options: 0).write(to: entitlements)
             try CommandRunner().run("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", "--timestamp=none",
-                                                           "--entitlements", entitlements.path(percentEncoded: false), f.source.path(percentEncoded: false)],
+                                                           "--entitlements", entitlements.path(percentEncoded: false), directoryPath(f.source)],
                                     until: .now + .seconds(30))
             do { try BundleVerifier.verify(f.source); Issue.record("Accepted an entitled application") }
             catch let error as InstallFailure {
@@ -239,7 +251,7 @@ struct SetupTests {
                 try Data(dialogue.utf8).write(to: prompt)
                 try run("/usr/bin/expect", ["-f", prompt.path(percentEncoded: false), keychain, password])
                 try run("/usr/bin/codesign", ["--force", "--keychain", keychain, "--sign", identity, "--options", "runtime", "--timestamp=none",
-                                              "--identifier", AppIdentity.bundleIdentifier, application.path(percentEncoded: false)])
+                                              "--identifier", AppIdentity.bundleIdentifier, directoryPath(application)])
                 try BundleVerifier.verify(f.source)
                 let signed = try BundleVerifier.signingInformation(of: application)
                 let raw = try #require(signed[kSecCodeInfoFlags as String] as? UInt32)
@@ -289,7 +301,7 @@ struct SetupTests {
                     await #expect(throws: InstallFailure.self) { try await f.holding(operation, jobs: Jobs { Issue.record("Removed jobs while locked") }) }
                 }
             }
-            #expect(try Fixtures.entryIsAbsent(at: Setup.directoryPath(f.user)))
+            #expect(try Fixtures.entryIsAbsent(at: directoryPath(f.user)))
             let journal = f.root.stateDirectory.appending(path: StateRoot.journalName)
             func save(_ bytes: Data) throws {
                 try f.root.withStateDirectory(create: true) {
@@ -320,10 +332,10 @@ struct SetupTests {
             for path in paths {
                 let url = f.base.appending(path: path)
                 try FileManager.default.moveItem(at: url, to: saved)
-                #expect(symlink(saved.path(percentEncoded: false), url.path(percentEncoded: false)) == 0)
+                #expect(symlink(directoryPath(saved), directoryPath(url)) == 0)
                 #expect(throws: SystemFailure.self) { try f.install(held) }
                 #expect(throws: SystemFailure.self) { try f.uninstall(held) }
-                #expect(unlink(url.path(percentEncoded: false)) == 0)
+                #expect(unlink(directoryPath(url)) == 0)
                 try FileManager.default.moveItem(at: saved, to: url)
                 #expect(try !Fixtures.entryIsAbsent(at: f.root.sudoersFile.path(percentEncoded: false)))
             }
@@ -335,7 +347,7 @@ struct SetupTests {
             try FileManager.default.removeItem(at: bin.deletingLastPathComponent().appending(path: "MacOS", directoryHint: .notDirectory))
             try FileManager.default.moveItem(at: saved, to: bin)
             let sudo = f.root.sudoersFile.deletingLastPathComponent()
-            #expect(chmod(sudo.path(percentEncoded: false), 0o775) == 0)
+            #expect(chmod(directoryPath(sudo), 0o775) == 0)
             #expect(throws: SystemFailure.self) { try f.install(held) }
         }
     }
@@ -402,7 +414,7 @@ struct SetupTests {
                 let before = try b.inode(b.root.sudoersFile)
                 let attempted = #expect(throws: SystemFailure.self) { try b.install(held) }
                 #expect(attempted == SystemFailure(EPERM))
-                #expect(try Fixtures.entryIsAbsent(at: Setup.directoryPath(b.user)))
+                #expect(try Fixtures.entryIsAbsent(at: directoryPath(b.user)))
                 let removal = #expect(throws: SystemFailure.self) { try b.uninstall(held, purge: true) }
                 #expect(removal == SystemFailure(EPERM))
                 #expect(try b.inode(b.root.sudoersFile) == before && Data(contentsOf: b.root.sudoersFile) == saved)
@@ -411,11 +423,9 @@ struct SetupTests {
     }
 
     @Test func directoryEntrySpelling() throws {
-        #expect(Setup.directoryPath(URL(filePath: "/", directoryHint: .isDirectory)) == "/")
-        #expect(Setup.directoryPath(URL(string: "file:///private/example///")!) == "/private/example")
         try Fixtures.withRoot { root, owner in
             let url = root.home(of: owner).appending(path: "dangling", directoryHint: .isDirectory)
-            let entry = Setup.directoryPath(url)
+            let entry = directoryPath(url)
             #expect(try Fixtures.entryIsAbsent(at: entry))
             try #require(symlink("missing", entry) == 0)
             #expect(try !Fixtures.entryIsAbsent(at: entry))
@@ -427,10 +437,13 @@ struct SetupTests {
             let held = try await f.holding()
             try f.signedBundle()
             try f.install(held)
-            #expect(f.root.helperDirectory.path(percentEncoded: false).utf8.last != 47)
+            let helperPath = directoryPath(f.root.helperDirectory)
+            #expect(!f.root.helperDirectory.hasDirectoryPath)
+            try f.root.withStateDirectory(create: true) { _ in }
             let lines = try f.uninstall(held)
-            #expect(lines.contains("Removed privileged helper directory at \(Setup.directoryPath(f.root.helperDirectory))."))
-            for url in [f.root.application, f.root.helperDirectory] { #expect(try Fixtures.entryIsAbsent(at: Setup.directoryPath(url))) }
+            #expect(lines.contains("Removed privileged state directory at \(directoryPath(f.base))/state."))
+            #expect(lines.contains("Removed privileged helper directory at \(helperPath)."))
+            for url in [f.root.application, f.root.helperDirectory] { #expect(try Fixtures.entryIsAbsent(at: directoryPath(url))) }
             try FileManager.default.removeItem(at: f.user)
             try FileManager.default.removeItem(at: f.root.sudoersFile.deletingLastPathComponent())
             let absent = try f.uninstall(held, purge: true)
@@ -442,13 +455,12 @@ struct SetupTests {
         try await SetupFixture.run { f in
             let held = try await f.holding(), saved = Data("rule".utf8)
             try f.write(saved, at: f.root.sudoersFile)
-            let name = Setup.directoryPath(f.home)
+            let name = directoryPath(f.home)
             try #require(chmod(name, 0o775) == 0)
             #expect(throws: SystemFailure.self) { try f.uninstall(held) }
             #expect(try Data(contentsOf: f.root.sudoersFile) == saved)
             try FileManager.default.removeItem(at: f.home)
-            #expect(throws: SystemFailure.self) { try ShellIntegration.remove(for: f.owner, in: f.root) }
-            let missing = #expect(throws: InstallFailure.self) { try f.uninstall(held, purge: true) }
+            let missing = #expect(throws: UninstallFailure.self) { try f.uninstall(held, purge: true) }
             #expect(missing?.message == SystemFailure(ENOENT).message)
             #expect(try Fixtures.entryIsAbsent(at: f.root.sudoersFile.path(percentEncoded: false)))
         }
@@ -477,6 +489,55 @@ struct SetupTests {
         }
     }
 
+    @Test func rcFailureWithCompletedPurge() async throws {
+        try await SetupFixture.run { f in
+            let held = try await f.holding("uninstall")
+            let rcFailure = try f.writableRC(".zshrc")
+            try f.root.withUserState(of: f.owner, create: true) {
+                try AnchoredFileIO.writeOwnedRegularFileAtomically(AppConfig.initialFileContents, in: $0, name: StateRoot.configName, owner: f.root.systemOwner)
+            }
+            let failure = #expect(throws: UninstallFailure.self) { try f.uninstall(held, purge: true) }
+            #expect(failure?.completed.last?.text == "Removed state directory at \(directoryPath(f.user)).")
+            #expect(failure?.message.text == rcFailure)
+            #expect(try Fixtures.entryIsAbsent(at: directoryPath(f.user)))
+        }
+    }
+
+    @Test func executableRemovalStopsBeforePurge() async throws {
+        try await SetupFixture.run { f in
+            try f.signedBundle()
+            let held = try await f.holding()
+            try f.install(held)
+            let config = f.user.appending(path: StateRoot.configName), saved = try Data(contentsOf: config)
+            let rcFailure = try f.writableRC(".zshrc")
+            try FileManager.default.removeItem(at: f.root.executable)
+            try f.write(Data("one".utf8), at: f.root.executable.appending(path: "one", directoryHint: .notDirectory))
+            let failure = #expect(throws: UninstallFailure.self) { try f.uninstall(held, purge: true) }
+            let rcLines = [".bashrc", ".profile"].map {
+                "Removed shell shortcuts from \(f.home.appending(path: $0, directoryHint: .notDirectory).path(percentEncoded: false))."
+            }
+            #expect(failure?.completed.map(\.text) == ["Removed sudoers rule at \(f.root.sudoersFile.path(percentEncoded: false))."] + rcLines)
+            #expect(failure?.message.text == "\(rcFailure); \(SystemFailure(EPERM).message.text)")
+            #expect(try Fixtures.entryIsAbsent(at: f.files[5].path(percentEncoded: false)))
+            #expect(try !Fixtures.entryIsAbsent(at: directoryPath(f.user)))
+            #expect(try Data(contentsOf: config) == saved)
+        }
+    }
+
+    @Test func partialShellRemoval() async throws {
+        try await SetupFixture.run { f in
+            let held = try await f.holding("uninstall")
+            let zsh = f.home.appending(path: ".zshrc", directoryHint: .notDirectory)
+            try f.write(Data("# >>> cwru-ovpn >>>\nold\n# <<< cwru-ovpn <<<\n".utf8), at: zsh)
+            let rcFailure = try f.writableRC(".bashrc")
+            let failure = #expect(throws: UninstallFailure.self) { try f.uninstall(held) }
+            #expect(failure?.completed.map(\.text) == ["No sudoers rule found at \(f.root.sudoersFile.path(percentEncoded: false)).",
+                                                       "Removed shell shortcuts from \(zsh.path(percentEncoded: false)).",
+                                                       "Left \(directoryPath(f.user)) in place. Delete it to remove profiles, configs, and logs."])
+            #expect(failure?.message.text == rcFailure)
+        }
+    }
+
     @Test func purgeByName() async throws {
         try await SetupFixture.run { f in
             let held = try await f.holding("uninstall")
@@ -491,7 +552,7 @@ struct SetupTests {
             }
             try populate()
             #expect(try f.uninstall(held, purge: true).contains { $0.hasPrefix("Removed state directory at ") })
-            #expect(try Fixtures.entryIsAbsent(at: Setup.directoryPath(f.user)))
+            #expect(try Fixtures.entryIsAbsent(at: directoryPath(f.user)))
             #expect(try !f.uninstall(held, purge: true).joined().contains("Removed state directory at "))
             try populate()
             let canonical = ".config.json.AAAAAAAA-1111-4222-8333-123456789ABC.tmp"
@@ -517,11 +578,10 @@ struct SetupTests {
             for name in names { #expect(try Fixtures.entryIsAbsent(at: f.user.appending(path: name).path(percentEncoded: false))) }
             let child = f.user.appending(path: "profile.ovpn/note")
             try f.write(kept, at: child)
-            do { _ = try f.uninstall(held, purge: true); Issue.record("Purge accepted a failed unlink") }
-            catch let error as InstallFailure {
-                #expect(error.message.text.contains("profile.ovpn"))
-                #expect(error.message.text.contains("because it is not empty"))
-            }
+            let failure = #expect(throws: UninstallFailure.self) { try f.uninstall(held, purge: true) }
+            let profile = f.files[0].path(percentEncoded: false)
+            #expect(failure?.message.text == "Failed to remove \(profile): \(SystemFailure(EPERM).message.text)")
+            #expect(failure?.completed.last?.text == "Left \(directoryPath(f.user)) in place because it is not empty. Uninstall removes only the files cwru-ovpn created there.")
             #expect(try Data(contentsOf: child) == kept)
         }
     }

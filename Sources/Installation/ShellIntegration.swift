@@ -37,14 +37,22 @@ package enum ShellIntegration {
         return script
     }
 
-    package static func startupFiles(for owner: Account, homeDirectory: Int32) -> [String] {
+    private static func openFailure(_ path: String, _ number: Int32) -> InstallFailure {
+        InstallFailure("Failed to open \(path: path): \(errno: number)")
+    }
+
+    package static func startupFiles(for owner: Account, homeDirectory: Int32) throws -> [String] {
         guard owner.shell.utf8.split(separator: 47).last?.elementsEqual("bash".utf8) == true else { return [".zshrc"] }
-        let login = loginFiles.first { name in
+        for name in loginFiles {
             var info = stat()
-            return fstatat(homeDirectory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 && info.st_mode & S_IFMT == S_IFREG &&
-                info.st_uid == owner.uid && info.st_mode & S_IRUSR != 0
+            guard fstatat(homeDirectory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                let code = errno
+                if code == ENOENT { continue }
+                throw openFailure(owner.home.appending(path: name, directoryHint: .notDirectory).path(percentEncoded: false), code)
+            }
+            if info.st_mode & S_IFMT == S_IFREG, info.st_uid == owner.uid, info.st_mode & S_IRUSR != 0 { return [name, ".bashrc"] }
         }
-        return [login ?? ".profile", ".bashrc"]
+        return [".profile", ".bashrc"]
     }
 
     static func home(for owner: Account, in root: StateRoot) throws -> InstallDirectory {
@@ -65,12 +73,11 @@ package enum ShellIntegration {
         guard fd >= 0 else {
             let code = errno
             if code == ENOENT { return nil }
-            throw InstallFailure("Failed to open \(path: file.path): \(errno: code)")
+            throw openFailure(file.path, code)
         }
         defer { close(fd) }
         let unsafe = InstallFailure("Refusing to update an unsafe shell configuration file: \(path: file.path)")
-        let info: stat
-        do { info = try SecureFile.regularFileInfo(fd, owner: owner) }
+        do { try SecureFile.regularFileInfo(fd, owner: owner) }
         catch {
             var rejected = stat()
             guard fstat(fd, &rejected) == 0 else { throw SystemFailure() }
@@ -79,8 +86,9 @@ package enum ShellIntegration {
             guard rejected.st_size <= limit else { throw tooLarge(file.path) }
             throw InstallFailure("Other users can write to the shell configuration file at \(path: file.path). Run chmod go-w on the file and retry.")
         }
-        guard info.st_size <= limit else { throw tooLarge(file.path) }
-        let data = try FileIO.readAll(from: fd, maximumBytes: limit)
+        let data: Data
+        do { data = try FileIO.readAll(from: fd, maximumBytes: limit) }
+        catch let failure as SystemFailure where failure.code == EFBIG { throw tooLarge(file.path) }
         guard String(validating: data, as: UTF8.self) != nil else { throw unsafe }
         return data
     }
@@ -155,22 +163,17 @@ package enum ShellIntegration {
         return change
     }
 
-    package static func remove(for owner: Account, in root: StateRoot) throws -> [URL] {
-        try remove(in: home(for: owner, in: root), owner: FileOwner(uid: owner.uid, gid: owner.gid))
-    }
-
-    static func remove(in directory: InstallDirectory, owner: FileOwner) throws -> [URL] {
+    static func remove(in directory: InstallDirectory, owner: FileOwner) -> (changed: [URL], failures: [Message]) {
         var updated = [URL](), failures = [Message]()
         for name in candidates {
             let file = directory.file(name)
             do {
                 if let change = try edit(file, original: snapshot(file, owner: owner), helper: nil, owner: owner) {
-                    try change.release()
                     updated.append(directory.url.appending(path: name, directoryHint: .notDirectory))
+                    try change.release()
                 }
             } catch { failures.append("\(path: file.path): \(Message(error))") }
         }
-        if let first = failures.first { throw InstallFailure(combined(first, failures.dropFirst())) }
-        return updated
+        return (updated, failures)
     }
 }

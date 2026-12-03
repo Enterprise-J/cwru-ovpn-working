@@ -14,7 +14,7 @@ package struct Account: Sendable, Equatable {
     }
 }
 
-func directoryPath(_ url: URL) -> String {
+package func directoryPath(_ url: URL) -> String {
     var bytes = url.path(percentEncoded: false).utf8[...]
     while bytes.count > 1, bytes.last == 0x2F {
         bytes = bytes.dropLast()

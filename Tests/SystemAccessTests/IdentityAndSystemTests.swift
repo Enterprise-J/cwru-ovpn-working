@@ -38,6 +38,13 @@ struct IdentityAndSystemTests {
         }
     }
 
+    @Test func directoryURLBytes() {
+        for (input, expected) in [("/", "/"), ("///", "/"), ("/a", "/a"), ("/a/", "/a"), ("/a///", "/a"), ("/a b/%20c/", "/a b/%20c")] {
+            let url = URL(filePath: input, directoryHint: .isDirectory)
+            #expect(directoryPath(url).utf8.elementsEqual(expected.utf8))
+        }
+    }
+
     @Test func expandHome() {
         for (path, userResult, rootResult) in [
             ("~", "/Users/x", "/"), ("~/", "/Users/x/", "/"), ("~/a", "/Users/x/a", "/a"),

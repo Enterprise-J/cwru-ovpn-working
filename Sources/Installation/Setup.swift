@@ -27,6 +27,11 @@ package struct InstallationGuard {
     }
 }
 
+package struct UninstallFailure: MessageError {
+    package let completed: [Message]
+    package let message: Message
+}
+
 private struct BundleLayout {
     let helper: URL, app: URL, contents: URL, signature: URL, bin: URL
     init(_ root: StateRoot) {
@@ -144,6 +149,7 @@ package enum Setup {
             entry(.helper, shell, Data(ShellIntegration.helperScript(executable: executable.path).utf8), identity, state),
             entry(.sudoers, sudoers, Data((rules + "\n").utf8), system, sudoers.directory)
         ]
+        var shortcuts = [Message]()
         try InstallTransaction.run(entries: entries) { path in
             let result = try runner.run("/usr/sbin/visudo", ["-c", "-f", path], allowNonZero: true, until: clock.now + .seconds(30))
             guard result.termination == .exited(0) else { throw InstallFailure("Generated sudoers rules failed validation.") }
@@ -151,23 +157,18 @@ package enum Setup {
             try BundleVerifier.verify(root.application)
         } editShell: { changes in
             let home = try ShellIntegration.home(for: owner, in: root)
-            for name in ShellIntegration.startupFiles(for: owner, homeDirectory: home.fd) {
+            for name in try ShellIntegration.startupFiles(for: owner, homeDirectory: home.fd) {
                 let file = home.file(name)
                 if let change = try ShellIntegration.edit(file, original: ShellIntegration.snapshot(file, owner: identity), helper: shell.path, owner: identity) {
                     changes.append(change)
+                    shortcuts.append("Installed cwru-ovpn shell shortcuts in \(path: file.path).")
                 }
             }
         }
         let approval: Message = approved == nil
             ? "No OpenVPN profile is approved yet. Run sudo \"\(path: executable.path)\" setup --profile /path/to/profile.ovpn before connecting."
             : "Approved OpenVPN profile at \(path: entries[0].destination.path)."
-        return ["Installed \(AppIdentity.displayName) at \(path: directoryPath(root.application)).", approval]
-    }
-
-    static func directoryPath(_ directory: URL) -> String {
-        var bytes = directory.path(percentEncoded: false).utf8[...]
-        while bytes.count > 1, bytes.last == 47 { bytes = bytes.dropLast() }
-        return String(decoding: bytes, as: UTF8.self)
+        return ["Installed \(AppIdentity.displayName) at \(path: directoryPath(root.application)).", approval] + shortcuts
     }
 
     private static func removeDirectory(_ url: URL, in parent: InstallDirectory?, label: StaticString, purge: Bool = false) throws -> Message? {
@@ -241,58 +242,67 @@ package enum Setup {
             guard let dir else { return false }
             return try AnchoredFileIO.removeFileIfPresent(in: dir.fd, name: name)
         }
-        let sudoPath = root.sudoersFile.path(percentEncoded: false)
-        lines.append(try remove(root.sudoersFile.lastPathComponent, in: sudoDir)
-                     ? "Removed sudoers rule at \(path: sudoPath)." : "No sudoers rule found at \(path: sudoPath).")
-        var removed = try resolvers.remove([])
-        let scan = resolvers.scan()
-        if let failure = scan.failure { throw InstallFailure(failure) }
-        removed += try resolvers.remove(scan.managed.keys.sorted())
-        for name in removed {
-            lines.append("Removed resolver file at \(path: root.resolverDirectory.appending(path: name).path(percentEncoded: false)).")
-        }
-        if !removed.isEmpty { try system.flushDNS() }
-        let known = Set(CampusNetworkPolicy.fixedResolverDomains + CampusNetworkPolicy.bootstrapDomains)
-        for name in scan.independent.keys.sorted() where known.contains(name) {
-            lines.append("Left unmanaged resolver file at \(path: root.resolverDirectory.appending(path: name).path(percentEncoded: false)).")
-        }
-        collect {
-            for rc in try ShellIntegration.remove(in: homeCheck.get(), owner: identity) { lines.append("Removed shell shortcuts from \(path: rc.path(percentEncoded: false)).") }
-        }
-        collect { _ = try remove(StateRoot.shellHelperName, in: user.get()) }
-        if try remove(root.approvedProfileDigest.lastPathComponent, in: helper) {
-            lines.append("Removed approved-profile manifest at \(path: root.approvedProfileDigest.path(percentEncoded: false)).")
-        }
-        if try remove(AppIdentity.executableName, in: bin) { lines.append("Removed privileged binary at \(path: root.executable.path(percentEncoded: false)).") }
-        _ = try remove("Info.plist", in: contents)
-        _ = try remove("CodeResources", in: signature)
-        for (url, parent) in [(layout.bin, contents), (layout.signature, contents), (layout.contents, app), (layout.app, helper)] {
-            if let line = try removeDirectory(url, in: parent, label: "application directory") { lines.append(line) }
-        }
-        if let line = try removeDirectory(layout.helper, in: helperParent, label: "privileged helper directory") { lines.append(line) }
-        if let state {
-            let names = [StateRoot.journalName, StateRoot.launchSocketName, StateRoot.controlSocketName] + LaunchdJob.allCases.map { $0.rawValue + ".plist" }
-            for name in names { _ = try remove(name, in: state) }
-            if let line = try removeDirectory(root.stateDirectory, in: stateParent, label: "privileged state directory") { lines.append(line) }
-        }
-        var purgeLine: Message?
-        if purge {
-            if case .success(let dir?) = user {
-                func unlinkName(_ name: String) {
-                    let file = dir.file(name)
-                    do { try file.remove() } catch { errors.append("Failed to remove \(path: file.path): \(Message(error))") }
+        do {
+            let sudoPath = root.sudoersFile.path(percentEncoded: false)
+            lines.append(try remove(root.sudoersFile.lastPathComponent, in: sudoDir)
+                         ? "Removed sudoers rule at \(path: sudoPath)." : "No sudoers rule found at \(path: sudoPath).")
+            func removeResolvers(_ names: [String]) throws -> Bool {
+                let removed = try resolvers.remove(names)
+                for name in removed {
+                    let file = root.resolverDirectory.appending(path: name, directoryHint: .notDirectory)
+                    lines.append("Removed resolver file at \(path: file.path(percentEncoded: false)).")
                 }
-                collect {
-                    for name in try AnchoredFileIO.names(in: dir.fd, maximumEntries: 1024) where isPurgeStage(name) { unlinkName(name) }
-                }
-                for name in purgeNames { unlinkName(name) }
-                collect { purgeLine = try removeDirectory(userURL, in: home, label: "state directory", purge: true) }
+                return !removed.isEmpty
             }
-        } else {
-            lines.append("Left \(path: directoryPath(userURL)) in place. Delete it to remove profiles, configs, and logs.")
-        }
-        if let purgeLine { lines.append(purgeLine) }
-        if let first = errors.first { throw InstallFailure(combined(first, errors.dropFirst() + [purgeLine].compactMap { $0 })) }
+            let recovered = try removeResolvers([])
+            let scan = resolvers.scan()
+            if let failure = scan.failure { throw InstallFailure(failure) }
+            let removed = try removeResolvers(scan.managed.keys.sorted())
+            let known = Set(CampusNetworkPolicy.fixedResolverDomains + CampusNetworkPolicy.bootstrapDomains)
+            for name in scan.independent.keys.sorted() where known.contains(name) {
+                lines.append("Left unmanaged resolver file at \(path: root.resolverDirectory.appending(path: name).path(percentEncoded: false)).")
+            }
+            if recovered || removed { try system.flushDNS() }
+            collect {
+                let rc = ShellIntegration.remove(in: try homeCheck.get(), owner: identity)
+                for file in rc.changed { lines.append("Removed shell shortcuts from \(path: file.path(percentEncoded: false)).") }
+                errors.append(contentsOf: rc.failures)
+            }
+            collect { _ = try remove(StateRoot.shellHelperName, in: user.get()) }
+            if try remove(root.approvedProfileDigest.lastPathComponent, in: helper) {
+                lines.append("Removed approved-profile manifest at \(path: root.approvedProfileDigest.path(percentEncoded: false)).")
+            }
+            if try remove(AppIdentity.executableName, in: bin) { lines.append("Removed privileged binary at \(path: root.executable.path(percentEncoded: false)).") }
+            _ = try remove("Info.plist", in: contents)
+            _ = try remove("CodeResources", in: signature)
+            for (url, parent) in [(layout.bin, contents), (layout.signature, contents), (layout.contents, app), (layout.app, helper)] {
+                if let line = try removeDirectory(url, in: parent, label: "application directory") { lines.append(line) }
+            }
+            if let line = try removeDirectory(layout.helper, in: helperParent, label: "privileged helper directory") { lines.append(line) }
+            if let state {
+                let names = [StateRoot.journalName, StateRoot.launchSocketName, StateRoot.controlSocketName] + LaunchdJob.allCases.map { $0.rawValue + ".plist" }
+                for name in names { _ = try remove(name, in: state) }
+                if let line = try removeDirectory(root.stateDirectory, in: stateParent, label: "privileged state directory") { lines.append(line) }
+            }
+            if purge {
+                if case .success(let dir?) = user {
+                    func unlinkName(_ name: String) {
+                        let file = dir.file(name)
+                        do { try file.remove() } catch { errors.append("Failed to remove \(path: file.path): \(Message(error))") }
+                    }
+                    collect {
+                        for name in try AnchoredFileIO.names(in: dir.fd, maximumEntries: 1024) where isPurgeStage(name) { unlinkName(name) }
+                    }
+                    for name in purgeNames { unlinkName(name) }
+                    collect {
+                        if let line = try removeDirectory(userURL, in: home, label: "state directory", purge: true) { lines.append(line) }
+                    }
+                }
+            } else {
+                lines.append("Left \(path: directoryPath(userURL)) in place. Delete it to remove profiles, configs, and logs.")
+            }
+        } catch { errors.append(Message(error)) }
+        if let first = errors.first { throw UninstallFailure(completed: lines, message: combined(first, errors.dropFirst())) }
         return lines
     }
 }

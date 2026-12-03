@@ -31,18 +31,30 @@ struct ShellIntegrationTests {
     @Test func loginSelection() throws {
         try Fixtures.withRoot { root, owner in
             let home = try ShellIntegration.home(for: owner, in: root)
-            func choices(_ shell: String) -> [String] {
-                ShellIntegration.startupFiles(for: Account(uid: owner.uid, gid: owner.gid, name: owner.name, home: owner.home, shell: shell), homeDirectory: home.fd)
+            func choices(_ shell: String, uid: uid_t = owner.uid, descriptor: Int32 = home.fd) throws -> [String] {
+                let account = Account(uid: uid, gid: owner.gid, name: owner.name, home: home.url, shell: shell)
+                return try ShellIntegration.startupFiles(for: account, homeDirectory: descriptor)
             }
-            #expect(choices("/bin/zsh") == [".zshrc"])
-            #expect(choices("/bin/baſh") == [".zshrc"])
-            #expect(choices("/bin/bash") == [".profile", ".bashrc"])
+            #expect(try choices("/bin/zsh") == [".zshrc"])
+            #expect(try choices("/bin/baſh") == [".zshrc"])
+            #expect(try choices("/bin/bash") == [".profile", ".bashrc"])
             for name in [".bash_login", ".bash_profile"] {
                 try Data().write(to: home.url.appending(path: name))
-                #expect(choices("/bin/bash") == [name, ".bashrc"])
+                #expect(try choices("/bin/bash") == [name, ".bashrc"])
             }
-            #expect(chmod(home.file(".bash_profile").path, 0) == 0)
-            #expect(choices("/bin/bash") == [".bash_login", ".bashrc"])
+            #expect(try choices("/bin/bash", uid: owner.uid + 1) == [".profile", ".bashrc"])
+            let profile = home.file(".bash_profile"), login = home.file(".bash_login")
+            try #require(chmod(profile.path, 0) == 0)
+            #expect(try choices("/bin/bash") == [".bash_login", ".bashrc"])
+            try profile.remove()
+            try #require(symlink(login.path, profile.path) == 0)
+            #expect(try choices("/bin/bash") == [".bash_login", ".bashrc"])
+            let file = open(login.path, O_RDONLY | O_CLOEXEC)
+            try #require(file >= 0)
+            defer { close(file) }
+            let failure = #expect(throws: InstallFailure.self) { try choices("/bin/bash", descriptor: file) }
+            #expect(failure?.message.text == "Failed to open \(profile.path): \(SystemFailure(ENOTDIR).message.text)")
+            #expect(try choices("/bin/zsh", descriptor: file) == [".zshrc"])
         }
     }
 
@@ -78,11 +90,12 @@ struct ShellIntegrationTests {
             var retained: UInt8 = 0
             #expect(getxattr(name.path, key, &retained, 1, 0, 0) == 1 && retained == attribute)
             #expect(try name.read(owner: id, mode: 0o640, limit: 1024) == Data("é\r\n".utf8) + Data("# >>> cwru-ovpn >>>\r\n. '/home/it'\"'\"'s mine'\r\n# <<< cwru-ovpn <<<\r\nend".utf8))
-            #expect(try ShellIntegration.remove(for: owner, in: root) == [url])
+            let removal = ShellIntegration.remove(in: home, owner: id)
+            #expect(removal.changed == [url] && removal.failures.isEmpty)
             #expect(try Data(contentsOf: url) == Data("é\r\n".utf8) + Data("end".utf8))
             try name.remove()
             _ = try edit(nil).undo()
-            #expect(try FileManager.default.contentsOfDirectory(atPath: home.url.path(percentEncoded: false)).isEmpty)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(home.url)).isEmpty)
         }
     }
 
@@ -98,7 +111,7 @@ struct ShellIntegrationTests {
             #expect(collision?.message.text == "The shell configuration changed while it was being updated: \(file.path)")
             #expect(try Data(contentsOf: url) == changed)
             #expect(lstat(file.path, &after) == 0 && after.st_ino == occupant.st_ino)
-            #expect(try FileManager.default.contentsOfDirectory(atPath: home.url.path(percentEncoded: false)) == [file.name])
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(home.url)) == [file.name])
             #expect(throws: InstallFailure.self) { try ShellIntegration.edit(file, original: old, helper: "/tool", owner: id) }
             #expect(try Data(contentsOf: url) == changed)
             try file.remove()
@@ -136,6 +149,7 @@ struct ShellIntegrationTests {
             let fits = Data(large.dropLast())
             try fits.write(to: url)
             let input = try ShellIntegration.snapshot(file, owner: id)
+            #expect(input == fits)
             let tooLong = #expect(throws: InstallFailure.self) { try ShellIntegration.edit(file, original: input, helper: "/tool", owner: id) }
             #expect(tooLong?.message.text == "Refusing to write \(file.path): content exceeds 1048576 bytes.")
             #expect(try Data(contentsOf: url) == fits)
@@ -149,7 +163,8 @@ struct ShellIntegrationTests {
             try plain.write(to: url)
             var before = stat(), after = stat()
             try #require(lstat(file.path, &before) == 0)
-            #expect(try ShellIntegration.remove(for: owner, in: root).isEmpty)
+            let untouched = ShellIntegration.remove(in: home, owner: root.systemOwner)
+            #expect(untouched.changed.isEmpty && untouched.failures.isEmpty)
             #expect(try Data(contentsOf: url) == plain)
             #expect(lstat(file.path, &after) == 0 && after.st_ino == before.st_ino)
             let invalid = Data([0xff])
@@ -160,8 +175,12 @@ struct ShellIntegrationTests {
             #expect(try Data(contentsOf: url) == invalid)
             #expect(lstat(file.path, &after) == 0 && after.st_ino == before.st_ino)
             try Data(ShellIntegration.startMarker.utf8).write(to: url)
-            let malformed = #expect(throws: InstallFailure.self) { try ShellIntegration.remove(for: owner, in: root) }
-            #expect(malformed?.message.text == "\(file.path): The shell configuration contains malformed cwru-ovpn markers: orphan start marker")
+            let block = home.url.appending(path: ".zshrc", directoryHint: .notDirectory)
+            try Data("keep\n# >>> cwru-ovpn >>>\nold\n# <<< cwru-ovpn <<<\n".utf8).write(to: block)
+            let removal = ShellIntegration.remove(in: home, owner: root.systemOwner)
+            #expect(removal.changed == [block])
+            #expect(try Data(contentsOf: block) == Data("keep\n".utf8))
+            #expect(removal.failures.map(\.text) == ["\(file.path): The shell configuration contains malformed cwru-ovpn markers: orphan start marker"])
         }
     }
 
