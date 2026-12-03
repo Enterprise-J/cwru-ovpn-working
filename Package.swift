@@ -110,6 +110,8 @@ let package = Package(
                 linkerSettings: libraries),
         .executableTarget(name: "BridgeChecks", dependencies: ["COpenVPN3"], path: "Tests/BridgeChecks",
                           cxxSettings: bridgeFlags + [.headerSearchPath("../../Sources/COpenVPNBridge/include")], linkerSettings: libraries),
+        .target(name: "Installation", dependencies: ["Model", "SystemAccess", "Networking", "Tunnel"], swiftSettings: [.swiftLanguageMode(.v6)]),
+        .testTarget(name: "InstallationTests", dependencies: ["Installation", "Model", "SystemAccess", "Networking", "TestSupport"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "Tunnel", dependencies: ["Model", "COpenVPNBridge"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .testTarget(name: "TunnelTests", dependencies: ["Tunnel", "TestSupport", "Model", "Networking", "SystemAccess", "COpenVPNBridge"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "Model", swiftSettings: [.swiftLanguageMode(.v6)]),

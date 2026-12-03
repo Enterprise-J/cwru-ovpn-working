@@ -1,0 +1,165 @@
+import Darwin
+import Foundation
+import Model
+import SystemAccess
+
+package enum ShellIntegration {
+    package static let startMarker = "# >>> cwru-ovpn >>>", endMarker = "# <<< cwru-ovpn <<<"
+    static let loginFiles = [".bash_profile", ".bash_login", ".profile"]
+    static let candidates = [".zshrc", ".bashrc"] + loginFiles
+    private static let limit = 1024 * 1024
+
+    package static func helperScript(executable: String) -> String {
+        var script = #"""
+        CWRU_OVPN_BIN="\#(executable)"
+
+        for _cwru_ovpn_name in ovpn ovpnd ovpnfull ovpnsplit ovpnstatus; do
+          unalias "$_cwru_ovpn_name" 2>/dev/null || true
+          unset -f "$_cwru_ovpn_name" 2>/dev/null || true
+        done
+        unset _cwru_ovpn_name
+
+        _cwru_ovpn_reject_arguments() {
+          [ "$#" -le 1 ] && return 0
+          printf '%s\n' "$1 takes no arguments. Unexpected argument: '$2'." >&2
+          if [ "$1" = ovpnd ]; then
+            printf '%s\n' "Use sudo \"$CWRU_OVPN_BIN\" disconnect --force to retry cleanup of a stale session." >&2
+          fi
+          return 2
+        }
+
+        """#
+        for (name, command) in [("ovpn", "connect"), ("ovpnfull", "connect --mode full"), ("ovpnsplit", "connect --mode split"),
+                                ("ovpnd", "disconnect"), ("ovpnstatus", "status")] {
+            script += "\n\(name)() {\n  _cwru_ovpn_reject_arguments \(name) \"$@\" || return\n  "
+            script += (name == "ovpnstatus" ? "" : "sudo ") + "\"$CWRU_OVPN_BIN\" \(command)\n}\n"
+        }
+        return script
+    }
+
+    package static func startupFiles(for owner: Account, homeDirectory: Int32) -> [String] {
+        guard owner.shell.utf8.split(separator: 47).last?.elementsEqual("bash".utf8) == true else { return [".zshrc"] }
+        let login = loginFiles.first { name in
+            var info = stat()
+            return fstatat(homeDirectory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 && info.st_mode & S_IFMT == S_IFREG &&
+                info.st_uid == owner.uid && info.st_mode & S_IRUSR != 0
+        }
+        return [login ?? ".profile", ".bashrc"]
+    }
+
+    static func home(for owner: Account, in root: StateRoot) throws -> InstallDirectory {
+        let url = root.home(of: owner)
+        return try AnchoredFileIO.withAncestor(at: url.deletingLastPathComponent(), systemOwner: root.systemOwner) { parent in
+            try AnchoredFileIO.withExistingDirectory(in: parent, name: url.lastPathComponent, owner: FileOwner(uid: owner.uid, gid: owner.gid)) {
+                try InstallDirectory($0, at: url)
+            }
+        }
+    }
+
+    private static func tooLarge(_ path: String) -> InstallFailure {
+        InstallFailure("\(path: path) is larger than 1 MiB and was not changed.")
+    }
+
+    static func snapshot(_ file: InstallName, owner: FileOwner) throws -> Data? {
+        try ifPresent {
+            let fd = openat(file.directory.fd, file.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { throw SystemFailure() }
+            defer { close(fd) }
+            let info: stat
+            do { info = try SecureFile.regularFileInfo(fd, owner: owner) }
+            catch {
+                var rejected = stat()
+                if fstat(fd, &rejected) == 0, rejected.st_mode & S_IFMT == S_IFREG, rejected.st_mode & 0o022 != 0 {
+                    throw InstallFailure("Other users can write to the shell configuration file at \(path: file.path). Run chmod go-w on the file and retry.")
+                }
+                throw InstallFailure("Refusing to update an unsafe shell configuration file: \(path: file.path)")
+            }
+            guard info.st_size <= limit else { throw tooLarge(file.path) }
+            return try FileIO.readAll(from: fd, maximumBytes: limit)
+        }
+    }
+
+    private static func render(_ original: Data, helper: String?) throws -> Data? {
+        var start: Int?, finish: Int?, firstLine = true, ending = "\n"
+        var pos = original.startIndex
+        while pos < original.endIndex {
+            let lf = original[pos...].firstIndex(of: 10) ?? original.endIndex
+            var line = original[pos..<lf]
+            if line.last == 13 {
+                line = line.dropLast()
+                if firstLine && lf != original.endIndex { ending = "\r\n" }
+            }
+            let next = lf == original.endIndex ? lf : lf + 1
+            if line.elementsEqual(startMarker.utf8) {
+                guard start == nil else { throw InstallFailure("The shell configuration contains malformed cwru-ovpn markers: duplicate start marker") }
+                start = pos
+            } else if line.elementsEqual(endMarker.utf8) {
+                guard start != nil, finish == nil else { throw InstallFailure("The shell configuration contains malformed cwru-ovpn markers: orphan end marker") }
+                finish = next
+            }
+            firstLine = false
+            pos = next
+        }
+        guard start == nil || finish != nil else { throw InstallFailure("The shell configuration contains malformed cwru-ovpn markers: orphan start marker") }
+        guard helper != nil || start != nil else { return nil }
+        var replacement = Data()
+        if let helper {
+            if start == nil, !original.isEmpty, original.last != 10 { replacement.append(contentsOf: ending.utf8) }
+            let quoted = helper.utf8.split(separator: 39, omittingEmptySubsequences: false)
+                .map { String(decoding: $0, as: UTF8.self) }.joined(separator: "'\"'\"'")
+            replacement.append(contentsOf: [startMarker, ". '\(quoted)'", endMarker, ""].joined(separator: ending).utf8)
+        }
+        var result = original
+        result.replaceSubrange((start ?? original.endIndex)..<(finish ?? original.endIndex), with: replacement)
+        return result
+    }
+
+    static func edit(_ file: InstallName, original: Data?, helper: String?, owner: FileOwner) throws -> InstallChange? {
+        guard let data = try render(original ?? Data(), helper: helper) else { return nil }
+        guard data.count <= limit else { throw tooLarge(file.path) }
+        let dir = file.directory
+        let stage: InstallName
+        if original != nil {
+            stage = dir.file(try AnchoredFileIO.stageReplacement(data, in: dir.fd, of: file.name, owner: owner))
+        } else {
+            stage = dir.file(try AnchoredFileIO.stageFile(data, in: dir.fd, for: file.name, owner: owner, mode: 0o644))
+        }
+        do { try stage.move(to: file, exchange: original != nil) }
+        catch {
+            do { try stage.discard() } catch let cleanup { throw EditFailure(cause: Message(error), undo: nil, cleanup: Message(cleanup)) }
+            throw error
+        }
+        guard let original else { return InstallChange(destination: file, kind: .created) }
+        let change = InstallChange(destination: file, kind: .exchanged(stage))
+        do {
+            guard try stage.read(owner: owner, mode: nil, limit: limit) == original else {
+                throw InstallFailure("The shell configuration changed while it was being updated: \(path: file.path)")
+            }
+        } catch {
+            let edited: InstallName?
+            do { edited = try change.undo() }
+            catch let undo { throw EditFailure(cause: Message(error), undo: Message(undo), cleanup: nil) }
+            do { try edited?.discard() }
+            catch let cleanup { throw EditFailure(cause: Message(error), undo: nil, cleanup: Message(cleanup)) }
+            throw error
+        }
+        return change
+    }
+
+    package static func remove(for owner: Account, in root: StateRoot) throws -> [URL] {
+        guard let directory = try ifPresent({ try home(for: owner, in: root) }) else { return [] }
+        let identity = FileOwner(uid: owner.uid, gid: owner.gid)
+        var updated = [URL](), failures = [Message]()
+        for name in candidates {
+            let file = directory.file(name)
+            do {
+                if let change = try edit(file, original: snapshot(file, owner: identity), helper: nil, owner: identity) {
+                    try change.release()
+                    updated.append(directory.url.appending(path: name, directoryHint: .notDirectory))
+                }
+            } catch { failures.append(Message(error)) }
+        }
+        if !failures.isEmpty { throw InstallFailure(combined(failures)) }
+        return updated
+    }
+}
