@@ -14,8 +14,9 @@ struct ShellIntegrationTests {
             let bin = recorder.path(percentEncoded: false)
             let recorderScript = #"""
             #!/bin/sh
-            printf 'exec %s\n' "$#"
-            for a in "$@"; do printf '<%s>\n' "$a"; done
+            printf 'exec %s\n' "$#" >&3
+            for a in "$@"; do printf '<%s>\n' "$a" >&3; done
+            printf 'out exec\n'
 
             """#
             try Fixtures.write(Data(recorderScript.utf8), to: recorder)
@@ -29,11 +30,14 @@ struct ShellIntegrationTests {
             try #require(chmod(rc.path, 0o600) == 0)
             try ShellIntegration.edit(rc, original: original, helper: helper.path(percentEncoded: false), owner: root.systemOwner).release()
             let body = #"""
-            . "$1"
+            exec 3>&1
             sudo() {
-              printf 'sudo %s\n' "$#"
-              for a in "$@"; do printf '<%s>\n' "$a"; done
+              printf 'sudo %s\n' "$#" >&3
+              for a in "$@"; do printf '<%s>\n' "$a" >&3; done
+              printf 'out sudo\n'
             }
+            . "$1"
+            printf 'sourced %s\n' "$?"
             for f in ovpn ovpnfull ovpnsplit ovpnd ovpnstatus; do
               "$f"
               printf 'status %s %s\n' "$f" "$?"
@@ -49,28 +53,34 @@ struct ShellIntegrationTests {
 
             """#
             let expected = """
+            sourced 0
             sudo 2
             <\(bin)>
             <connect>
+            out sudo
             status ovpn 0
             sudo 4
             <\(bin)>
             <connect>
             <--mode>
             <full>
+            out sudo
             status ovpnfull 0
             sudo 4
             <\(bin)>
             <connect>
             <--mode>
             <split>
+            out sudo
             status ovpnsplit 0
             sudo 2
             <\(bin)>
             <disconnect>
+            out sudo
             status ovpnd 0
             exec 1
             <status>
+            out exec
             status ovpnstatus 0
             status ovpn 2
             status ovpnfull 2
