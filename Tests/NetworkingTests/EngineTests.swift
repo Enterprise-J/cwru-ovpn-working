@@ -109,13 +109,13 @@ struct EngineTests {
             let url = f.root.stateDirectory.appending(path: StateRoot.journalName)
             let old = try Data(contentsOf: url)
             try FileManager.default.removeItem(at: url)
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            try Fixtures.makeDirectory(url)
             f.system.record()
             guard case .refused = await f.engine.protectTransport("8.8.8.8") else { Issue.record("Added route after failed claim write"); return }
             guard case .failed = await f.engine.enforce(.split, tunnel: f.tunnel, signInPending: false) else { Issue.record("Enforced after failed claim write"); return }
             #expect(!f.system.log.contains { if case .add = $0.operation { true } else { false } })
             try FileManager.default.removeItem(at: url)
-            try old.write(to: url)
+            try Fixtures.write(old, to: url)
             #expect(chmod(url.path(percentEncoded: false), 0o600) == 0)
             #expect(try await f.enforce(.split).transportAddresses.isEmpty)
             #expect(try f.journal.transportRoutes.isEmpty)
@@ -484,7 +484,7 @@ extension EngineTests {
                 let url = f.root.stateDirectory.appending(path: StateRoot.journalName)
                 @Sendable func obstruct() throws {
                     try FileManager.default.moveItem(at: url, to: url.deletingLastPathComponent().appending(path: "saved"))
-                    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+                    try Fixtures.makeDirectory(url)
                 }
                 if phase == "F7" {
                     f.system.record { point in
@@ -648,7 +648,7 @@ extension EngineTests {
             let files = ResolverDirectory(root: f.root), name = "openvpn.com"
             _ = try files.install([name], nameServers: ["::1"])
             let domain = f.root.resolverDirectory.appending(path: name)
-            try Data("nameserver 192.168.2.1".utf8).write(to: domain)
+            try Fixtures.write(Data("nameserver 192.168.2.1".utf8), to: domain)
             f.system.record { point in if point.operation == .flush { throw SystemFailure(EIO) } }
             do { try await f.engine.installBootstrapResolvers(["::1"]); Issue.record("Independent resolver replaced") }
             catch let e as NetworkFailure { #expect(e.message != SystemFailure(EIO).message) }
@@ -673,7 +673,7 @@ extension EngineTests {
                 let old = try f.journal
                 let url = f.root.stateDirectory.appending(path: StateRoot.journalName)
                 try FileManager.default.removeItem(at: url)
-                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+                try Fixtures.makeDirectory(url)
                 guard case .refused = await f.engine.protectTransport(other) else { Issue.record("Missing claim accepted"); return }
                 try FileManager.default.removeItem(at: url)
                 var disk = old
@@ -700,7 +700,7 @@ extension EngineTests {
     @Test func staleResolverSpelling() async throws {
         try await withNetwork { f in
             let files = ResolverDirectory(root: f.root), name = "Case.Edu"
-            try FileManager.default.createDirectory(at: f.root.resolverDirectory, withIntermediateDirectories: false)
+            try Fixtures.makeDirectory(f.root.resolverDirectory)
             for stale in [name, "OpenVPN.Com"] {
                 try writeResolverFixture(files.contents(domain: stale, nameServers: ["::1"]), to: f.root.resolverDirectory.appending(path: stale))
             }
@@ -767,7 +767,7 @@ extension EngineTests {
             _ = try await f.enforce(.full)
             let url = f.root.stateDirectory.appending(path: StateRoot.journalName)
             try FileManager.default.removeItem(at: url)
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            try Fixtures.makeDirectory(url)
             guard case .refused = await f.engine.protectTransport("8.8.8.8") else { Issue.record("Obstructed claim succeeded"); return }
             #expect(await f.engine.withdrawDNS() == nil)
             #expect(f.system.snapshot.configs["service-A"]?[.dns] == before.configs["service-A"]?[.dns])

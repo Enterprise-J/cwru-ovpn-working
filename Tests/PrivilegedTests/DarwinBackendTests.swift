@@ -184,8 +184,7 @@ import Testing
         let result: Result<T, any Error>
         do { result = .success(try await operation()) }
         catch { result = .failure(error) }
-        try cleanup()
-        return try result.get()
+        return try FileIO.withCleanup({ try result.get() }, cleanup: cleanup)
     }
 
     private func observed(_ change: NetworkChange, on stream: AsyncStream<NetworkChange>, until deadline: ContinuousClock.Instant) async throws {

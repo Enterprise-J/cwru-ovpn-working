@@ -40,7 +40,7 @@ struct AnchoredFileTests {
         }
         try Fixtures.withRoot { root, account in
             let base = root.home(of: account), parent = base.appending(path: "a"), child = parent.appending(path: "\u{0301}b")
-            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+            try Fixtures.makeDirectory(child)
             func walk() throws { try AnchoredFileIO.withAncestor(at: child, systemOwner: root.systemOwner) { _ in } }
             for directory in [parent, child] {
                 let path = directoryPath(directory)
@@ -56,7 +56,7 @@ struct AnchoredFileTests {
                 #expect(throws: SystemFailure.self) { try walk() }
                 try FileIO.checked(unlink(path))
                 let file = base.appending(path: "file")
-                try Data().write(to: file)
+                try Fixtures.write(Data(), to: file)
                 try FileIO.checked(link(file.path(percentEncoded: false), path))
                 #expect(throws: SystemFailure.self) { try walk() }
                 try FileIO.checked(unlink(path))
@@ -152,7 +152,8 @@ struct AnchoredFileTests {
                         let staged = try #require(names.first { $0.hasSuffix(".tmp") })
                         try FileIO.checked(unlinkat(dir, staged, 0))
                         let other = try FileIO.checked(openat(dir, staged, O_CREAT | O_EXCL | O_WRONLY, 0o640))
-                        close(other)
+                        defer { close(other) }
+                        try FileIO.checked(fchmod(other, 0o640))
                     }
                 }
                 try AnchoredFileIO.withDirectory(in: dir, name: "folder", owner: root.systemOwner, mode: 0o700, create: true) { folder in

@@ -7,7 +7,7 @@ import Testing
 @testable import Networking
 
 func writeResolverFixture(_ data: Data, to url: URL) throws {
-    try data.write(to: url)
+    try Fixtures.write(data, to: url)
     guard chmod(url.path(percentEncoded: false), 0o644) == 0 else { throw SystemFailure() }
 }
 
@@ -51,7 +51,7 @@ struct ResolverDirectoryTests {
     @Test func unmanagedServerFields() throws {
         try Fixtures.withRoot { root, _ in
             let files = ResolverDirectory(root: root), domain = "case.edu"
-            try FileManager.default.createDirectory(at: root.resolverDirectory, withIntermediateDirectories: false)
+            try Fixtures.makeDirectory(root.resolverDirectory)
             let line = Data("nameserver 192.0.2.53".utf8)
             let cases: [(Data, [String])] = [
                 (line + Data(" \u{0301}note".utf8), ["192.0.2.53"]),
@@ -73,7 +73,7 @@ struct ResolverDirectoryTests {
             #expect(try !Fixtures.entryIsAbsent(at: path))
             guard unlink(path) == 0 else { throw SystemFailure() }
             #expect(try Fixtures.entryIsAbsent(at: path))
-            try Data().write(to: root.lockFile)
+            try Fixtures.write(Data(), to: root.lockFile)
             let child = root.lockFile.appending(path: "child")
             #expect(throws: SystemFailure(ENOTDIR)) { try Fixtures.entryIsAbsent(at: directoryPath(child)) }
         }
@@ -89,7 +89,7 @@ struct ResolverDirectoryTests {
             guard fd != -1 else { throw SystemFailure() }
             defer { close(fd) }
             let stage = ".\(domain).\(UUID()).tmp"
-            try independent.write(to: dir.appending(path: stage))
+            try Fixtures.write(independent, to: dir.appending(path: stage))
             #expect(throws: NetworkFailure.self) { try files.verifyExchange(domain: domain, staged: stage, in: fd) }
             #expect(try Data(contentsOf: url) == independent)
             let remove = ".\(domain).\(UUID()).remove"
@@ -126,14 +126,14 @@ struct ResolverDirectoryTests {
                     #expect(try Data(contentsOf: url) == managed)
                     try FileManager.default.removeItem(at: url)
                 }
-                try independent.write(to: stage)
+                try Fixtures.write(independent, to: stage)
                 try recover()
                 #expect(try Data(contentsOf: url) == independent)
                 try writeResolverFixture(managed, to: url)
-                try independent.write(to: stage)
+                try Fixtures.write(independent, to: stage)
                 try recover()
                 #expect(try Data(contentsOf: url) == independent)
-                try Data("other".utf8).write(to: stage)
+                try Fixtures.write(Data("other".utf8), to: stage)
                 try recover()
                 #expect(files.scan().conflicts[name] == domain)
                 #expect(try Data(contentsOf: stage) == Data("other".utf8))
@@ -166,13 +166,13 @@ struct ResolverDirectoryTests {
             try refused()
             #expect(mkfifo(dir.appending(path: "!fifo").path(percentEncoded: false), 0o600) == 0)
             _ = try files.install(["existing.test"], nameServers: ["::1"])
-            for i in 4..<1024 { try Data().write(to: dir.appending(path: "!\(i)")) }
+            for i in 4..<1024 { try Fixtures.write(Data(), to: dir.appending(path: "!\(i)")) }
             #expect(files.scan().failure == nil)
             for domain in ["existing.test", "new.test"] {
                 #expect(throws: NetworkFailure.self) { try files.install([domain], nameServers: ["::2"]) }
             }
             #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(dir)).count == 1024)
-            try Data().write(to: dir.appending(path: "!last"))
+            try Fixtures.write(Data(), to: dir.appending(path: "!last"))
             #expect(files.scan().failure == "/etc/resolver holds more than 1,024 entries, so its files cannot be checked.")
         }
     }
@@ -198,7 +198,7 @@ extension ResolverDirectoryTests {
         try Fixtures.withRoot { root, _ in
             let dir = ResolverDirectory(root: root), name = "case.edu", url = root.resolverDirectory.appending(path: name)
             _ = try dir.install(["managed.test"], nameServers: ["::1"])
-            try Data("nameserver 192.0.2.2\n".utf8).write(to: url)
+            try Fixtures.write(Data("nameserver 192.0.2.2\n".utf8), to: url)
             #expect(chmod(url.path(percentEncoded: false), 0o644) == 0)
             #expect(dir.scan().independent[name] == ["192.0.2.2"])
             #expect(chmod(url.path(percentEncoded: false), 0o600) == 0)
@@ -261,7 +261,7 @@ extension ResolverDirectoryTests {
         try Fixtures.withRoot { root, _ in
             let files = ResolverDirectory(root: root), dir = root.resolverDirectory
             let name = "Case.Edu", mixed = dir.appending(path: name)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            try Fixtures.makeDirectory(dir)
             #expect(throws: NetworkFailure.self) { try files.install([name], nameServers: ["::1"]) }
             #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(dir)).isEmpty)
             let stale = files.contents(domain: name, nameServers: ["::2"])
@@ -274,7 +274,7 @@ extension ResolverDirectoryTests {
             _ = try files.remove([])
             #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(dir)).isEmpty)
             let independent = Data("nameserver ::2\n".utf8)
-            try independent.write(to: mixed)
+            try Fixtures.write(independent, to: mixed)
             do { _ = try files.install(["case.edu"], nameServers: ["::1"]) }
             catch let failure as NetworkFailure {
                 #expect(failure.message == "A resolver file for 'case.edu' already exists and was not created by cwru-ovpn. Remove or back up /etc/resolver/case.edu and reconnect.")
@@ -289,7 +289,7 @@ extension ResolverDirectoryTests {
         try Fixtures.withRoot { root, _ in
             let files = ResolverDirectory(root: root), dir = root.resolverDirectory
             _ = try files.install(["existing.test"], nameServers: ["::1"])
-            for i in 1..<1023 { try Data().write(to: dir.appending(path: "!\(i)")) }
+            for i in 1..<1023 { try Fixtures.write(Data(), to: dir.appending(path: "!\(i)")) }
             for batch in [["existing.test", "new.test"], ["new.test", "existing.test"]] {
                 #expect(throws: NetworkFailure.self) { try files.install(batch, nameServers: ["::2"]) }
                 #expect(try files.status(of: "existing.test", expecting: files.contents(domain: "existing.test", nameServers: ["::1"])) == .matching)
@@ -304,7 +304,7 @@ extension ResolverDirectoryTests {
     @Test(arguments: ["caſe.edu", "\u{FEFF}case.edu"]) func aliasOutsideDomainGrammar(_ alias: String) throws {
         try Fixtures.withRoot { root, _ in
             let files = ResolverDirectory(root: root), dir = root.resolverDirectory
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            try Fixtures.makeDirectory(dir)
             let domain = "case.edu", plain = dir.appending(path: domain)
             let original = files.contents(domain: alias, nameServers: ["::2"])
             try writeResolverFixture(original, to: dir.appending(path: alias))
@@ -351,7 +351,7 @@ extension ResolverDirectoryTests {
     @Test func removalReportsStoredSpelling() throws {
         try Fixtures.withRoot { root, _ in
             let files = ResolverDirectory(root: root), name = "Case.Edu"
-            try FileManager.default.createDirectory(at: root.resolverDirectory, withIntermediateDirectories: false)
+            try Fixtures.makeDirectory(root.resolverDirectory)
             try writeResolverFixture(files.contents(domain: name, nameServers: ["::1"]), to: root.resolverDirectory.appending(path: name))
             #expect(try files.remove([name]) == [name])
         }

@@ -25,9 +25,9 @@ struct RecoveryTests {
             }
             func arrange(_ f: NetworkFixture) throws -> Data {
                 f.system.edit { $0.routes.append(independent) }
-                try FileManager.default.createDirectory(at: f.root.resolverDirectory, withIntermediateDirectories: false)
+                try Fixtures.makeDirectory(f.root.resolverDirectory)
                 let bytes = Data("nameserver 192.168.1.1\n".utf8)
-                try bytes.write(to: f.root.resolverDirectory.appending(path: "printer.test"))
+                try Fixtures.write(bytes, to: f.root.resolverDirectory.appending(path: "printer.test"))
                 return bytes
             }
             var points = [FakeSystemNetwork.Point]()
@@ -72,7 +72,7 @@ struct RecoveryTests {
             var dict = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
             dict["resolverDomains"] = (dict["resolverDomains"] as! [String]) + ["../not-a-domain"]
             let bytes = try JSONSerialization.data(withJSONObject: dict)
-            try bytes.write(to: url)
+            try Fixtures.write(bytes, to: url)
             f.stopTunnel()
             let message: Message = "The recovery record holds entries that are not valid."
             #expect(await f.recover() == .recoveryRequired(owner: f.owner.uid, detail: message))
@@ -83,7 +83,7 @@ struct RecoveryTests {
             #expect(f.system.snapshot.routes.count == 1)
             #expect(f.system.snapshot.configs == initial)
             dict["resolverDomains"] = ["case.edu"]
-            try JSONSerialization.data(withJSONObject: dict).write(to: url)
+            try Fixtures.write(JSONSerialization.data(withJSONObject: dict), to: url)
             #expect(await f.recover() == .restored(owner: f.owner.uid))
             guard case .absent = StatusStore.read(for: f.owner, in: f.root) else { Issue.record("Recovery projection remains"); return }
             #expect(await f.recover() == .nothing)
@@ -145,7 +145,7 @@ struct RecoveryTests {
         try await withNetwork { f in
             let dir = ResolverDirectory(root: f.root)
             _ = try dir.install(["case.edu"], nameServers: ["::1"])
-            try Data("nameserver ::1".utf8).write(to: f.root.resolverDirectory.appending(path: "home.test"))
+            try Fixtures.write(Data("nameserver ::1".utf8), to: f.root.resolverDirectory.appending(path: "home.test"))
             guard case .ready = await f.engine.protectTransport("8.8.8.8") else { Issue.record("Transport setup failed"); return }
             for prefix in Journal.halves { try f.system.add(.init(destination: .ipv6(IPRoute.canonicalIPv6(prefix)!), target: .rejectLoopback, scopedTo: nil)) }
             let foreign = RouteEntry(destination: .ipv6(IPRoute.canonicalIPv6("::/1")!), gateway: .address("::2"), flags: [.isStatic, .reject, .interfaceScope], interface: "lo0")
@@ -190,7 +190,7 @@ extension RecoveryTests {
                 let t = TransportRoute(address: "8.8.8.8", gateway: "192.168.1.1", interface: "en0")
                 try f.system.add(t.spec)
                 try FileManager.default.removeItem(at: url)
-                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+                try Fixtures.makeDirectory(url)
                 guard case .refused = await f.engine.protectTransport(t.address) else { Issue.record("Journal write succeeded"); return }
                 try FileManager.default.removeItem(at: url)
                 var disk = old
@@ -300,9 +300,9 @@ extension RecoveryTests {
             func invalid() {
                 guard case .invalid = StatusStore.read(for: owner, in: root) else { Issue.record("Unsafe projection accepted"); return }
             }
-            try (bytes + Data(repeating: 32, count: 16385 - bytes.count)).write(to: url)
+            try Fixtures.write((bytes + Data(repeating: 32, count: 16385 - bytes.count)), to: url)
             invalid()
-            try bytes.write(to: url)
+            try Fixtures.write(bytes, to: url)
             #expect(chmod(url.path(percentEncoded: false), 0o620) == 0)
             invalid()
             try FileManager.default.removeItem(at: url)

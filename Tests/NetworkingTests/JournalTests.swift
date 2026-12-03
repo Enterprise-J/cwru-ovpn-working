@@ -89,7 +89,7 @@ struct JournalTests {
             var j = base
             j.serviceChanges[0].desired = malformed
             try refused(j)
-            try over.write(to: path)
+            try Fixtures.write(over, to: path)
             guard case .unreadable = JournalStore.read(in: root) else { Issue.record("Oversized file loaded"); return }
         }
     }
@@ -109,7 +109,7 @@ struct JournalTests {
             let url = root.stateDirectory.appending(path: StateRoot.journalName)
             let original = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
             func put(_ envelope: [String: Any]) throws -> JournalRead {
-                try JSONSerialization.data(withJSONObject: envelope).write(to: url)
+                try Fixtures.write(JSONSerialization.data(withJSONObject: envelope), to: url)
                 return JournalStore.read(in: root)
             }
             for key in ["physical", "dnsWithdrawal", "serviceChanges", "original", "previous", "desired", "transportRoutes"] {
@@ -170,7 +170,7 @@ struct JournalTests {
             let lock = try LifecycleLock(in: root), j = Journal(session: UUID(), owner: account.uid)
             try JournalStore.write(j, durable: true, in: root, holding: lock)
             let url = root.stateDirectory.appending(path: StateRoot.journalName)
-            try Data([0xff]).write(to: root.stateDirectory.appending(path: ".journal.json.\(UUID()).tmp"))
+            try Fixtures.write(Data([0xff]), to: root.stateDirectory.appending(path: ".journal.json.\(UUID()).tmp"))
             guard case .loaded(j, 0) = JournalStore.read(in: root) else { Issue.record("Stage changed journal selection"); return }
             func unreadable() { if case .unreadable = JournalStore.read(in: root) {} else { Issue.record("Accepted unsafe journal") } }
             #expect(chmod(url.path(percentEncoded: false), 0o620) == 0)

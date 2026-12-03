@@ -130,13 +130,13 @@ struct TrustTests {
         }
         #expect(Setup.renderSudoers(uid: 501, executable: "/bin/test", digest: digest.uppercased()).isEmpty)
         try Fixtures.withRoot { root, owner in
-            try FileManager.default.createDirectory(at: root.helperDirectory, withIntermediateDirectories: false)
+            try Fixtures.makeDirectory(root.helperDirectory)
             let data = Data("abc".utf8)
             try root.withUserState(of: owner, create: true) {
                 try AnchoredFileIO.writeOwnedRegularFileAtomically(data, in: $0, name: StateRoot.profileName, owner: root.systemOwner)
             }
             let manifest = root.approvedProfileDigest
-            try Data((digest + "\n").utf8).write(to: manifest)
+            try Fixtures.write(Data((digest + "\n").utf8), to: manifest)
             try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: manifest.path(percentEncoded: false))
             #expect(try ProfileApproval.approvedProfile(for: owner, in: root) == data)
             try root.withUserState(of: owner, create: false) {

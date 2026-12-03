@@ -308,7 +308,25 @@ struct MessageChannelTests {
     @Test func listenerAndPeer() throws {
         try Fixtures.withRoot { root, owner in
             let lock = try LifecycleLock(in: root), name = "peer %20.sock"
-            close(try LocalSocket.listen(name: name, in: root, holding: lock))
+            let expected = directoryPath(root.home(of: owner)) + "/state/" + name
+            try root.withStateDirectory(create: true) { _ in
+                var bound = sockaddr_un()
+                bound.sun_family = sa_family_t(AF_UNIX)
+                bound.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+                let path = expected.utf8CString
+                try #require(path.count <= MemoryLayout.size(ofValue: bound.sun_path))
+                withUnsafeMutableBytes(of: &bound.sun_path) { $0.copyBytes(from: path.map(UInt8.init(bitPattern:))) }
+                let fd = try FileIO.checked(socket(AF_UNIX, SOCK_STREAM, 0))
+                try FileIO.withCleanup {
+                    try withUnsafePointer(to: &bound) { pointer in
+                        try pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            _ = try FileIO.checked(bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)))
+                        }
+                    }
+                } cleanup: {
+                    try FileIO.checked(close(fd))
+                }
+            }
             #expect(throws: SystemFailure(ECONNREFUSED)) { try LocalSocket.connect(name: name, in: root) }
             let listener = try LocalSocket.listen(name: name, in: root, holding: lock)
             defer { close(listener) }
@@ -319,7 +337,6 @@ struct MessageChannelTests {
                     _ = try FileIO.checked(getsockname(listener, $0, &length))
                 }
             }
-            let expected = directoryPath(root.home(of: owner)) + "/state/" + name
             withUnsafeBytes(of: &address.sun_path) { bytes in
                 #expect(bytes.prefix(while: { $0 != 0 }).elementsEqual(expected.utf8))
             }

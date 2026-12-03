@@ -50,12 +50,38 @@ package enum Fixtures {
             result = .success(try await body(root, account, LifecycleLock(in: root), system))
         }
         catch { result = .failure(error) }
-        try FileManager.default.removeItem(at: base)
-        return try result.get()
+        return try FileIO.withCleanup({ try result.get() }, cleanup: { try FileManager.default.removeItem(at: base) })
     }
 
     package static let tunnel = TunnelSnapshot(name: "utun3", index: 9, vpnIPv4: "129.22.1.9", vpnIPv6: nil, serverHost: "vpn.case.edu",
                                               serverIP: "129.22.3.4", dns: TunnelDNS(servers: [], searchDomains: []))
+}
+
+extension Fixtures {
+    package static func makeDirectory(_ url: URL) throws {
+        let path = directoryPath(url)
+        guard try entryIsAbsent(at: path) else { return }
+        try makeDirectory(url.deletingLastPathComponent())
+        guard mkdir(path, 0o755) == 0 else { throw SystemFailure() }
+        guard chmod(path, 0o755) == 0 else { throw SystemFailure() }
+    }
+
+    package static func write(_ data: Data, to url: URL) throws {
+        let path = url.path(percentEncoded: false)
+        var fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644)
+        let created = fd >= 0
+        if !created {
+            guard errno == EEXIST else { throw SystemFailure() }
+            fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC)
+            guard fd >= 0 else { throw SystemFailure() }
+        }
+        try FileIO.withCleanup {
+            if created, fchmod(fd, 0o644) != 0 { throw SystemFailure() }
+            try FileIO.writeAll(data, to: fd)
+        } cleanup: {
+            guard close(fd) == 0 else { throw SystemFailure() }
+        }
+    }
 }
 
 extension Fixtures {

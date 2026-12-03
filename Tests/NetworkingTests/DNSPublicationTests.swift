@@ -98,7 +98,7 @@ extension DNSPublicationTests {
                         "2001:abcd:1234:5678:9abc:def0::1234%utun12345", "2001:ABCD:1234:5678:9ABC:DEF0::1234%utun12345"]
         try Fixtures.withRoot { root, _ in
             let files = ResolverDirectory(root: root), domain = "case.edu"
-            try FileManager.default.createDirectory(at: root.resolverDirectory, withIntermediateDirectories: false)
+            try Fixtures.makeDirectory(root.resolverDirectory)
             for literal in literals {
                 let identity = try #require(DNSPublication.identities([literal]).first)
                 let spellings = DNSPublication.addresses([literal])
@@ -398,9 +398,9 @@ extension DNSPublicationTests {
 
     @Test func mixedCaseIndependentWithdrawal() async throws {
         try await withNetwork { f in
-            try FileManager.default.createDirectory(at: f.root.resolverDirectory, withIntermediateDirectories: false)
+            try Fixtures.makeDirectory(f.root.resolverDirectory)
             let path = f.root.resolverDirectory.appending(path: "Case.Edu")
-            try Data("nameserver 192.0.2.2\n".utf8).write(to: path)
+            try Fixtures.write(Data("nameserver 192.0.2.2\n".utf8), to: path)
             #expect(chmod(path.path(percentEncoded: false), 0o644) == 0)
             f.system.edit { $0.publication = [.init(isScoped: false, port: 53, domain: "case.edu", nameServers: ["192.0.2.2"], searchDomains: [])] }
             #expect(await f.engine.withdrawDNS() == nil)
