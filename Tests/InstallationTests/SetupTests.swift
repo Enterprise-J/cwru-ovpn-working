@@ -8,14 +8,17 @@ import TestSupport
 import Testing
 @testable import Installation
 
-private func sign(phase: String, arguments: [String]) throws {
-    let result = try CommandRunner().run(
-        "/bin/sh",
-        ["-c", #"exec /usr/bin/codesign "$@" 2>&1"#, "codesign"] + arguments,
-        allowNonZero: true, until: .now + .seconds(30)
-    )
-    try #require(result.termination == .exited(0),
-                 "\(phase) /usr/bin/codesign \(result.termination)\n\(result.stdout)")
+private func sign(phase: String, arguments: [String]) -> (succeeded: Bool, diagnostic: String) {
+    do {
+        let result = try CommandRunner().run(
+            "/bin/sh",
+            ["-c", #"exec /usr/bin/codesign "$@" 2>&1"#, "codesign"] + arguments,
+            allowNonZero: true, until: .now + .seconds(30)
+        )
+        return (result.termination == .exited(0), "\(phase) /usr/bin/codesign \(result.termination)\n\(result.stdout)")
+    } catch {
+        return (false, "\(phase) /usr/bin/codesign \(Message(error).text)")
+    }
 }
 
 private struct Jobs: JobLaunching {
@@ -72,7 +75,8 @@ private struct SetupFixture: Sendable {
         try Data("int main(void) { return 0; }\n".utf8).write(to: c)
         let runner = CommandRunner()
         try runner.run("/usr/bin/env", ["TMPDIR=" + directoryPath(base), "/usr/bin/clang", c.path(percentEncoded: false), "-o", executable.path(percentEncoded: false)], until: .now + .seconds(30))
-        try sign(phase: "ad hoc", arguments: ["--force", "--sign", "-", "--options", "runtime", "--timestamp=none", directoryPath(source)])
+        let signing = sign(phase: "ad hoc", arguments: ["--force", "--sign", "-", "--options", "runtime", "--timestamp=none", directoryPath(source)])
+        try #require(signing.succeeded, "\(signing.diagnostic)")
     }
 
     @discardableResult
@@ -232,12 +236,11 @@ struct SetupTests {
     @Test func certificateSignedRuntimeBundle() async throws {
         try await SetupFixture.run { f in
             try f.signedBundle()
-            let application = f.base.appending(path: "certificate-signed.app", directoryHint: .isDirectory)
-            try FileManager.default.copyItem(at: f.source, to: application)
             let identity = "cwru-ovpn K25 " + UUID().uuidString, password = UUID().uuidString
             func path(_ name: String) -> String { f.base.appending(path: name, directoryHint: .notDirectory).path(percentEncoded: false) }
-            func run(_ tool: String, _ args: [String]) throws {
-                try CommandRunner().run(tool, args, until: .now + .seconds(30))
+            @discardableResult
+            func run(_ tool: String, _ args: [String]) throws -> String {
+                try CommandRunner().run(tool, args, until: .now + .seconds(30)).stdout
             }
             let key = path("signing.key"), cert = path("signing.crt"), p12 = path("identity.p12"), keychain = path("fixture.keychain-db")
             try run("/usr/bin/openssl", ["req", "-new", "-x509", "-batch", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-sha256",
@@ -261,16 +264,50 @@ struct SetupTests {
                 """#
                 try Data(dialogue.utf8).write(to: prompt)
                 try run("/usr/bin/expect", ["-f", prompt.path(percentEncoded: false), keychain, password])
-                try sign(phase: "certificate", arguments: ["--force", "--keychain", keychain, "--sign", identity, "--options", "runtime", "--timestamp=none",
-                                                           "--identifier", AppIdentity.bundleIdentifier, directoryPath(application)])
+                let fixtureKeychain = URL(filePath: keychain, directoryHint: .notDirectory).resolvingSymlinksInPath()
+                let listed = try run("/usr/bin/security", ["list-keychains", "-d", "user"]).utf8.split(separator: 10).contains { line in
+                    let entry = String(decoding: line, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: " \t\""))
+                    return URL(filePath: entry, directoryHint: .notDirectory).resolvingSymlinksInPath() == fixtureKeychain
+                }
+                print("K25 fixture keychain in user search list: \(listed)")
+                try #require(!listed)
+
+                let rows = try run("/usr/bin/security", ["find-identity", "-p", "codesigning", keychain]).utf8.split(separator: 10).map {
+                    String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+                }
+                let matching = rows.first { $0.contains("\"\(identity)\"") } ?? "no matching row"
+                let validCount = rows.first { $0.hasSuffix(" valid identities found") }
+                let count = try #require(validCount, "Missing valid identity count")
+                let identityResult = "K25 code-signing identity: \(matching)\n\(count)"
+
+                let output = try run("/usr/bin/openssl", ["x509", "-in", cert, "-noout", "-sha1", "-fingerprint"])
+                let value = output.trimmingCharacters(in: .newlines).utf8.drop(while: { $0 != 61 }).dropFirst()
+                let digits = value.filter { $0 != 58 }
+                try #require(digits.count == 40 && digits.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) })
+                let fingerprint = String(decoding: digits, as: UTF8.self)
+
+                let nameCopy = f.base.appending(path: "name-signed.app", directoryHint: .isDirectory)
+                let fingerprintCopy = f.base.appending(path: "fingerprint-signed.app", directoryHint: .isDirectory)
+                func signCopy(_ copy: URL, phase: String, selector: String) throws -> (succeeded: Bool, diagnostic: String) {
+                    try FileManager.default.copyItem(at: f.source, to: copy)
+                    return sign(phase: phase, arguments: ["--force", "--keychain", keychain, "--sign", selector, "--options", "runtime", "--timestamp=none",
+                                                          "--identifier", AppIdentity.bundleIdentifier, directoryPath(copy)])
+                }
+                let byName = try signCopy(nameCopy, phase: "certificate (common name)", selector: identity)
+                let byFingerprint = try signCopy(fingerprintCopy, phase: "certificate (fingerprint)", selector: fingerprint)
+                print(identityResult)
+                if !byName.succeeded || !byFingerprint.succeeded {
+                    print("\(byName.diagnostic)\n\(byFingerprint.diagnostic)")
+                }
+                try #require(byFingerprint.succeeded)
                 try BundleVerifier.verify(f.source)
-                let signed = try BundleVerifier.signingInformation(of: application)
+                let signed = try BundleVerifier.signingInformation(of: fingerprintCopy)
                 let raw = try #require(signed[kSecCodeInfoFlags as String] as? UInt32)
                 let flags = SecCodeSignatureFlags(rawValue: raw)
                 #expect(flags.contains(.runtime) && !flags.contains(.adhoc))
                 #expect(signed[kSecCodeInfoIdentifier as String] as? String == AppIdentity.bundleIdentifier)
                 #expect(signed[kSecCodeInfoEntitlements as String] == nil && signed[kSecCodeInfoEntitlementsDict as String] == nil)
-                let refusal = #expect(throws: InstallFailure.self) { try BundleVerifier.verify(application) }
+                let refusal = #expect(throws: InstallFailure.self) { try BundleVerifier.verify(fingerprintCopy) }
                 #expect(refusal?.message == "The application signing identifier, runtime flags or entitlements are unexpected.")
             } cleanup: {
                 try run("/usr/bin/security", ["delete-keychain", keychain])
