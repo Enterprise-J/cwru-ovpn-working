@@ -6,8 +6,10 @@ import SystemAccess
 import Tunnel
 
 package struct InstallationGuard {
+    private let root: StateRoot
     package let lock: LifecycleLock
     package init(operation: String, root: StateRoot, system: any SystemNetwork, jobs: any JobLaunching, clock: any SessionClock) async throws {
+        self.root = root
         do { lock = try LifecycleLock(in: root) }
         catch LifecycleLockError.busy {
             let command: StaticString = operation == "uninstall" ? "uninstall" : "setup"
@@ -18,6 +20,10 @@ package struct InstallationGuard {
         case .recoveryRequired(_, let detail), .unreadable(let detail): throw InstallFailure(detail)
         }
         try jobs.removeAll(holding: lock, until: clock.now + .seconds(10))
+    }
+
+    func require(_ target: StateRoot) throws {
+        guard target == root else { throw SystemFailure(EPERM) }
     }
 }
 
@@ -30,7 +36,6 @@ private struct BundleLayout {
         signature = contents.appending(path: "_CodeSignature", directoryHint: .isDirectory)
         bin = root.executable.deletingLastPathComponent()
     }
-    var directories: [URL] { [helper, app, contents, signature, bin] }
 }
 
 package enum Setup {
@@ -62,6 +67,26 @@ package enum Setup {
         }
     }
 
+    private static func inspectConfig(_ file: InstallName, owner: FileOwner) throws {
+        let fd = openat(file.directory.fd, file.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw SystemFailure() }
+        defer { close(fd) }
+        try SecureFile.regularFileInfo(fd, owner: owner, mode: 0o600)
+    }
+
+    static func publishInitialConfig(_ file: InstallName, owner: FileOwner) throws {
+        let directory = file.directory
+        let stage = directory.file(try AnchoredFileIO.stageFile(AppConfig.initialFileContents, in: directory.fd, for: file.name, owner: owner, mode: 0o600))
+        do { try stage.move(to: file, exchange: false) }
+        catch let e as SystemFailure where e.code == EEXIST {
+            try stage.discard()
+            try inspectConfig(file, owner: owner)
+        } catch {
+            do { try stage.discard() } catch let cleanup { throw InstallFailure("\(Message(error)); \(Message(cleanup))") }
+            throw error
+        }
+    }
+
     package static func install(profile: String?, owner: Account, holding guardValue: InstallationGuard, root: StateRoot,
                                 runner: CommandRunner, clock: any SessionClock) throws -> [Message] {
         let binary = URL(filePath: try Invoker.executablePath(), directoryHint: .notDirectory)
@@ -72,18 +97,12 @@ package enum Setup {
     static func install(from source: URL, profile: String?, owner: Account, holding guardValue: InstallationGuard, root: StateRoot,
                         runner: CommandRunner, clock: any SessionClock) throws -> [Message] {
         defer { withExtendedLifetime(guardValue) {} }
+        try guardValue.require(root)
         let identity = FileOwner(uid: owner.uid, gid: owner.gid)
         let state = try root.withUserState(of: owner, create: true) { try InstallDirectory($0, at: root.userState(of: owner)) }
         let config = state.file(StateRoot.configName)
-        var info = stat()
-        if fstatat(state.fd, config.name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
-            guard errno == ENOENT else { throw SystemFailure() }
-            let stage = state.file(try AnchoredFileIO.stageFile(AppConfig.initialFileContents, in: state.fd, for: config.name, owner: identity, mode: 0o600))
-            do { try stage.move(to: config, exchange: false) }
-            catch {
-                do { try stage.discard() } catch let cleanup { throw InstallFailure("\(Message(error)); \(Message(cleanup))") }
-                throw error
-            }
+        if try ifPresent({ try inspectConfig(config, owner: identity) }) == nil {
+            try publishInitialConfig(config, owner: identity)
         }
         let approved: Data?
         if let profile {
@@ -142,17 +161,18 @@ package enum Setup {
         let approval: Message = approved == nil
             ? "No OpenVPN profile is approved yet. Run sudo \"\(path: executable.path)\" setup --profile /path/to/profile.ovpn before connecting."
             : "Approved OpenVPN profile at \(path: entries[0].destination.path)."
-        return ["Installed \(AppIdentity.displayName) at \(path: path(root.application)).", approval]
+        return ["Installed \(AppIdentity.displayName) at \(path: directoryPath(root.application)).", approval]
     }
 
-    private static func path(_ directory: URL) -> String {
-        let raw = directory.path(percentEncoded: false)
-        return raw.utf8.last == 47 ? String(decoding: raw.utf8.dropLast(), as: UTF8.self) : raw
+    static func directoryPath(_ directory: URL) -> String {
+        var bytes = directory.path(percentEncoded: false).utf8[...]
+        while bytes.count > 1, bytes.last == 47 { bytes = bytes.dropLast() }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     private static func removeDirectory(_ url: URL, in parent: InstallDirectory?, label: StaticString, purge: Bool = false) throws -> Message? {
         guard let parent else { return nil }
-        let location = path(url)
+        let location = directoryPath(url)
         do { try AnchoredFileIO.removeEmptyDirectory(in: parent.fd, name: url.lastPathComponent) }
         catch let e as SystemFailure where e.code == ENOENT { return nil }
         catch let e as SystemFailure where e.code == ENOTEMPTY {
@@ -170,26 +190,48 @@ package enum Setup {
         let stem = bytes.dropLast(4)
         guard let delimiter = stem.lastIndex(of: 46) else { return false }
         let identifier = stem[stem.index(after: delimiter)...]
-        guard identifier.count == 36, UUID(uuidString: String(decoding: identifier, as: UTF8.self)) != nil else { return false }
+        guard identifier.count == 36, let uuid = UUID(uuidString: String(decoding: identifier, as: UTF8.self)),
+              identifier.elementsEqual(uuid.uuidString.utf8) else { return false }
         return (purgeNames + [StateRoot.shellHelperName]).contains { stem[..<delimiter].elementsEqual(("." + $0).utf8) }
     }
 
     package static func uninstall(purge: Bool, owner: Account, holding guardValue: InstallationGuard, root: StateRoot,
                                   system: any SystemNetwork) throws -> [Message] {
         defer { withExtendedLifetime(guardValue) {} }
+        try guardValue.require(root)
         let layout = BundleLayout(root)
-        var dirs = [URL: InstallDirectory]()
-        let sudoDir = root.sudoersFile.deletingLastPathComponent()
-        let stateParent = root.stateDirectory.deletingLastPathComponent()
-        for url in [sudoDir, layout.helper.deletingLastPathComponent(), stateParent] + layout.directories {
-            dirs[url] = try ifPresent { try ancestor(url, root: root) }
+        func existing(_ url: URL, in parent: InstallDirectory?) throws -> InstallDirectory? {
+            guard let parent else { return nil }
+            return try ifPresent {
+                try AnchoredFileIO.withExistingDirectory(in: parent.fd, name: url.lastPathComponent, owner: root.systemOwner) {
+                    try InstallDirectory($0, at: url)
+                }
+            }
         }
+        let sudoDir = try ifPresent { try ancestor(root.sudoersFile.deletingLastPathComponent(), root: root) }
+        let helperParent = try ifPresent { try ancestor(layout.helper.deletingLastPathComponent(), root: root) }
+        let helper = try existing(layout.helper, in: helperParent)
+        let app = try existing(layout.app, in: helper)
+        let contents = try existing(layout.contents, in: app)
+        let signature = try existing(layout.signature, in: contents)
+        let bin = try existing(layout.bin, in: contents)
+        let stateParent = try ifPresent { try ancestor(root.stateDirectory.deletingLastPathComponent(), root: root) }
         let state = try ifPresent { try root.withStateDirectory(create: false) { try InstallDirectory($0, at: root.stateDirectory) } }
-        let resolvers = ResolverDirectory(root: root), scan = resolvers.scan()
-        if let failure = scan.failure { throw InstallFailure(failure) }
-        let home = try ifPresent { try ShellIntegration.home(for: owner, in: root) }
+        let resolvers = ResolverDirectory(root: root)
+        if let failure = resolvers.scan().failure { throw InstallFailure(failure) }
+        let homeCheck = Result { try ShellIntegration.home(for: owner, in: root) }
+        let home = try ifPresent { try homeCheck.get() }
+        let identity = FileOwner(uid: owner.uid, gid: owner.gid)
         let userURL = root.userState(of: owner)
-        let user = Result { try ifPresent { try root.withUserState(of: owner, create: false) { try InstallDirectory($0, at: userURL) } } }
+        let user = Result {
+            try home.flatMap { directory in
+                try ifPresent {
+                    try AnchoredFileIO.withDirectory(in: directory.fd, name: AppIdentity.stateDirectoryName, owner: identity, mode: 0o700, create: false) {
+                        try InstallDirectory($0, at: userURL)
+                    }
+                }
+            }
+        }
 
         var lines = [Message](), errors = [Message]()
         func collect(_ body: () throws -> Void) {
@@ -200,9 +242,12 @@ package enum Setup {
             return try AnchoredFileIO.removeFileIfPresent(in: dir.fd, name: name)
         }
         let sudoPath = root.sudoersFile.path(percentEncoded: false)
-        lines.append(try remove(root.sudoersFile.lastPathComponent, in: dirs[sudoDir])
+        lines.append(try remove(root.sudoersFile.lastPathComponent, in: sudoDir)
                      ? "Removed sudoers rule at \(path: sudoPath)." : "No sudoers rule found at \(path: sudoPath).")
-        let removed = try resolvers.remove(scan.managed.keys.sorted())
+        var removed = try resolvers.remove([])
+        let scan = resolvers.scan()
+        if let failure = scan.failure { throw InstallFailure(failure) }
+        removed += try resolvers.remove(scan.managed.keys.sorted())
         for name in removed {
             lines.append("Removed resolver file at \(path: root.resolverDirectory.appending(path: name).path(percentEncoded: false)).")
         }
@@ -212,23 +257,23 @@ package enum Setup {
             lines.append("Left unmanaged resolver file at \(path: root.resolverDirectory.appending(path: name).path(percentEncoded: false)).")
         }
         collect {
-            for rc in try ShellIntegration.remove(for: owner, in: root) { lines.append("Removed shell shortcuts from \(path: rc.path(percentEncoded: false)).") }
+            for rc in try ShellIntegration.remove(in: homeCheck.get(), owner: identity) { lines.append("Removed shell shortcuts from \(path: rc.path(percentEncoded: false)).") }
         }
         collect { _ = try remove(StateRoot.shellHelperName, in: user.get()) }
-        if try remove(root.approvedProfileDigest.lastPathComponent, in: dirs[layout.helper]) {
+        if try remove(root.approvedProfileDigest.lastPathComponent, in: helper) {
             lines.append("Removed approved-profile manifest at \(path: root.approvedProfileDigest.path(percentEncoded: false)).")
         }
-        if try remove(AppIdentity.executableName, in: dirs[layout.bin]) { lines.append("Removed privileged binary at \(path: root.executable.path(percentEncoded: false)).") }
-        _ = try remove("Info.plist", in: dirs[layout.contents])
-        _ = try remove("CodeResources", in: dirs[layout.signature])
-        for url in layout.directories.reversed() {
-            let label: StaticString = url == layout.helper ? "privileged helper directory" : "application directory"
-            if let line = try removeDirectory(url, in: dirs[url.deletingLastPathComponent()], label: label) { lines.append(line) }
+        if try remove(AppIdentity.executableName, in: bin) { lines.append("Removed privileged binary at \(path: root.executable.path(percentEncoded: false)).") }
+        _ = try remove("Info.plist", in: contents)
+        _ = try remove("CodeResources", in: signature)
+        for (url, parent) in [(layout.bin, contents), (layout.signature, contents), (layout.contents, app), (layout.app, helper)] {
+            if let line = try removeDirectory(url, in: parent, label: "application directory") { lines.append(line) }
         }
+        if let line = try removeDirectory(layout.helper, in: helperParent, label: "privileged helper directory") { lines.append(line) }
         if let state {
             let names = [StateRoot.journalName, StateRoot.launchSocketName, StateRoot.controlSocketName] + LaunchdJob.allCases.map { $0.rawValue + ".plist" }
             for name in names { _ = try remove(name, in: state) }
-            if let line = try removeDirectory(root.stateDirectory, in: dirs[stateParent], label: "privileged state directory") { lines.append(line) }
+            if let line = try removeDirectory(root.stateDirectory, in: stateParent, label: "privileged state directory") { lines.append(line) }
         }
         var purgeLine: Message?
         if purge {
@@ -244,10 +289,10 @@ package enum Setup {
                 collect { purgeLine = try removeDirectory(userURL, in: home, label: "state directory", purge: true) }
             }
         } else {
-            lines.append("Left \(path: path(userURL)) in place. Delete it to remove profiles, configs, and logs.")
+            lines.append("Left \(path: directoryPath(userURL)) in place. Delete it to remove profiles, configs, and logs.")
         }
         if let purgeLine { lines.append(purgeLine) }
-        if !errors.isEmpty { throw InstallFailure(combined(errors + [purgeLine].compactMap { $0 })) }
+        if let first = errors.first { throw InstallFailure(combined(first, errors.dropFirst() + [purgeLine].compactMap { $0 })) }
         return lines
     }
 }

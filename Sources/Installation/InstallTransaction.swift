@@ -10,7 +10,7 @@ struct InstallFailure: MessageError {
 
 struct EditFailure: MessageError {
     let cause: Message, undo: Message?, cleanup: Message?
-    var message: Message { combined([cause, undo, cleanup].compactMap { $0 }) }
+    var message: Message { combined(cause, [undo, cleanup].compactMap { $0 }) }
 }
 
 func ifPresent<T>(_ operation: () throws -> T) throws -> T? {
@@ -18,8 +18,8 @@ func ifPresent<T>(_ operation: () throws -> T) throws -> T? {
     catch let e as SystemFailure where e.code == ENOENT { return nil }
 }
 
-func combined(_ messages: [Message]) -> Message {
-    messages.dropFirst().reduce(messages.first ?? "") { "\($0); \($1)" }
+func combined(_ first: Message, _ rest: some Sequence<Message>) -> Message {
+    rest.reduce(first) { "\($0); \($1)" }
 }
 
 final class InstallDirectory {
@@ -131,6 +131,14 @@ struct InstallEntry {
         let bytes = try file.read(owner: owner, mode: artifact.mode, limit: artifact.limit)
         if staged && artifact == .executable { try ExecutableTrust.validate(bytes) }
         guard bytes == content else {
+            if staged {
+                switch artifact {
+                case .executable: throw InstallFailure("The staged executable changed before validation.")
+                case .info, .resources: throw InstallFailure("The staged application metadata changed before validation.")
+                case .profile: throw InstallFailure("The staged profile changed before validation.")
+                default: break
+                }
+            }
             throw InstallFailure("The setup file changed unexpectedly: \(path: file.path)")
         }
     }
@@ -190,10 +198,10 @@ enum InstallTransaction {
             }
             if !committing {
                 if failures.isEmpty { throw error }
-                throw InstallFailure("\(cause); \(combined(failures))")
+                throw InstallFailure(combined(cause, failures))
             }
-            if failures.isEmpty { throw InstallFailure("Setup failed: \(cause) The previous installation was restored.") }
-            throw InstallFailure("Setup failed: \(cause) Could not fully restore the previous installation: \(combined(failures)).")
+            guard let first = failures.first else { throw InstallFailure("Setup failed: \(cause) The previous installation was restored.") }
+            throw InstallFailure("Setup failed: \(cause) Could not fully restore the previous installation: \(combined(first, failures.dropFirst())).")
         }
         var first: Message?
         for change in changes {

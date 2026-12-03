@@ -61,22 +61,28 @@ package enum ShellIntegration {
     }
 
     static func snapshot(_ file: InstallName, owner: FileOwner) throws -> Data? {
-        try ifPresent {
-            let fd = openat(file.directory.fd, file.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-            guard fd >= 0 else { throw SystemFailure() }
-            defer { close(fd) }
-            let info: stat
-            do { info = try SecureFile.regularFileInfo(fd, owner: owner) }
-            catch {
-                var rejected = stat()
-                if fstat(fd, &rejected) == 0, rejected.st_mode & S_IFMT == S_IFREG, rejected.st_mode & 0o022 != 0 {
-                    throw InstallFailure("Other users can write to the shell configuration file at \(path: file.path). Run chmod go-w on the file and retry.")
-                }
-                throw InstallFailure("Refusing to update an unsafe shell configuration file: \(path: file.path)")
-            }
-            guard info.st_size <= limit else { throw tooLarge(file.path) }
-            return try FileIO.readAll(from: fd, maximumBytes: limit)
+        let fd = openat(file.directory.fd, file.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            let code = errno
+            if code == ENOENT { return nil }
+            throw InstallFailure("Failed to open \(path: file.path): \(errno: code)")
         }
+        defer { close(fd) }
+        let unsafe = InstallFailure("Refusing to update an unsafe shell configuration file: \(path: file.path)")
+        let info: stat
+        do { info = try SecureFile.regularFileInfo(fd, owner: owner) }
+        catch {
+            var rejected = stat()
+            guard fstat(fd, &rejected) == 0 else { throw SystemFailure() }
+            guard rejected.st_mode & S_IFMT == S_IFREG, rejected.st_nlink == 1,
+                  rejected.st_uid == owner.uid, rejected.st_gid == owner.gid, rejected.st_mode & 0o022 != 0 else { throw unsafe }
+            guard rejected.st_size <= limit else { throw tooLarge(file.path) }
+            throw InstallFailure("Other users can write to the shell configuration file at \(path: file.path). Run chmod go-w on the file and retry.")
+        }
+        guard info.st_size <= limit else { throw tooLarge(file.path) }
+        let data = try FileIO.readAll(from: fd, maximumBytes: limit)
+        guard String(validating: data, as: UTF8.self) != nil else { throw unsafe }
+        return data
     }
 
     private static func render(_ original: Data, helper: String?) throws -> Data? {
@@ -116,7 +122,7 @@ package enum ShellIntegration {
 
     static func edit(_ file: InstallName, original: Data?, helper: String?, owner: FileOwner) throws -> InstallChange? {
         guard let data = try render(original ?? Data(), helper: helper) else { return nil }
-        guard data.count <= limit else { throw tooLarge(file.path) }
+        guard data.count <= limit else { throw InstallFailure("Refusing to write \(path: file.path): content exceeds \(limit) bytes.") }
         let dir = file.directory
         let stage: InstallName
         if original != nil {
@@ -124,22 +130,25 @@ package enum ShellIntegration {
         } else {
             stage = dir.file(try AnchoredFileIO.stageFile(data, in: dir.fd, for: file.name, owner: owner, mode: 0o644))
         }
+        let changed = InstallFailure("The shell configuration changed while it was being updated: \(path: file.path)")
         do { try stage.move(to: file, exchange: original != nil) }
         catch {
-            do { try stage.discard() } catch let cleanup { throw EditFailure(cause: Message(error), undo: nil, cleanup: Message(cleanup)) }
-            throw error
+            let cause: any Error
+            if original == nil, let failure = error as? SystemFailure, failure.code == EEXIST { cause = changed }
+            else { cause = error }
+            do { try stage.discard() } catch let cleanup { throw EditFailure(cause: Message(cause), undo: nil, cleanup: Message(cleanup)) }
+            throw cause
         }
         guard let original else { return InstallChange(destination: file, kind: .created) }
         let change = InstallChange(destination: file, kind: .exchanged(stage))
         do {
             guard try stage.read(owner: owner, mode: nil, limit: limit) == original else {
-                throw InstallFailure("The shell configuration changed while it was being updated: \(path: file.path)")
+                throw changed
             }
         } catch {
-            let edited: InstallName?
-            do { edited = try change.undo() }
+            do { _ = try change.undo() }
             catch let undo { throw EditFailure(cause: Message(error), undo: Message(undo), cleanup: nil) }
-            do { try edited?.discard() }
+            do { try stage.discard() }
             catch let cleanup { throw EditFailure(cause: Message(error), undo: nil, cleanup: Message(cleanup)) }
             throw error
         }
@@ -147,19 +156,21 @@ package enum ShellIntegration {
     }
 
     package static func remove(for owner: Account, in root: StateRoot) throws -> [URL] {
-        guard let directory = try ifPresent({ try home(for: owner, in: root) }) else { return [] }
-        let identity = FileOwner(uid: owner.uid, gid: owner.gid)
+        try remove(in: home(for: owner, in: root), owner: FileOwner(uid: owner.uid, gid: owner.gid))
+    }
+
+    static func remove(in directory: InstallDirectory, owner: FileOwner) throws -> [URL] {
         var updated = [URL](), failures = [Message]()
         for name in candidates {
             let file = directory.file(name)
             do {
-                if let change = try edit(file, original: snapshot(file, owner: identity), helper: nil, owner: identity) {
+                if let change = try edit(file, original: snapshot(file, owner: owner), helper: nil, owner: owner) {
                     try change.release()
                     updated.append(directory.url.appending(path: name, directoryHint: .notDirectory))
                 }
-            } catch { failures.append(Message(error)) }
+            } catch { failures.append("\(path: file.path): \(Message(error))") }
         }
-        if !failures.isEmpty { throw InstallFailure(combined(failures)) }
+        if let first = failures.first { throw InstallFailure(combined(first, failures.dropFirst())) }
         return updated
     }
 }

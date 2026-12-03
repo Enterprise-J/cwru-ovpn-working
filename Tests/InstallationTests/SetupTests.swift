@@ -39,7 +39,7 @@ private struct SetupFixture: Sendable {
             let account = try Invoker.account(uid: getuid())
             let owner = Account(uid: account.uid, gid: account.gid, name: account.name, home: home, shell: "/bin/bash")
             let root = StateRoot(stateDirectory: base.appending(path: "state", directoryHint: .isDirectory), lockFile: base.appending(path: "lock"),
-                                 helperDirectory: base.appending(path: "Library/PrivilegedHelperTools/helper", directoryHint: .isDirectory),
+                                 helperDirectory: base.appending(path: "Library/PrivilegedHelperTools/helper"),
                                  sudoersFile: base.appending(path: "etc/sudoers.d/cwru-ovpn"), resolverDirectory: base.appending(path: "etc/resolver", directoryHint: .isDirectory),
                                  systemOwner: FileOwner(uid: owner.uid, gid: owner.gid), homeOverride: home)
             try await body(Self(base: base, owner: owner, root: root, system: FakeSystemNetwork(root: root)))
@@ -107,6 +107,7 @@ struct SetupTests {
         try await SetupFixture.run { f in
             try f.signedBundle()
             let guardValue = try await f.holding()
+            try f.write(Data("# >>> cwru-ovpn >>>\nold block\n# <<< cwru-ovpn <<<\n".utf8), at: f.home.appending(path: ".profile"))
             for previous in [false, false, true] {
                 if previous { try f.write(Data("old approval\n".utf8), at: f.root.approvedProfileDigest) }
                 let lines = try f.install(guardValue) { _ in
@@ -114,6 +115,9 @@ struct SetupTests {
                     #expect(count == 5)
                 }
                 #expect(lines.count == 2 && lines[1].text.hasPrefix("No OpenVPN profile is approved yet."))
+                let helper = f.user.appending(path: StateRoot.shellHelperName).path(percentEncoded: false)
+                let block = Data("# >>> cwru-ovpn >>>\n. '\(helper)'\n# <<< cwru-ovpn <<<\n".utf8)
+                for rc in [".profile", ".bashrc"] { #expect(try Data(contentsOf: f.home.appending(path: rc)) == block) }
                 for file in f.files.dropFirst(2) { #expect(try !Fixtures.entryIsAbsent(at: file.path(percentEncoded: false))) }
                 for file in f.files.prefix(2) { #expect(try Fixtures.entryIsAbsent(at: file.path(percentEncoded: false))) }
                 #expect(try f.stages().isEmpty)
@@ -180,7 +184,7 @@ struct SetupTests {
                 try f.write(Data("dev bogus".utf8), at: f.files[0], mode: 0o600)
                 do { try f.install(held); Issue.record("Prepared an invalid profile") }
                 catch { #expect(Message(error).text.contains("profile")) }
-                #expect(try Fixtures.entryIsAbsent(at: f.root.helperDirectory.path(percentEncoded: false)))
+                #expect(try Fixtures.entryIsAbsent(at: Setup.directoryPath(f.root.helperDirectory)))
                 #expect(try f.stages().isEmpty)
             }
         }
@@ -189,11 +193,7 @@ struct SetupTests {
     @Test func signedBundlesMustMeetTheSigningPolicy() async throws {
         try await SetupFixture.run { f in
             try f.signedBundle()
-            var signed = try BundleVerifier.signingInformation(of: f.source)
-            try BundleVerifier.validateSigning(signed)
-            let flags = try #require(signed[kSecCodeInfoFlags as String] as? UInt32)
-            signed[kSecCodeInfoFlags as String] = flags & ~SecCodeSignatureFlags.adhoc.rawValue
-            #expect(throws: InstallFailure.self) { try BundleVerifier.validateSigning(signed) }
+            try BundleVerifier.verify(f.source)
             let entitlements = f.base.appending(path: "entitlements.plist")
             try PropertyListSerialization.data(fromPropertyList: ["com.apple.security.get-task-allow": true], format: .xml, options: 0).write(to: entitlements)
             try CommandRunner().run("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", "--timestamp=none",
@@ -202,6 +202,55 @@ struct SetupTests {
             do { try BundleVerifier.verify(f.source); Issue.record("Accepted an entitled application") }
             catch let error as InstallFailure {
                 #expect(error.message == "The application signing identifier, runtime flags or entitlements are unexpected.")
+            }
+        }
+    }
+
+    @Test func certificateSignedRuntimeBundle() async throws {
+        try await SetupFixture.run { f in
+            try f.signedBundle()
+            let application = f.base.appending(path: "certificate-signed.app", directoryHint: .isDirectory)
+            try FileManager.default.copyItem(at: f.source, to: application)
+            let identity = "cwru-ovpn K25 " + UUID().uuidString, password = UUID().uuidString
+            func path(_ name: String) -> String { f.base.appending(path: name, directoryHint: .notDirectory).path(percentEncoded: false) }
+            func run(_ tool: String, _ args: [String]) throws {
+                try CommandRunner().run(tool, args, until: .now + .seconds(30))
+            }
+            let key = path("signing.key"), cert = path("signing.crt"), p12 = path("identity.p12"), keychain = path("fixture.keychain-db")
+            try run("/usr/bin/openssl", ["req", "-new", "-x509", "-batch", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-sha256",
+                                         "-subj", "/CN=" + identity, "-addext", "keyUsage=critical,digitalSignature",
+                                         "-addext", "extendedKeyUsage=critical,codeSigning", "-keyout", key, "-out", cert])
+            try run("/usr/bin/openssl", ["pkcs12", "-export", "-inkey", key, "-in", cert, "-out", p12, "-passout", "pass:" + password])
+            try run("/usr/bin/security", ["create-keychain", "-p", password, keychain])
+            try FileIO.withCleanup {
+                try run("/usr/bin/security", ["unlock-keychain", "-p", password, keychain])
+                try run("/usr/bin/security", ["import", p12, "-k", keychain, "-P", password, "-T", "/usr/bin/codesign"])
+                let prompt = f.base.appending(path: "partition.exp", directoryHint: .notDirectory)
+                let dialogue = #"""
+                log_user 0
+                spawn -noecho /usr/bin/security set-key-partition-list -S apple-tool:,apple: [lindex $argv 0]
+                expect {
+                    -nocase -re {password[^:\r\n]*:} {send -- "[lindex $argv 1]\r"; exp_continue}
+                    timeout {exit 1}
+                    eof {}
+                }
+                exit [lindex [wait] 3]
+                """#
+                try Data(dialogue.utf8).write(to: prompt)
+                try run("/usr/bin/expect", ["-f", prompt.path(percentEncoded: false), keychain, password])
+                try run("/usr/bin/codesign", ["--force", "--keychain", keychain, "--sign", identity, "--options", "runtime", "--timestamp=none",
+                                              "--identifier", AppIdentity.bundleIdentifier, application.path(percentEncoded: false)])
+                try BundleVerifier.verify(f.source)
+                let signed = try BundleVerifier.signingInformation(of: application)
+                let raw = try #require(signed[kSecCodeInfoFlags as String] as? UInt32)
+                let flags = SecCodeSignatureFlags(rawValue: raw)
+                #expect(flags.contains(.runtime) && !flags.contains(.adhoc))
+                #expect(signed[kSecCodeInfoIdentifier as String] as? String == AppIdentity.bundleIdentifier)
+                #expect(signed[kSecCodeInfoEntitlements as String] == nil && signed[kSecCodeInfoEntitlementsDict as String] == nil)
+                let refusal = #expect(throws: InstallFailure.self) { try BundleVerifier.verify(application) }
+                #expect(refusal?.message == "The application signing identifier, runtime flags or entitlements are unexpected.")
+            } cleanup: {
+                try run("/usr/bin/security", ["delete-keychain", keychain])
             }
         }
     }
@@ -240,7 +289,7 @@ struct SetupTests {
                     await #expect(throws: InstallFailure.self) { try await f.holding(operation, jobs: Jobs { Issue.record("Removed jobs while locked") }) }
                 }
             }
-            #expect(try Fixtures.entryIsAbsent(at: f.user.path(percentEncoded: false)))
+            #expect(try Fixtures.entryIsAbsent(at: Setup.directoryPath(f.user)))
             let journal = f.root.stateDirectory.appending(path: StateRoot.journalName)
             func save(_ bytes: Data) throws {
                 try f.root.withStateDirectory(create: true) {
@@ -316,6 +365,118 @@ struct SetupTests {
         }
     }
 
+    @Test func initialConfigAdmission() async throws {
+        try await SetupFixture.run { f in
+            try f.signedBundle()
+            let held = try await f.holding(), config = f.user.appending(path: StateRoot.configName)
+            try f.install(held)
+            #expect(try Data(contentsOf: config) == AppConfig.initialFileContents)
+            let custom = Data("owner configuration".utf8)
+            try f.write(custom, at: config, mode: 0o600)
+            let original = try f.inode(config)
+            try f.install(held)
+            #expect(try f.inode(config) == original && Data(contentsOf: config) == custom)
+            try f.root.withUserState(of: f.owner, create: false) { fd in
+                let file = try InstallDirectory(fd, at: f.user).file(StateRoot.configName)
+                try Setup.publishInitialConfig(file, owner: f.root.systemOwner)
+                #expect(try f.inode(config) == original && Data(contentsOf: config) == custom)
+                try #require(chmod(file.path, 0o644) == 0)
+                #expect(throws: SystemFailure.self) { try Setup.publishInitialConfig(file, owner: f.root.systemOwner) }
+                #expect(try f.inode(config) == original && Data(contentsOf: config) == custom)
+                #expect(try f.stages().isEmpty)
+            }
+            let target = f.base.appending(path: "private-config")
+            try FileManager.default.moveItem(at: config, to: target)
+            try #require(symlink(target.path(percentEncoded: false), config.path(percentEncoded: false)) == 0)
+            #expect(throws: SystemFailure.self) { try f.install(held) }
+            #expect(try Data(contentsOf: target) == custom && f.inode(target) == original)
+        }
+    }
+
+    @Test func guardBindsRoot() async throws {
+        try await SetupFixture.run { a in
+            let held = try await a.holding()
+            try await SetupFixture.run { b in
+                let saved = Data("sentinel".utf8)
+                try b.write(saved, at: b.root.sudoersFile)
+                let before = try b.inode(b.root.sudoersFile)
+                let attempted = #expect(throws: SystemFailure.self) { try b.install(held) }
+                #expect(attempted == SystemFailure(EPERM))
+                #expect(try Fixtures.entryIsAbsent(at: Setup.directoryPath(b.user)))
+                let removal = #expect(throws: SystemFailure.self) { try b.uninstall(held, purge: true) }
+                #expect(removal == SystemFailure(EPERM))
+                #expect(try b.inode(b.root.sudoersFile) == before && Data(contentsOf: b.root.sudoersFile) == saved)
+            }
+        }
+    }
+
+    @Test func directoryEntrySpelling() throws {
+        #expect(Setup.directoryPath(URL(filePath: "/", directoryHint: .isDirectory)) == "/")
+        #expect(Setup.directoryPath(URL(string: "file:///private/example///")!) == "/private/example")
+        try Fixtures.withRoot { root, owner in
+            let url = root.home(of: owner).appending(path: "dangling", directoryHint: .isDirectory)
+            let entry = Setup.directoryPath(url)
+            #expect(try Fixtures.entryIsAbsent(at: entry))
+            try #require(symlink("missing", entry) == 0)
+            #expect(try !Fixtures.entryIsAbsent(at: entry))
+        }
+    }
+
+    @Test func emptyBundleChainAndOptionalParents() async throws {
+        try await SetupFixture.run { f in
+            let held = try await f.holding()
+            try f.signedBundle()
+            try f.install(held)
+            #expect(f.root.helperDirectory.path(percentEncoded: false).utf8.last != 47)
+            let lines = try f.uninstall(held)
+            #expect(lines.contains("Removed privileged helper directory at \(Setup.directoryPath(f.root.helperDirectory))."))
+            for url in [f.root.application, f.root.helperDirectory] { #expect(try Fixtures.entryIsAbsent(at: Setup.directoryPath(url))) }
+            try FileManager.default.removeItem(at: f.user)
+            try FileManager.default.removeItem(at: f.root.sudoersFile.deletingLastPathComponent())
+            let absent = try f.uninstall(held, purge: true)
+            #expect(absent == ["No sudoers rule found at \(f.root.sudoersFile.path(percentEncoded: false))."])
+        }
+    }
+
+    @Test func missingAndUnsafeHome() async throws {
+        try await SetupFixture.run { f in
+            let held = try await f.holding(), saved = Data("rule".utf8)
+            try f.write(saved, at: f.root.sudoersFile)
+            let name = Setup.directoryPath(f.home)
+            try #require(chmod(name, 0o775) == 0)
+            #expect(throws: SystemFailure.self) { try f.uninstall(held) }
+            #expect(try Data(contentsOf: f.root.sudoersFile) == saved)
+            try FileManager.default.removeItem(at: f.home)
+            #expect(throws: SystemFailure.self) { try ShellIntegration.remove(for: f.owner, in: f.root) }
+            let missing = #expect(throws: InstallFailure.self) { try f.uninstall(held, purge: true) }
+            #expect(missing?.message == SystemFailure(ENOENT).message)
+            #expect(try Fixtures.entryIsAbsent(at: f.root.sudoersFile.path(percentEncoded: false)))
+        }
+    }
+
+    @Test(arguments: ["remove", "tmp"]) func uninstallRecoversResolverStages(_ suffix: String) async throws {
+        try await SetupFixture.run { f in
+            let held = try await f.holding(), domain = "case.edu", dir = f.root.resolverDirectory
+            let live = dir.appending(path: domain), stage = dir.appending(path: ".\(domain).\(UUID().uuidString).\(suffix)")
+            _ = try ResolverDirectory(root: f.root).install([domain], nameServers: ["192.0.2.1"])
+            let independent = Data("nameserver 192.0.2.2\n".utf8)
+            if suffix == "remove" { try FileManager.default.moveItem(at: live, to: stage) }
+            else { try f.write(independent, at: stage) }
+            let lines = try f.uninstall(held)
+            #expect(try Fixtures.entryIsAbsent(at: stage.path(percentEncoded: false)))
+            #expect(lines.contains("Removed resolver file at \(live.path(percentEncoded: false))."))
+            let notice = "Left unmanaged resolver file at \(live.path(percentEncoded: false))."
+            if suffix == "remove" {
+                #expect(try Fixtures.entryIsAbsent(at: live.path(percentEncoded: false)))
+                #expect(!lines.contains(notice))
+            } else {
+                #expect(try Data(contentsOf: live) == independent)
+                #expect(lines.contains(notice))
+            }
+            #expect(f.system.log.filter { $0.operation == .flush && !$0.after }.count == 1)
+        }
+    }
+
     @Test func purgeByName() async throws {
         try await SetupFixture.run { f in
             let held = try await f.holding("uninstall")
@@ -330,10 +491,12 @@ struct SetupTests {
             }
             try populate()
             #expect(try f.uninstall(held, purge: true).contains { $0.hasPrefix("Removed state directory at ") })
-            #expect(try Fixtures.entryIsAbsent(at: f.user.path(percentEncoded: false)))
+            #expect(try Fixtures.entryIsAbsent(at: Setup.directoryPath(f.user)))
             #expect(try !f.uninstall(held, purge: true).joined().contains("Removed state directory at "))
             try populate()
-            let other = ["note.txt", ".config.json.tmp", ".note.txt.\(uuid).tmp", ".config.json.\(uuid).remove", ".config.json.\(uuid.dropLast()).tmp"]
+            let canonical = ".config.json.AAAAAAAA-1111-4222-8333-123456789ABC.tmp"
+            try f.write(Data(), at: f.user.appending(path: canonical))
+            let other = ["note.txt", ".config.json.bbbbbbbb-1111-4222-8333-123456789abc.tmp", ".config.json.tmp", ".note.txt.\(uuid).tmp", ".config.json.\(uuid).remove", ".config.json.\(uuid.dropLast()).tmp"]
             let kept = Data("keep".utf8)
             for entry in other + ["folder/note"] { try f.write(kept, at: f.user.appending(path: entry)) }
             let link = f.user.appending(path: "outside")
@@ -347,6 +510,7 @@ struct SetupTests {
             #expect(mkfifo(fifo.path(percentEncoded: false), 0o600) == 0)
             let lines = try f.uninstall(held, purge: true)
             #expect(lines.contains { $0.hasSuffix("because it is not empty. Uninstall removes only the files cwru-ovpn created there.") })
+            #expect(try Fixtures.entryIsAbsent(at: f.user.appending(path: canonical).path(percentEncoded: false)))
             for entry in other + ["folder/note"] { #expect(try Data(contentsOf: f.user.appending(path: entry)) == kept) }
             #expect(try Data(contentsOf: outside) == kept)
             #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path(percentEncoded: false)) == "/etc")

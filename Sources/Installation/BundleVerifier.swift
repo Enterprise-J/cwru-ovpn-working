@@ -9,7 +9,10 @@ package enum BundleVerifier {
         let expected = ["CFBundleIdentifier": AppIdentity.bundleIdentifier, "CFBundleExecutable": AppIdentity.executableName,
                         "CFBundleName": AppIdentity.bundleName.description, "CFBundlePackageType": "APPL",
                         "CFBundleVersion": AppIdentity.version.description, "CFBundleShortVersionString": AppIdentity.version.description]
-        guard let info = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
+        let decoded: Any
+        do { decoded = try PropertyListSerialization.propertyList(from: data, format: nil) }
+        catch { throw InstallFailure(Message(error)) }
+        guard let info = decoded as? [String: Any],
               expected.allSatisfy({ (info[$0.key] as? String)?.utf8.elementsEqual($0.value.utf8) == true }),
               let agent = info["LSUIElement"] as? NSNumber, CFGetTypeID(agent) == CFBooleanGetTypeID(), agent.boolValue else {
             throw InstallFailure("The application bundle identity does not match this executable.")
@@ -22,7 +25,7 @@ package enum BundleVerifier {
               SecCodeSignatureFlags(rawValue: flags).contains(required),
               let identifier = signing[kSecCodeInfoIdentifier as String] as? String,
               identifier.utf8.elementsEqual(AppIdentity.bundleIdentifier.utf8),
-              signing[kSecCodeInfoEntitlementsDict as String] == nil ||
+              (signing[kSecCodeInfoEntitlementsDict as String] == nil && signing[kSecCodeInfoEntitlements as String] == nil) ||
                   (signing[kSecCodeInfoEntitlementsDict as String] as? NSDictionary)?.count == 0 else {
             throw InstallFailure("The application signing identifier, runtime flags or entitlements are unexpected.")
         }
@@ -31,11 +34,11 @@ package enum BundleVerifier {
     static func signingInformation(of application: URL) throws -> [String: Any] {
         var code: SecStaticCode?, metadata: CFDictionary?
         let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode)
-        guard SecStaticCodeCreateWithPath(application as CFURL, [], &code) == errSecSuccess, let code,
-              SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess else {
+        guard SecStaticCodeCreateWithPath(application as CFURL, [], &code) == errSecSuccess,
+              SecStaticCodeCheckValidity(code!, flags, nil) == errSecSuccess else {
             throw InstallFailure("The application signature is invalid.")
         }
-        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &metadata) == errSecSuccess,
+        guard SecCodeCopySigningInformation(code!, SecCSFlags(rawValue: kSecCSSigningInformation), &metadata) == errSecSuccess,
               let signing = metadata as? [String: Any] else {
             throw InstallFailure("The application signing identifier, runtime flags or entitlements are unexpected.")
         }
