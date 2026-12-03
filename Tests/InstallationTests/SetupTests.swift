@@ -8,6 +8,16 @@ import TestSupport
 import Testing
 @testable import Installation
 
+private func sign(phase: String, arguments: [String]) throws {
+    let result = try CommandRunner().run(
+        "/bin/sh",
+        ["-c", #"exec /usr/bin/codesign "$@" 2>&1"#, "codesign"] + arguments,
+        allowNonZero: true, until: .now + .seconds(30)
+    )
+    try #require(result.termination == .exited(0),
+                 "\(phase) /usr/bin/codesign \(result.termination)\n\(result.stdout)")
+}
+
 private struct Jobs: JobLaunching {
     var removed: @Sendable () throws -> Void = {}
     func submit(_ job: LaunchdJob, arguments: [String], holding lock: LifecycleLock, until deadline: ContinuousClock.Instant) throws {
@@ -62,7 +72,7 @@ private struct SetupFixture: Sendable {
         try Data("int main(void) { return 0; }\n".utf8).write(to: c)
         let runner = CommandRunner()
         try runner.run("/usr/bin/env", ["TMPDIR=" + directoryPath(base), "/usr/bin/clang", c.path(percentEncoded: false), "-o", executable.path(percentEncoded: false)], until: .now + .seconds(30))
-        try runner.run("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", "--timestamp=none", directoryPath(source)], until: .now + .seconds(30))
+        try sign(phase: "ad hoc", arguments: ["--force", "--sign", "-", "--options", "runtime", "--timestamp=none", directoryPath(source)])
     }
 
     @discardableResult
@@ -251,8 +261,8 @@ struct SetupTests {
                 """#
                 try Data(dialogue.utf8).write(to: prompt)
                 try run("/usr/bin/expect", ["-f", prompt.path(percentEncoded: false), keychain, password])
-                try run("/usr/bin/codesign", ["--force", "--keychain", keychain, "--sign", identity, "--options", "runtime", "--timestamp=none",
-                                              "--identifier", AppIdentity.bundleIdentifier, directoryPath(application)])
+                try sign(phase: "certificate", arguments: ["--force", "--keychain", keychain, "--sign", identity, "--options", "runtime", "--timestamp=none",
+                                                           "--identifier", AppIdentity.bundleIdentifier, directoryPath(application)])
                 try BundleVerifier.verify(f.source)
                 let signed = try BundleVerifier.signingInformation(of: application)
                 let raw = try #require(signed[kSecCodeInfoFlags as String] as? UInt32)
