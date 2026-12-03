@@ -18,7 +18,7 @@ package enum AnchoredFileIO {
 
     package static func withAncestor<T>(at directory: URL, systemOwner: FileOwner, requireSystemOwner: Bool = false,
                                         _ body: (Int32) throws -> T) throws -> T {
-        let path = directory.path(percentEncoded: false).utf8
+        let path = directoryPath(directory).utf8
         guard path.first == 47 else { throw SystemFailure(EINVAL) }
         var descriptor = try FileIO.checked(open("/", directoryFlags))
         defer { close(descriptor) }

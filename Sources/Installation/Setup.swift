@@ -157,12 +157,11 @@ package enum Setup {
             try BundleVerifier.verify(root.application)
         } editShell: { changes in
             let home = try ShellIntegration.home(for: owner, in: root)
-            for name in try ShellIntegration.startupFiles(for: owner, homeDirectory: home.fd) {
+            for name in try ShellIntegration.startupFiles(for: owner, homeDirectory: home.fd, homeURL: home.url) {
                 let file = home.file(name)
-                if let change = try ShellIntegration.edit(file, original: ShellIntegration.snapshot(file, owner: identity), helper: shell.path, owner: identity) {
-                    changes.append(change)
-                    shortcuts.append("Installed cwru-ovpn shell shortcuts in \(path: file.path).")
-                }
+                let change = try ShellIntegration.edit(file, original: ShellIntegration.snapshot(file, owner: identity), helper: shell.path, owner: identity)
+                changes.append(change)
+                shortcuts.append("Installed cwru-ovpn shell shortcuts in \(path: file.path).")
             }
         }
         let approval: Message = approved == nil
@@ -217,7 +216,13 @@ package enum Setup {
         let signature = try existing(layout.signature, in: contents)
         let bin = try existing(layout.bin, in: contents)
         let stateParent = try ifPresent { try ancestor(root.stateDirectory.deletingLastPathComponent(), root: root) }
-        let state = try ifPresent { try root.withStateDirectory(create: false) { try InstallDirectory($0, at: root.stateDirectory) } }
+        let state = try stateParent.flatMap { parent in
+            try ifPresent {
+                try AnchoredFileIO.withDirectory(in: parent.fd, name: root.stateDirectory.lastPathComponent, owner: root.systemOwner, mode: 0o700, create: false) {
+                    try InstallDirectory($0, at: root.stateDirectory)
+                }
+            }
+        }
         let resolvers = ResolverDirectory(root: root)
         if let failure = resolvers.scan().failure { throw InstallFailure(failure) }
         let homeCheck = Result { try ShellIntegration.home(for: owner, in: root) }

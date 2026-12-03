@@ -55,6 +55,11 @@ struct ShellIntegrationTests {
             let failure = #expect(throws: InstallFailure.self) { try choices("/bin/bash", descriptor: file) }
             #expect(failure?.message.text == "Failed to open \(profile.path): \(SystemFailure(ENOTDIR).message.text)")
             #expect(try choices("/bin/zsh", descriptor: file) == [".zshrc"])
+            let bash = Account(uid: owner.uid, gid: owner.gid, name: owner.name, home: owner.home, shell: "/bin/bash")
+            let overrideFailure = #expect(throws: InstallFailure.self) {
+                try ShellIntegration.startupFiles(for: bash, homeDirectory: file, homeURL: home.url)
+            }
+            #expect(overrideFailure?.message.text == "Failed to open \(profile.path): \(SystemFailure(ENOTDIR).message.text)")
         }
     }
 
@@ -75,8 +80,7 @@ struct ShellIntegrationTests {
             }
             let original = try inode(name.path)
             func edit(_ old: Data?) throws -> InstallChange {
-                let result = try ShellIntegration.edit(name, original: old, helper: helper, owner: id)
-                return try #require(result)
+                try ShellIntegration.edit(name, original: old, helper: helper, owner: id)
             }
             let replaced = try edit(before)
             guard case .exchanged(let backup) = replaced.kind else { Issue.record("Missing rc backup"); return }
@@ -192,14 +196,14 @@ struct ShellIntegrationTests {
             for text in [start, end, "\(start)\n\(start)\n\(end)", "\(start)\n\(end)\n\(end)", "\(end)\n\(start)", "\(start)\n\(end)\n\(start)\n\(end)"] {
                 let old = Data(text.utf8)
                 try old.write(to: url)
-                for helper in [nil, "/tool"] {
-                    #expect(throws: InstallFailure.self) { try ShellIntegration.edit(file, original: old, helper: helper, owner: id) }
-                    #expect(try Data(contentsOf: url) == old)
-                }
+                #expect(throws: InstallFailure.self) { try ShellIntegration.edit(file, original: old, helper: "/tool", owner: id) }
+                #expect(try Data(contentsOf: url) == old)
+                #expect(throws: InstallFailure.self) { try ShellIntegration.removeBlock(file, original: old, owner: id) }
+                #expect(try Data(contentsOf: url) == old)
             }
             let old = Data("last line".utf8)
             try old.write(to: url)
-            try ShellIntegration.edit(file, original: old, helper: "/tool", owner: id)?.release()
+            try ShellIntegration.edit(file, original: old, helper: "/tool", owner: id).release()
             #expect(try Data(contentsOf: url) == Data("last line\n\(start)\n. '/tool'\n\(end)\n".utf8))
         }
     }

@@ -293,29 +293,40 @@ struct SetupTests {
     }
 
     @Test func busyAndRecoveryOrder() async throws {
+        func saveJournal(_ bytes: Data, in root: StateRoot) throws {
+            try root.withStateDirectory(create: true) {
+                try AnchoredFileIO.writeOwnedRegularFileAtomically(bytes, in: $0, name: StateRoot.journalName, owner: root.systemOwner)
+            }
+        }
         try await SetupFixture.run { f in
-            do {
-                let held = try LifecycleLock(in: f.root)
-                defer { withExtendedLifetime(held) {} }
-                for operation in ["setup", "uninstall"] {
-                    await #expect(throws: InstallFailure.self) { try await f.holding(operation, jobs: Jobs { Issue.record("Removed jobs while locked") }) }
+            let held = try LifecycleLock(in: f.root)
+            defer { withExtendedLifetime(held) {} }
+            for operation in ["setup", "uninstall"] {
+                let refusal = await #expect(throws: InstallFailure.self) {
+                    try await f.holding(operation, jobs: Jobs { Issue.record("Removed jobs while locked") })
                 }
+                #expect(refusal?.message.text == "Disconnect the active VPN session before running \(operation).")
             }
             #expect(try Fixtures.entryIsAbsent(at: directoryPath(f.user)))
-            let journal = f.root.stateDirectory.appending(path: StateRoot.journalName)
-            func save(_ bytes: Data) throws {
-                try f.root.withStateDirectory(create: true) {
-                    try AnchoredFileIO.writeOwnedRegularFileAtomically(bytes, in: $0, name: StateRoot.journalName, owner: f.root.systemOwner)
-                }
+        }
+        try await SetupFixture.run { f in
+            try saveJournal(Data("invalid".utf8), in: f.root)
+            let refusal = await #expect(throws: InstallFailure.self) {
+                try await f.holding(jobs: Jobs { Issue.record("Removed jobs after failed recovery") })
             }
-            try save(Data("invalid".utf8))
-            await #expect(throws: InstallFailure.self) { try await f.holding(jobs: Jobs { Issue.record("Removed jobs after failed recovery") }) }
+            #expect(refusal?.message == JSONFault.invalid.message)
+        }
+        try await SetupFixture.run { f in
+            let journal = f.root.stateDirectory.appending(path: StateRoot.journalName)
             let record: [String: Any] = ["session": UUID().uuidString, "owner": f.owner.uid, "resolverDomains": [], "serviceChanges": [], "ipv6Rejects": [], "transportRoutes": []]
-            try save(JSONSerialization.data(withJSONObject: record))
-            _ = try await f.holding(jobs: Jobs {
-                let absent = try Fixtures.entryIsAbsent(at: journal.path(percentEncoded: false))
-                #expect(absent)
-            })
+            try saveJournal(JSONSerialization.data(withJSONObject: record), in: f.root)
+            try await confirmation("Removed jobs after recovery") { removed in
+                _ = try await f.holding(jobs: Jobs {
+                    let absent = try Fixtures.entryIsAbsent(at: journal.path(percentEncoded: false))
+                    #expect(absent)
+                    removed.confirm()
+                })
+            }
         }
     }
 
@@ -440,6 +451,13 @@ struct SetupTests {
             let helperPath = directoryPath(f.root.helperDirectory)
             #expect(!f.root.helperDirectory.hasDirectoryPath)
             try f.root.withStateDirectory(create: true) { _ in }
+            let statePath = directoryPath(f.root.stateDirectory)
+            let sudoers = try Data(contentsOf: f.root.sudoersFile)
+            try #require(chmod(statePath, 0o755) == 0)
+            let refusal = #expect(throws: SystemFailure.self) { try f.uninstall(held) }
+            #expect(refusal == SystemFailure(EPERM))
+            #expect(try Data(contentsOf: f.root.sudoersFile) == sudoers)
+            try #require(chmod(statePath, 0o700) == 0)
             let lines = try f.uninstall(held)
             #expect(lines.contains("Removed privileged state directory at \(directoryPath(f.base))/state."))
             #expect(lines.contains("Removed privileged helper directory at \(helperPath)."))

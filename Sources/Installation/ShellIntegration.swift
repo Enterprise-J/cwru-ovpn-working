@@ -42,13 +42,17 @@ package enum ShellIntegration {
     }
 
     package static func startupFiles(for owner: Account, homeDirectory: Int32) throws -> [String] {
+        try startupFiles(for: owner, homeDirectory: homeDirectory, homeURL: owner.home)
+    }
+
+    static func startupFiles(for owner: Account, homeDirectory: Int32, homeURL: URL) throws -> [String] {
         guard owner.shell.utf8.split(separator: 47).last?.elementsEqual("bash".utf8) == true else { return [".zshrc"] }
         for name in loginFiles {
             var info = stat()
             guard fstatat(homeDirectory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
                 let code = errno
                 if code == ENOENT { continue }
-                throw openFailure(owner.home.appending(path: name, directoryHint: .notDirectory).path(percentEncoded: false), code)
+                throw openFailure(homeURL.appending(path: name, directoryHint: .notDirectory).path(percentEncoded: false), code)
             }
             if info.st_mode & S_IFMT == S_IFREG, info.st_uid == owner.uid, info.st_mode & S_IRUSR != 0 { return [name, ".bashrc"] }
         }
@@ -93,7 +97,7 @@ package enum ShellIntegration {
         return data
     }
 
-    private static func render(_ original: Data, helper: String?) throws -> Data? {
+    private static func markers(in original: Data) throws -> (block: Range<Int>?, ending: String) {
         var start: Int?, finish: Int?, firstLine = true, ending = "\n"
         var pos = original.startIndex
         while pos < original.endIndex {
@@ -114,23 +118,32 @@ package enum ShellIntegration {
             firstLine = false
             pos = next
         }
-        guard start == nil || finish != nil else { throw InstallFailure("The shell configuration contains malformed cwru-ovpn markers: orphan start marker") }
-        guard helper != nil || start != nil else { return nil }
-        var replacement = Data()
-        if let helper {
-            if start == nil, !original.isEmpty, original.last != 10 { replacement.append(contentsOf: ending.utf8) }
-            let quoted = helper.utf8.split(separator: 39, omittingEmptySubsequences: false)
-                .map { String(decoding: $0, as: UTF8.self) }.joined(separator: "'\"'\"'")
-            replacement.append(contentsOf: [startMarker, ". '\(quoted)'", endMarker, ""].joined(separator: ending).utf8)
-        }
-        var result = original
-        result.replaceSubrange((start ?? original.endIndex)..<(finish ?? original.endIndex), with: replacement)
-        return result
+        guard let start else { return (nil, ending) }
+        guard let finish else { throw InstallFailure("The shell configuration contains malformed cwru-ovpn markers: orphan start marker") }
+        return (start..<finish, ending)
     }
 
-    static func edit(_ file: InstallName, original: Data?, helper: String?, owner: FileOwner) throws -> InstallChange? {
-        guard let data = try render(original ?? Data(), helper: helper) else { return nil }
+    static func edit(_ file: InstallName, original: Data?, helper: String, owner: FileOwner) throws -> InstallChange {
+        var data = original ?? Data()
+        let (block, ending) = try markers(in: data)
+        var replacement = Data()
+        if block == nil, !data.isEmpty, data.last != 10 { replacement.append(contentsOf: ending.utf8) }
+        let quoted = helper.utf8.split(separator: 39, omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }.joined(separator: "'\"'\"'")
+        replacement.append(contentsOf: [startMarker, ". '\(quoted)'", endMarker, ""].joined(separator: ending).utf8)
+        data.replaceSubrange(block ?? data.endIndex..<data.endIndex, with: replacement)
         guard data.count <= limit else { throw InstallFailure("Refusing to write \(path: file.path): content exceeds \(limit) bytes.") }
+        return try replace(file, original: original, with: data, owner: owner)
+    }
+
+    static func removeBlock(_ file: InstallName, original: Data?, owner: FileOwner) throws -> InstallChange? {
+        guard let original, let block = try markers(in: original).block else { return nil }
+        var data = original
+        data.removeSubrange(block)
+        return try replace(file, original: original, with: data, owner: owner)
+    }
+
+    private static func replace(_ file: InstallName, original: Data?, with data: Data, owner: FileOwner) throws -> InstallChange {
         let dir = file.directory
         let stage: InstallName
         if original != nil {
@@ -168,7 +181,7 @@ package enum ShellIntegration {
         for name in candidates {
             let file = directory.file(name)
             do {
-                if let change = try edit(file, original: snapshot(file, owner: owner), helper: nil, owner: owner) {
+                if let change = try removeBlock(file, original: snapshot(file, owner: owner), owner: owner) {
                     updated.append(directory.url.appending(path: name, directoryHint: .notDirectory))
                     try change.release()
                 }

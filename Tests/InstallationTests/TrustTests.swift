@@ -50,9 +50,12 @@ struct TrustTests {
         invalidPath[24 + "/usr/lib/".utf8.count] = 0xff
         let decoding = #expect(throws: InstallFailure.self) { try ExecutableTrust.validate(executable([dyld, invalidPath])) }
         #expect(decoding?.message == "Could not validate the executable for passwordless installation.")
-        var oversized = good
-        oversized.append(Data(count: AppIdentity.maximumExecutableBytes + 1 - good.count))
-        #expect(throws: InstallFailure.self) { try ExecutableTrust.validate(oversized) }
+        var padded = good
+        padded.append(Data(count: 67_108_864 - good.count))
+        try ExecutableTrust.validate(padded)
+        padded.append(0)
+        let tooLarge = #expect(throws: InstallFailure.self) { try ExecutableTrust.validate(padded) }
+        #expect(tooLarge?.message == "Could not validate the executable for passwordless installation.")
         for index in [0, 4, 12, 16, 20] {
             var invalid = good
             invalid[index] ^= 0x7f
