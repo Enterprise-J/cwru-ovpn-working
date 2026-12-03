@@ -2,7 +2,7 @@ import Foundation
 import Model
 @testable import Networking
 import Synchronization
-import SystemAccess
+@testable import SystemAccess
 import TestSupport
 import Testing
 
@@ -32,7 +32,7 @@ struct SplitPolicyTests {
             _ = try await f.enforce(.split)
             #expect(!f.system.snapshot.routes.contains { $0.destination == .ipv4(IPRoute.canonicalIPv4("8/8")!) })
             #expect(try files.status(of: "case.edu", expecting: files.contents(domain: "case.edu", nameServers: CampusNetworkPolicy.fixedDNSServers)) == .matching)
-            #expect(!FileManager.default.fileExists(atPath: f.root.resolverDirectory.appending(path: "old.test").path(percentEncoded: false)))
+            #expect(try Fixtures.entryIsAbsent(at: directoryPath(f.root.resolverDirectory.appending(path: "old.test"))))
         }
     }
 
@@ -86,7 +86,8 @@ struct SplitPolicyTests {
                     guard case .ok = result else { Issue.record("Scoped competitor blocked split"); return }
                 } else {
                     guard case .failed = result else { Issue.record("Unsafe split was accepted"); return }
-                    #expect(!FileManager.default.fileExists(atPath: directoryPath(f.root.resolverDirectory)))
+                    let absent = try Fixtures.entryIsAbsent(at: directoryPath(f.root.resolverDirectory))
+                    #expect(absent)
                 }
                 #expect((f.system.snapshot.routes + f.system.snapshot.invalidIPv4 + f.system.snapshot.invalidIPv6).contains(entry))
             }

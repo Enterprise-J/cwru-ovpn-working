@@ -5,6 +5,16 @@ import Networking
 import SystemAccess
 
 package enum Fixtures {
+    package static func entryIsAbsent(at path: String) throws -> Bool {
+        try path.withCString { name in
+            var info = stat()
+            if lstat(name, &info) == 0 { return false }
+            let code = errno
+            guard code == ENOENT else { throw SystemFailure(code) }
+            return true
+        }
+    }
+
     private static func temporaryRoot() throws -> (StateRoot, Account, URL) {
         let account = try Invoker.account(uid: geteuid())
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))

@@ -25,19 +25,22 @@ struct ProcessTests {
         @Test func unlockedOrReplaced() throws {
             try Fixtures.withRoot { root, _ in
                 let sender = try LifecycleLock(in: root)
-                let displaced = try FileIO.checked(fcntl(sender.descriptor, F_DUPFD_CLOEXEC, 180))
                 try FileManager.default.moveItem(at: root.lockFile, to: root.lockFile.appendingPathExtension("old"))
                 let replacement = try LifecycleLock(in: root)
-                withExtendedLifetime((sender, replacement)) {
+                try withExtendedLifetime((sender, replacement)) {
+                    let displaced = try FileIO.checked(fcntl(sender.descriptor, F_DUPFD_CLOEXEC, 180))
                     #expect(throws: SystemFailure.self) { try LifecycleLock(adopting: displaced, in: root) }
                     #expect(fcntl(displaced, F_GETFD) == -1 && errno == EBADF)
                 }
             }
             try Fixtures.withRoot { root, _ in
                 _ = try LifecycleLock(in: root)
-                let original = try FileIO.checked(open(root.lockFile.path(percentEncoded: false), O_RDWR | O_CLOEXEC))
-                let unlocked = try FileIO.checked(fcntl(original, F_DUPFD_CLOEXEC, 181))
-                close(original)
+                let unlocked: Int32
+                do {
+                    let original = try FileIO.checked(open(root.lockFile.path(percentEncoded: false), O_RDWR | O_CLOEXEC))
+                    defer { close(original) }
+                    unlocked = try FileIO.checked(fcntl(original, F_DUPFD_CLOEXEC, 181))
+                }
                 #expect(throws: SystemFailure.self) { try LifecycleLock(adopting: unlocked, in: root) }
                 #expect(fcntl(unlocked, F_GETFD) == -1 && errno == EBADF)
             }

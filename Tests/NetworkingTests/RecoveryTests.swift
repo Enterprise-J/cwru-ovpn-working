@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import Model
 import Synchronization
-import SystemAccess
+@testable import SystemAccess
 import TestSupport
 import Testing
 @testable import Networking
@@ -101,7 +101,7 @@ struct RecoveryTests {
             try JournalStore.write(j, durable: true, in: f.root, holding: f.lock)
             #expect(await f.recover() == .restored(owner: j.owner))
             #expect(!f.system.log.contains { $0.operation == .replace("gone", .dns) })
-            #expect(!FileManager.default.fileExists(atPath: directoryPath(f.root.userState(of: f.owner))))
+            #expect(try Fixtures.entryIsAbsent(at: directoryPath(f.root.userState(of: f.owner))))
         }
     }
 
@@ -290,7 +290,7 @@ extension RecoveryTests {
             #expect(throws: SystemFailure(ENOENT)) { try StatusStore.write(status, for: owner, in: root) }
             guard case .absent = StatusStore.read(for: owner, in: root) else { Issue.record("Missing state was visible"); return }
             StatusStore.remove(for: owner, in: root)
-            #expect(!FileManager.default.fileExists(atPath: directoryPath(dir)))
+            #expect(try Fixtures.entryIsAbsent(at: directoryPath(dir)))
             _ = try root.withUserState(of: owner, create: true) { _ in () }
             let tooBig = StatusProjection(session: status.session, phase: .connected, configFilePath: String(repeating: "a", count: 16384))
             #expect(throws: NetworkFailure.self) { try StatusStore.write(tooBig, for: owner, in: root) }

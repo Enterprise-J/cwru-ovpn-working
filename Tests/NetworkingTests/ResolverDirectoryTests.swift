@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import Model
-import SystemAccess
+@testable import SystemAccess
 import TestSupport
 import Testing
 @testable import Networking
@@ -37,7 +37,7 @@ struct ResolverDirectoryTests {
             let files = ResolverDirectory(root: root), domain = "case.edu"
             let invalid = "198.51.100.256"
             #expect(throws: NetworkFailure.self) { try files.install([domain], nameServers: [invalid]) }
-            #expect(!FileManager.default.fileExists(atPath: directoryPath(root.resolverDirectory)))
+            #expect(try Fixtures.entryIsAbsent(at: directoryPath(root.resolverDirectory)))
             _ = try files.install([domain], nameServers: [invalid, "001.001.001.001", "1.1.1.1"])
             let data = try Data(contentsOf: root.resolverDirectory.appending(path: domain))
             let lines = data.split(whereSeparator: { $0 == 13 || $0 == 10 })
@@ -66,6 +66,19 @@ struct ResolverDirectoryTests {
         }
     }
 
+    @Test func entryAbsence() throws {
+        try Fixtures.withRoot { root, _ in
+            let path = directoryPath(root.resolverDirectory)
+            guard symlink("missing", path) == 0 else { throw SystemFailure() }
+            #expect(try !Fixtures.entryIsAbsent(at: path))
+            guard unlink(path) == 0 else { throw SystemFailure() }
+            #expect(try Fixtures.entryIsAbsent(at: path))
+            try Data().write(to: root.lockFile)
+            let child = root.lockFile.appending(path: "child")
+            #expect(throws: SystemFailure(ENOTDIR)) { try Fixtures.entryIsAbsent(at: directoryPath(child)) }
+        }
+    }
+
     @Test func verifyDisplacedAndRollbackRemoval() throws {
         try Fixtures.withRoot { root, _ in
             let files = ResolverDirectory(root: root), domain = "case.edu"
@@ -73,6 +86,7 @@ struct ResolverDirectoryTests {
             _ = try files.install([domain], nameServers: ["::1"])
             let original = try Data(contentsOf: url), independent = Data("independent".utf8)
             let fd = open(directoryPath(dir), O_RDONLY | O_DIRECTORY)
+            guard fd != -1 else { throw SystemFailure() }
             defer { close(fd) }
             let stage = ".\(domain).\(UUID()).tmp"
             try independent.write(to: dir.appending(path: stage))
@@ -103,7 +117,7 @@ struct ResolverDirectoryTests {
                 for bytes in [Data(), Data("# Managed".utf8), Data(ResolverDirectory.marker.utf8), managed] {
                     try writeResolverFixture(bytes, to: stage)
                     try recover()
-                    #expect(!FileManager.default.fileExists(atPath: stage.path(percentEncoded: false)))
+                    #expect(try Fixtures.entryIsAbsent(at: directoryPath(stage)))
                 }
                 try FileManager.default.removeItem(at: url)
                 if suffix == "remove" {

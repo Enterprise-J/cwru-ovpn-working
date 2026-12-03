@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import Model
 import Synchronization
-import SystemAccess
+@testable import SystemAccess
 import TestSupport
 import Testing
 @testable import Networking
@@ -28,7 +28,8 @@ struct FullIPv6PolicyTests {
                 let before = try f.journal
                 guard case .failed = await f.engine.enforce(.full, tunnel: f.tunnel, signInPending: false) else { Issue.record("Unsupported uplink accepted"); return }
                 #expect(try f.journal == before)
-                #expect(f.system.snapshot.routes.count == 1 && !FileManager.default.fileExists(atPath: directoryPath(f.root.resolverDirectory)))
+                #expect(f.system.snapshot.routes.count == 1)
+                #expect(try Fixtures.entryIsAbsent(at: directoryPath(f.root.resolverDirectory)))
             }
         }
     }

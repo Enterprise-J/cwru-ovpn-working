@@ -118,7 +118,7 @@ extension ProcessTests {
                     if job == .watchdog {
                         #expect(throws: SystemFailure(EIO)) { try launcher.submit(job, arguments: arguments, holding: lock, until: deadline) }
                     } else { try launcher.submit(job, arguments: arguments, holding: lock, until: deadline) }
-                    #expect(!FileManager.default.fileExists(atPath: file.path(percentEncoded: false)))
+                    #expect(try Fixtures.entryIsAbsent(at: directoryPath(file)))
                 }
                 #expect(calls.withLock { $0 } == ["io.github.enterprise-j.cwru-ovpn.controller", "io.github.enterprise-j.cwru-ovpn.watchdog"])
             }

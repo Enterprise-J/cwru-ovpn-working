@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import Model
-import SystemAccess
+@testable import SystemAccess
 import Synchronization
 import TestSupport
 import Testing
@@ -315,7 +315,7 @@ struct EngineTests {
                     _ = try await engine.open(session: UUID(), owner: owner.uid, mode: .split)
                     Issue.record("Opened a session on an invalid physical network")
                 } catch let error as NetworkFailure { #expect(error.message == NetworkFailure.physical.message) }
-                #expect(!FileManager.default.fileExists(atPath: root.stateDirectory.appending(path: StateRoot.journalName).path(percentEncoded: false)))
+                #expect(try Fixtures.entryIsAbsent(at: directoryPath(root.stateDirectory.appending(path: StateRoot.journalName))))
             }
         }
     }
@@ -985,7 +985,7 @@ extension EngineTests {
                     await #expect(throws: NetworkFailure.self) { try await engine.open(session: UUID(), owner: owner.uid, mode: .split) }
                 }
                 try await engine.retire(keepingEmptyJournal: false)
-                #expect(!FileManager.default.fileExists(atPath: directoryPath(root.stateDirectory)))
+                #expect(try Fixtures.entryIsAbsent(at: directoryPath(root.stateDirectory)))
             }
         }
     }

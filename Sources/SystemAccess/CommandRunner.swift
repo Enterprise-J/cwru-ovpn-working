@@ -94,8 +94,7 @@ package struct CommandRunner: Sendable {
         if code != 0 { throw SystemFailure(code) }
     }
 
-    private static func start(_ path: String, _ arguments: [String], environment: [String: String],
-                              input: Int32?, output: Int32?) throws -> pid_t {
+    private static func start(_ path: String, _ arguments: [String], output: Int32) throws -> pid_t {
         guard path.utf8.first == 47 else { throw SystemFailure(EINVAL) }
         let argv = try CStringVector([path] + arguments)
         defer { argv.release() }
@@ -107,20 +106,13 @@ package struct CommandRunner: Sendable {
         try success(posix_spawnattr_init(&attributes))
         defer { posix_spawnattr_destroy(&attributes) }
         try success(posix_spawn_file_actions_addchdir(&actions, "/"))
-        var copies = [Int32]()
-        defer { for fd in copies { close(fd) } }
-        for (stream, source, access) in [(STDIN_FILENO, input, O_RDONLY), (STDOUT_FILENO, output, O_WRONLY),
-                                          (STDERR_FILENO, nil, O_WRONLY)] {
-            if var source {
-                if source <= STDERR_FILENO {
-                    source = try FileIO.checked(fcntl(source, F_DUPFD_CLOEXEC, STDERR_FILENO + 1))
-                    copies.append(source)
-                }
-                try success(posix_spawn_file_actions_adddup2(&actions, source, stream))
-            } else {
-                try success(posix_spawn_file_actions_addopen(&actions, stream, "/dev/null", access, 0))
-            }
+        if output == STDOUT_FILENO {
+            try success(posix_spawn_file_actions_addinherit_np(&actions, output))
+        } else {
+            try success(posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO))
         }
+        try success(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0))
+        try success(posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0))
         var defaults = sigset_t(), mask = sigset_t()
         sigemptyset(&defaults)
         sigemptyset(&mask)
@@ -135,10 +127,6 @@ package struct CommandRunner: Sendable {
             try envp.withPointers { ev in try success(posix_spawn(&pid, path, &actions, &attributes, av, ev)) }
         }
         return pid
-    }
-
-    package static func spawn(_ path: String, _ arguments: [String], environment: [String: String], input: Int32?) throws -> pid_t {
-        try start(path, arguments, environment: environment, input: input, output: nil)
     }
 
     static func reap(_ pid: pid_t) throws -> CommandTermination {
@@ -220,7 +208,7 @@ package struct CommandRunner: Sendable {
         let pid: pid_t
         do {
             try watch(queue, reader, EVFILT_READ)
-            pid = try start(path, arguments, environment: environment, input: nil, output: writer)
+            pid = try start(path, arguments, output: writer)
         } catch {
             close(writer)
             throw error

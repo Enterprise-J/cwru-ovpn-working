@@ -32,7 +32,8 @@ struct IdentityAndSystemTests {
         var buffer = [CChar](repeating: 0, count: 65536)
         try buffer.withUnsafeMutableBufferPointer { bytes in
             try #require(getpwuid_r(account.uid, &record, bytes.baseAddress!, bytes.count, &match) == 0 && match != nil)
-            #expect(directoryPath(account.home) == String(cString: record.pw_dir))
+            let expectedHome = URL(filePath: String(cString: record.pw_dir), directoryHint: .isDirectory)
+            #expect(account.home == expectedHome)
             #expect(account.shell == String(cString: record.pw_shell))
         }
     }
@@ -49,14 +50,6 @@ struct IdentityAndSystemTests {
         }
         let empty = URL(filePath: "", directoryHint: .isDirectory)
         #expect(Invoker.expand("~", home: empty).utf8.elementsEqual(FileManager.default.currentDirectoryPath.utf8))
-    }
-
-    @Test func interfaceEnvironment() throws {
-        for (spelling, expected) in [("/Users/x///", "/Users/x"), ("/", "/")] {
-            let owner = Account(uid: 501, gid: 20, name: "x", home: URL(filePath: spelling, directoryHint: .isDirectory), shell: "/bin/sh")
-            let home = try #require(UserProcess.environment(for: owner)["HOME"])
-            #expect(home.utf8.elementsEqual(expected.utf8))
-        }
     }
 
     @Test func stampAndLiveness() throws {

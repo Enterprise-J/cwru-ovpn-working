@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import Model
-import SystemAccess
+@testable import SystemAccess
 import TestSupport
 import Testing
 @testable import Networking
