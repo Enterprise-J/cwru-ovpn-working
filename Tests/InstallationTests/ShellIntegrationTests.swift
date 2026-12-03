@@ -14,8 +14,9 @@ struct ShellIntegrationTests {
             try Data(script.utf8).write(to: helper)
             let original = Data("# fixture\r\n".utf8)
             try original.write(to: home.url.appending(path: rc.name))
+            try #require(chmod(rc.path, 0o600) == 0)
             try ShellIntegration.edit(rc, original: original, helper: helper.path(percentEncoded: false), owner: root.systemOwner).release()
-            for shell in ["/bin/zsh", "/bin/bash"] {
+            for (shell, option) in [("/bin/zsh", "-fc"), ("/bin/bash", "-c")] {
                 let body = #"""
                 . "$1"
                 sudo() { printf '%s\n' "$*"; }
@@ -25,7 +26,7 @@ struct ShellIntegrationTests {
                   [ "$?" -eq 2 ] || exit 8
                 done
                 """#
-                let result = try CommandRunner().run(shell, ["-c", body, "test", rc.path], allowNonZero: true, until: .now + .seconds(10))
+                let result = try CommandRunner().run(shell, [option, body, "test", rc.path], allowNonZero: true, until: .now + .seconds(10))
                 #expect(result.termination == .exited(0), "\(shell)")
                 #expect(result.stdout.split(separator: "\n") == ["/bin/echo connect", "/bin/echo connect --mode full", "/bin/echo connect --mode split", "/bin/echo disconnect", "status"])
             }
@@ -114,6 +115,7 @@ struct ShellIntegrationTests {
             let url = home.url.appending(path: file.name)
             let old = Data("first".utf8), changed = Data("later".utf8)
             try changed.write(to: url)
+            try #require(chmod(file.path, 0o600) == 0)
             var occupant = stat(), after = stat()
             try #require(lstat(file.path, &occupant) == 0)
             let collision = #expect(throws: InstallFailure.self) { try ShellIntegration.edit(file, original: nil, helper: "/tool", owner: id) }
@@ -126,6 +128,7 @@ struct ShellIntegrationTests {
             try file.remove()
             let target = home.file("other")
             try old.write(to: home.url.appending(path: target.name))
+            try #require(chmod(target.path, 0o600) == 0)
             #expect(symlink(target.path, file.path) == 0)
             let openError = #expect(throws: InstallFailure.self) { try ShellIntegration.snapshot(file, owner: id) }
             #expect(openError?.message.text == "Failed to open \(file.path): \(SystemFailure(ELOOP).message.text)")
@@ -170,6 +173,7 @@ struct ShellIntegrationTests {
             let home = try ShellIntegration.home(for: owner, in: root), file = home.file(".bash_login")
             let url = home.url.appending(path: file.name), plain = Data("export EXAMPLE=1".utf8)
             try plain.write(to: url)
+            try #require(chmod(file.path, 0o600) == 0)
             var before = stat(), after = stat()
             try #require(lstat(file.path, &before) == 0)
             let untouched = ShellIntegration.remove(in: home, owner: root.systemOwner)
@@ -186,6 +190,7 @@ struct ShellIntegrationTests {
             try Data(ShellIntegration.startMarker.utf8).write(to: url)
             let block = home.url.appending(path: ".zshrc", directoryHint: .notDirectory)
             try Data("keep\n# >>> cwru-ovpn >>>\nold\n# <<< cwru-ovpn <<<\n".utf8).write(to: block)
+            try #require(chmod(block.path(percentEncoded: false), 0o600) == 0)
             let removal = ShellIntegration.remove(in: home, owner: root.systemOwner)
             #expect(removal.changed == [block])
             #expect(try Data(contentsOf: block) == Data("keep\n".utf8))
@@ -198,6 +203,8 @@ struct ShellIntegrationTests {
             let home = try ShellIntegration.home(for: owner, in: root), file = home.file(".zshrc"), id = root.systemOwner
             let url = home.url.appending(path: file.name)
             let start = ShellIntegration.startMarker, end = ShellIntegration.endMarker
+            try Data().write(to: url)
+            try #require(chmod(file.path, 0o600) == 0)
             for text in [start, end, "\(start)\n\(start)\n\(end)", "\(start)\n\(end)\n\(end)", "\(end)\n\(start)", "\(start)\n\(end)\n\(start)\n\(end)"] {
                 let old = Data(text.utf8)
                 try old.write(to: url)

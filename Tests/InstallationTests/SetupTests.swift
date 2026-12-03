@@ -56,7 +56,8 @@ private struct SetupFixture: Sendable {
     func signedBundle() throws {
         let contents = source.appending(path: "Contents"), bin = contents.appending(path: "MacOS")
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
-        try PropertyListSerialization.data(fromPropertyList: TrustTests.info, format: .xml, options: 0).write(to: contents.appending(path: "Info.plist"))
+        let info = try PropertyListSerialization.data(fromPropertyList: TrustTests.info, format: .xml, options: 0)
+        try write(info, at: contents.appending(path: "Info.plist"), mode: 0o644)
         let c = base.appending(path: "fixture.c"), executable = bin.appending(path: AppIdentity.executableName)
         try Data("int main(void) { return 0; }\n".utf8).write(to: c)
         let runner = CommandRunner()
