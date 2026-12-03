@@ -19,7 +19,15 @@ struct ShellIntegrationTests {
             for (shell, option) in [("/bin/zsh", "-fc"), ("/bin/bash", "-c")] {
                 let body = #"""
                 . "$1"
-                sudo() { printf '%s\n' "$*"; }
+                sudo() {
+                  [[ $1 == /bin/echo ]] || return 9
+                  case $# in
+                    2) [[ $2 == connect || $2 == disconnect ]] || return 9 ;;
+                    4) [[ $2 == connect && $3 == --mode && ( $4 == full || $4 == split ) ]] || return 9 ;;
+                    *) return 9 ;;
+                  esac
+                  printf '%s\n' "$*"
+                }
                 ovpn && ovpnfull && ovpnsplit && ovpnd && ovpnstatus || exit 9
                 for f in ovpn ovpnfull ovpnsplit ovpnd ovpnstatus; do
                   "$f" surprise 2>/dev/null
@@ -125,6 +133,9 @@ struct ShellIntegrationTests {
             #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(home.url)) == [file.name])
             #expect(throws: InstallFailure.self) { try ShellIntegration.edit(file, original: old, helper: "/tool", owner: id) }
             #expect(try Data(contentsOf: url) == changed)
+            try #require(lstat(file.path, &after) == 0)
+            #expect(after.st_ino == occupant.st_ino)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(home.url)) == [file.name])
             try file.remove()
             let target = home.file("other")
             try old.write(to: home.url.appending(path: target.name))
