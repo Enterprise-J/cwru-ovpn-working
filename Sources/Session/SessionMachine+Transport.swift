@@ -10,8 +10,9 @@ extension SessionMachine {
     }
 
     mutating func protected(_ request: UInt64, _ result: TransportProtection, at now: Instant) {
-        guard work == .endpoint(request), let endpoint = pendingEndpoint else { return }
-        completeWork()
+        guard work == .endpoint(request) else { return }
+        let endpoint = pendingEndpoint!
+        work = nil
         pendingEndpoint = nil
         if !liveTunnelPhase {
             commands.append(.resolveEndpoint(instance: instance, request: request, allowed: false))
@@ -21,7 +22,7 @@ extension SessionMachine {
                 commands.append(.setTransportInterface(physical.index))
                 if health != nil {
                     health?.transportAddresses = addresses
-                    publish()
+                    publish(projection)
                 }
                 commands.append(.resolveEndpoint(instance: instance, request: request, allowed: true))
                 note("Prepared VPN transport endpoint \(address: endpoint.address) via \(interface: physical.interface).")
@@ -47,25 +48,31 @@ extension SessionMachine {
         }
     }
 
+    mutating func clearTransportDetail() {
+        if case .transport = diagnostic { diagnostic = nil }
+    }
+
     mutating func degrade(_ health: TransportHealth, at now: Instant) {
         if degradedSince == nil {
             degradedSince = now
             arm(.outage, at: now + .seconds(600))
         }
         if transportHealth == nil || transportHealth!.precedence < health.precedence {
+            clearTransportDetail()
             transportHealth = health
+            if health == .hostPathDegraded {
+                diagnostic = .transport("The CWRU split-tunnel data path remains unavailable after route and DNS checks.")
+            }
         }
         cancel(.stable)
-        publishStatus()
     }
 
-    mutating func stabilize(at now: Instant, publish: Bool = true) {
+    mutating func stabilize(at now: Instant) {
         guard let previous = transportHealth else { return }
         transportHealth = .stabilizing
-        detail = "The VPN path was verified again. Checking that it remains stable."
+        diagnostic = .transport("The VPN path was verified again. Checking that it remains stable.")
         if previous != .stabilizing || timers[.stable] == nil { arm(.stable, at: now + .seconds(60)) }
         pending?.deferral = nil
-        if publish { publishStatus() }
     }
 
     mutating func reconnect(at now: Instant) {
@@ -103,7 +110,6 @@ extension SessionMachine {
     mutating func resetProbe() {
         invalidateProbe()
         lastProbeHealthy = true
-        lastProbeAlert = nil
     }
 
     mutating func startProbe() {
@@ -122,12 +128,11 @@ extension SessionMachine {
             lastProbeHealthy = true
             probeConfirming = false
             if transportHealth == .hostPathDegraded || transportHealth == .networkSettling { stabilize(at: now) }
-            pending?.deferral = nil
+            reconsiderDeferral()
             advance()
         } else if probeConfirming {
             probeConfirming = false
             let message: Message = "CWRU data-path check failed for both fixed CWRU DNS endpoints. Reconnect after the network stabilizes."
-            detail = "The CWRU split-tunnel data path remains unavailable after route and DNS checks."
             commands.append(.log(.event(name: "DATA_PATH_DEGRADED", isError: true, isFatal: false, phase: displayedPhase)))
             degrade(.hostPathDegraded, at: now)
             arm(.probeRetry, at: now + .seconds(30))

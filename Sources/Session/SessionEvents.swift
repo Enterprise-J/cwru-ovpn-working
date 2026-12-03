@@ -35,7 +35,7 @@ package enum SessionEvent: Sendable {
     case launcherCancel, launcherGone
     case control(ClientID, ControlRequest), controlGone(ClientID)
     case signal(Int32), power(PowerEvent)
-    case tunnel(instance: UInt64, TunnelEvent)
+    case tunnel(instance: UInt64, TunnelEvent), tunnelStartFailed(instance: UInt64, Message)
     case gatewayResolved(attempt: UInt64, sinkholed: Bool, address: String?)
     case signInDNSChecked(generation: UInt64, sinkholed: Bool), bootstrapInstalled(generation: UInt64, error: Message?)
     case transportProtected(request: UInt64, TransportProtection)

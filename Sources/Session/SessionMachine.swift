@@ -1,7 +1,6 @@
 import Foundation
 import Model
 import Networking
-import SystemAccess
 import Tunnel
 
 package struct SessionMachine: Sendable {
@@ -11,9 +10,17 @@ package struct SessionMachine: Sendable {
     enum Phase: Equatable { case preparing, connecting(Substate), connected, tearingDown(Step), finished }
     enum Enforcement { case configuration, audit, applying, rollback }
     enum Work: Equatable {
-        case enforce(Enforcement), bootstrap(UInt64), endpoint(UInt64), withdraw, restore, retire(keepEmpty: Bool)
+        case enforce(Enforcement), obsoleteEnforcement, bootstrap(UInt64), endpoint(UInt64), withdraw, restore, retire(keepEmpty: Bool)
     }
 
+    enum Diagnostic: Sendable {
+        case transport(Message), session(Message)
+        var message: Message {
+            switch self { case .transport(let text), .session(let text): text }
+        }
+    }
+
+    let installedExecutable: String
     let session: UUID, intent: ConnectIntent, foreground: Bool, stamp: ProcessStamp, startedAt: Date
     var phase = Phase.preparing
     var preparingProfile = true, armed = false, interfaceReady = false
@@ -24,8 +31,9 @@ package struct SessionMachine: Sendable {
     var workerOverrun = false, workerLive = false
     var startupOutcome: StartupOutcome?, pendingAlert: Alert?
     var instance: UInt64 = 0, transaction: UInt64 = 0
-    var work: Work?, cancelling = false
-    var tunnel: TunnelSnapshot?, health: HealthInputs?, detail: Message?
+    var work: Work?
+    var tunnel: TunnelSnapshot?, health: HealthInputs?, diagnostic: Diagnostic?
+    var detail: Message? { diagnostic?.message }
     var pending: Request?, applying: Request?, rollback: Message?
     var stopWaiters: [ClientID] = []
     var pendingEndpoint: (request: UInt64, address: String)?
@@ -42,7 +50,8 @@ package struct SessionMachine: Sendable {
     var commands: [SessionCommand] = []
     var lastProjection: StatusProjection?, lastView: StatusView?
 
-    package init(session: UUID, intent: ConnectIntent, foreground: Bool, stamp: ProcessStamp, startedAt: Date) {
+    package init(session: UUID, intent: ConnectIntent, foreground: Bool, stamp: ProcessStamp, startedAt: Date, installedExecutable: String) {
+        self.installedExecutable = installedExecutable
         self.session = session
         self.intent = intent
         self.foreground = foreground
@@ -50,7 +59,7 @@ package struct SessionMachine: Sendable {
         self.startedAt = startedAt
         mode = intent.tunnelMode
         commands.append(.prepare)
-        publish()
+        publish(projection)
         commands.append(.emit(.info, "Starting VPN in \(mode.modeDescription) mode."))
     }
 
@@ -88,11 +97,10 @@ package struct SessionMachine: Sendable {
             if phase == .preparing {
                 preparation = result
                 commands += [.startWatchdog, .startInterface]
-            } else { advance() }
+            }
         case .preparationFailed(let message):
             preparingProfile = false
             fail("PREPARATION_FAILED", message)
-            advance()
         case .watchdogArmed:
             armed = true
             beginIfReady(at: now)
@@ -124,7 +132,13 @@ package struct SessionMachine: Sendable {
             if !asleep && phase == .connected {
                 pendingAlert = Alert(style: .critical, message: "VPN disconnected because your Mac slept. Reconnect when you are back online.")
                 latch(.wake)
-            } else if liveTunnelPhase { updateView() }
+            }
+        case .tunnelStartFailed(let source, let message):
+            guard source == instance && workerLive else { break }
+            workerLive = false
+            cancel(.workerStop)
+            fail("CORE_START_FAILED", message)
+            if phase == .tearingDown(.stoppingWorker) { restore() }
         case .tunnel(let source, let input):
             receiveTunnel(input, from: source, at: now)
         case .gatewayResolved(let attempt, let sinkholed, let address):
@@ -133,7 +147,7 @@ package struct SessionMachine: Sendable {
             checkedDNS(generation, sinkholed: sinkholed)
         case .bootstrapInstalled(let generation, let error):
             if work == .bootstrap(generation) {
-                completeWork()
+                work = nil
                 if let error { note("Could not install scoped resolver files for the sign-in host: \(error)") }
                 present(generation)
                 advance()
@@ -146,20 +160,11 @@ package struct SessionMachine: Sendable {
                 advance()
             }
         case .enforced(let id, let result):
-            guard id == transaction, case .enforce(let purpose) = work else { break }
-            let superseded = cancelling
-            completeWork()
-            if liveTunnelPhase {
-                switch (purpose, superseded, result) {
-                case (.configuration, true, .ok), (.configuration, true, .migrated), (.configuration, true, .cancelled): break
-                default: enforced(result, for: purpose, at: now, wallNow: wallNow)
-                }
-            }
-            advance()
+            completeEnforcement(id, result, at: now, wallNow: wallNow)
         case .probed(let generation, let host): probed(generation, host: host, at: now)
         case .dnsWithdrawn(let error):
             guard work == .withdraw else { break }
-            completeWork()
+            work = nil
             if let error { note("Could not withdraw VPN DNS: \(error)") }
             if workerLive {
                 phase = .tearingDown(.stoppingWorker)
@@ -168,15 +173,15 @@ package struct SessionMachine: Sendable {
             } else { restore() }
         case .restored(let error):
             guard work == .restore else { break }
-            completeWork()
+            work = nil
             if let error {
-                commands.append(.publish(StatusProjection(session: session, phase: .recoveryRequired, recoveryMessage: error)))
+                publish(StatusProjection(session: session, phase: .recoveryRequired, recoveryMessage: error))
                 commands.append(.log(.event(name: "CLEANUP_FAILED", isError: true, isFatal: true, phase: .recoveryRequired)))
                 finish(recovery: error)
-            } else { retire(keepEmpty: restart != nil && !workerOverrun) }
+            } else { retire(keepEmpty: restart != nil) }
         case .retired(let error):
             guard case .retire(let kept) = work else { break }
-            completeWork()
+            work = nil
             if let error { finish(recovery: "Could not retire the session record: \(error)") }
             else if kept, let restart {
                 self.restart = nil
@@ -190,7 +195,6 @@ package struct SessionMachine: Sendable {
                 phase = .connecting(.handshake)
                 instance += 1
                 startWorker(at: now)
-                publishStatus()
             } else if kept { retire(keepEmpty: false) }
             else { finish(recovery: nil) }
         case .timer(let id, let token):
@@ -199,18 +203,19 @@ package struct SessionMachine: Sendable {
             timerFired(id, at: now)
         }
         if case .tearingDown = phase { advance() }
+        if phase != .finished { publishStatus() }
         return takeCommands()
     }
 
     private mutating func beginIfReady(at now: Instant) {
-        guard phase == .preparing, armed, interfaceReady, let preparation else { return }
+        guard phase == .preparing, armed, interfaceReady else { return }
+        let preparation = preparation!
         phase = .connecting(.handshake)
         instance = 1
         commands += [.setTransportInterface(preparation.physical.index), .log(.sessionStart(profilePath: intent.profilePath))]
         if let host = preparation.profile.firstRemoteHost, !NetworkValidation.isValidIPAddress(host), hasBootstrap {
             resolveGateway(host, initial: true)
         } else { startWorker(at: now) }
-        updateView()
     }
 
     mutating func startWorker(at now: Instant) {
@@ -252,15 +257,22 @@ package struct SessionMachine: Sendable {
             case .disconnected: latch(.failure(event: "DISCONNECTED"))
             case .authPending: beginSignIn(info, at: now)
             case .assignIP, .getConfig, .addRoutes:
+                guard case .connecting = phase else { return }
                 handshakeObserved = true
                 if state == .assignIP {
                     closeSignIn(force: true)
                     commands.append(.emit(.info, "Sign-in complete. Finalizing connection."))
-                    updateView()
                 }
             case .reconnecting:
-                degrade(.reconnecting, at: now)
-                if phase == .connected { scheduleAudit(at: now, now: now); advance() }
+                if phase == .connecting(.configuring) {
+                    invalidateConfiguration()
+                    phase = .connecting(.handshake)
+                    arm(.connecting, at: now + .seconds(60))
+                } else if phase == .connected {
+                    degrade(.reconnecting, at: now)
+                    scheduleAudit(at: now, now: now)
+                    advance()
+                }
             default: break
             }
         case .rejected(let reason):
@@ -271,6 +283,7 @@ package struct SessionMachine: Sendable {
             closeSignIn()
             cancel(.signIn)
             if phase == .connected {
+                supersede(.audit)
                 invalidateProbe()
                 stabilize(at: now)
                 scheduleAudit(at: now, now: now)
@@ -279,7 +292,8 @@ package struct SessionMachine: Sendable {
                 phase = .connecting(.configuring)
                 cancel(.connecting)
                 cancel(.bootstrapRetry)
-                if work == .enforce(.configuration) { cancelWork() }
+                publishStatus()
+                supersede(.configuration)
                 advance()
             }
         case .info(let text):
@@ -287,7 +301,7 @@ package struct SessionMachine: Sendable {
         case .appControl(let text):
             if liveTunnelPhase { signInInformation(text, appControl: true) }
         case .localTransportFailure:
-            if liveTunnelPhase { localFailure(at: now) }
+            if phase == .connected { localFailure(at: now) }
         }
     }
 
@@ -308,7 +322,7 @@ package struct SessionMachine: Sendable {
         }
         note("Stopping VPN: \(reason).")
         if let failure {
-            detail = failure
+            diagnostic = .session(failure)
             if foreground { commands.append(.emit(.error, failure)) }
             else if startupOutcome != nil { pendingAlert = Alert(style: .critical, message: failure) }
         }
@@ -323,11 +337,9 @@ package struct SessionMachine: Sendable {
             publishStatus()
             return
         }
-        if reason != nil, let request = applying {
-            if pending == nil { pending = Request(target: request.target, waiters: request.waiters) }
-            else { reply(request.waiters, .superseded) }
-            applying = nil
-            rollback = nil
+        if reason != nil {
+            prepareRequestsForRestart()
+            diagnostic = nil
         }
         let wasPreparing = phase == .preparing && stop?.failure != nil
         phase = .tearingDown(armed ? (wasPreparing ? .restoring : .withdrawingDNS) : .retiring)
@@ -339,15 +351,28 @@ package struct SessionMachine: Sendable {
         commands.append(.sleepAssertion(false))
         closeSignIn(force: true)
         publishStatus()
-        if work != nil { cancelWork() }
-        else { denyEndpoint() }
+        if work == nil { denyEndpoint() }
+        else if work != .obsoleteEnforcement { commands.append(.cancelNetwork) }
     }
 
-    mutating func cancelWork() {
-        if !cancelling { cancelling = true; commands.append(.cancelNetwork) }
+    mutating func invalidateConfiguration() {
+        tunnel = nil
+        supersede(.configuration)
     }
 
-    mutating func completeWork() { work = nil; cancelling = false }
+    private mutating func supersede(_ purpose: Enforcement) {
+        if work == .enforce(purpose) {
+            work = .obsoleteEnforcement
+            commands.append(.cancelNetwork)
+        }
+    }
+
+    private mutating func consumeMigration(_ result: EnforceResult, at now: Instant) {
+        if case .migrated(_, let index, let affectsTransport) = result {
+            commands.append(.setTransportInterface(index))
+            if affectsTransport { reconnect(at: now) }
+        }
+    }
 
     mutating func advance() {
         guard work == nil else { return }
@@ -379,24 +404,35 @@ package struct SessionMachine: Sendable {
         commands.append(.enforce(transaction: transaction, target, tunnel!, signInPending: purpose != .configuration && presenting))
     }
 
+    private mutating func completeEnforcement(_ id: UInt64, _ result: EnforceResult, at now: Instant, wallNow: Date) {
+        guard id == transaction else { return }
+        let purpose: Enforcement?
+        switch work {
+        case .enforce(let active): purpose = active
+        case .obsoleteEnforcement: purpose = nil
+        default: return
+        }
+        work = nil
+        if liveTunnelPhase { consumeMigration(result, at: now) }
+        if let purpose, liveTunnelPhase || (purpose == .rollback && restart != nil) {
+            enforced(result, for: purpose, at: now, wallNow: wallNow)
+        }
+        advance()
+    }
+
     private mutating func enforced(_ result: EnforceResult, for purpose: Enforcement, at now: Instant, wallNow: Date) {
         switch result {
         case .ok(let inputs), .migrated(let inputs, _, _):
-            health = inputs
-            if case .migrated(_, let index, let affectsTransport) = result {
-                commands.append(.setTransportInterface(index))
-                if affectsTransport { reconnect(at: now) }
-            }
+            if liveTunnelPhase { health = inputs }
             switch purpose {
             case .configuration:
-                guard phase == .connecting(.configuring) else { return }
                 phase = .connected
                 if connectedAt == nil {
                     connectedAt = wallNow
                     countdownDeadline = now + .seconds(SessionPresentation.estimatedSessionCountdownInterval)
                 }
-                if transportHealth != nil { stabilize(at: now, publish: false) }
-                publish()
+                stabilize(at: now)
+                publish(projection)
                 if startupOutcome == nil {
                     startupOutcome = .connected
                     commands.append(.launch(.outcome(.connected)))
@@ -410,7 +446,7 @@ package struct SessionMachine: Sendable {
             case .applying, .rollback: switchSucceeded(at: now)
             case .audit:
                 if transportHealth == .networkSettling { stabilize(at: now) }
-                pending?.deferral = nil
+                reconsiderDeferral()
                 scheduleAudit(at: now + .seconds(60), now: now)
                 startProbe()
                 publishStatus()
@@ -443,14 +479,14 @@ package struct SessionMachine: Sendable {
     private mutating func retire(keepEmpty: Bool) {
         phase = .tearingDown(.retiring)
         work = .retire(keepEmpty: keepEmpty)
-        if !keepEmpty { commands.append(.publish(nil)) }
+        if !keepEmpty { publish(nil) }
         commands.append(.retire(keepEmpty: keepEmpty))
     }
 
     private mutating func finish(recovery: Message?) {
         for id in stopWaiters { commands.append(.control(id, .stopped(recovery: recovery), close: true)) }
         stopWaiters = []
-        let failure = recovery ?? stop?.failure
+        let failure = stop?.failure ?? recovery
         if startupOutcome == nil {
             let outcome: StartupOutcome = if stop?.origin == .launcherCancel { .cancelled }
                 else if let failure { .failed(failure) } else { .stopped }
@@ -458,7 +494,7 @@ package struct SessionMachine: Sendable {
             commands.append(.launch(.outcome(outcome)))
         }
         let alert = recovery.map {
-            Alert(style: .critical, message: SessionPresentation.recoveryMessage($0, executable: StateRoot.system.executable.path(percentEncoded: false)))
+            Alert(style: .critical, message: SessionPresentation.recoveryMessage($0, executable: installedExecutable))
         } ?? pendingAlert
         commands += [.finishInterface(alert), .retireWatchdog, .exit(failure == nil && !workerOverrun ? 0 : 1)]
         phase = .finished
@@ -470,9 +506,7 @@ package struct SessionMachine: Sendable {
             fail("CONNECT_TIMEOUT", "The VPN did not finish connecting in time. On public Wi-Fi, finish any captive-portal sign-in and wait for the network to stabilize, then try again.")
         case .bootstrapRetry: retryGateway()
         case .signIn:
-            if phase == .connecting(.authPending) {
-                fail("AUTH_TIMEOUT", "The sign-in request expired before the VPN connection completed. Reconnect to start a new request.")
-            }
+            fail("AUTH_TIMEOUT", "The sign-in request expired before the VPN connection completed. Reconnect to start a new request.")
         case .workerStop:
             workerOverrun = true
             if restart != nil { fail("WORKER_OVERRUN", "The previous OpenVPN worker did not stop, so the VPN could not reconnect.") }
@@ -486,7 +520,7 @@ package struct SessionMachine: Sendable {
             fail("TRANSPORT_OUTAGE", "VPN recovery did not complete within 10 minutes. Disconnecting to restore normal network settings. Reconnect when the network is stable.")
         case .stable:
             transportHealth = nil
-            detail = nil
+            clearTransportDetail()
             degradedSince = nil
             cancel(.outage)
             budget = nil
@@ -494,6 +528,7 @@ package struct SessionMachine: Sendable {
             publishStatus()
             advance()
         case .countdown:
+            guard !asleep else { return }
             countdownShown = true
             commands.append(.ui(.alert(Alert(style: .informational, message: "The estimated session time has elapsed. The server may end the connection soon."))))
         }

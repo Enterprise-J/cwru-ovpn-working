@@ -1,4 +1,3 @@
-import Foundation
 import Model
 import Networking
 
@@ -24,35 +23,43 @@ extension SessionMachine {
     }
 
     var pendingDetail: Message? {
-        if let pending {
-            return pending.deferral ?? (phase != .connected ? SessionPresentation.queuedUntilConnectedDetail(for: pending.target) : nil)
-        }
-        return nil
+        guard let target = pendingMode else { return nil }
+        return pending?.deferral ?? (phase != .connected ? SessionPresentation.queuedUntilConnectedDetail(for: target) : nil)
     }
 
-    mutating func publish() {
-        let value = StatusProjection(session: session, controller: stamp, phase: displayedPhase, mode: mode, pendingMode: pendingMode,
-                                     pendingDetail: pendingDetail, transportHealth: transportHealth, startedAt: startedAt,
-                                     connectedAt: connectedAt, gatewayHost: tunnel?.serverHost, configFilePath: intent.configFilePath,
-                                     profilePath: intent.profilePath, detail: detail, health: health)
+    var projection: StatusProjection {
+        StatusProjection(session: session, controller: stamp, phase: displayedPhase, mode: mode, pendingMode: pendingMode,
+                         pendingDetail: pendingDetail, transportHealth: transportHealth, startedAt: startedAt,
+                         connectedAt: connectedAt, gatewayHost: tunnel?.serverHost, configFilePath: intent.configFilePath,
+                         profilePath: intent.profilePath, detail: detail, health: health)
+    }
+
+    mutating func publish(_ value: StatusProjection?) {
         if value != lastProjection {
             lastProjection = value
             commands.append(.publish(value))
         }
     }
 
+    var view: StatusView {
+        StatusView(phase: displayedPhase, mode: mode, pendingMode: pendingMode, detail: pendingDetail ?? detail,
+                   transportHealth: transportHealth, connectedAt: connectedAt, gatewayHost: tunnel?.serverHost,
+                   canRetrySignIn: canRetrySignIn)
+    }
+
     mutating func updateView() {
         guard interfaceReady else { return }
-        let view = StatusView(phase: displayedPhase, mode: mode, pendingMode: pendingMode, detail: pendingDetail ?? detail,
-                              transportHealth: transportHealth, connectedAt: connectedAt, gatewayHost: tunnel?.serverHost,
-                              canRetrySignIn: canRetrySignIn)
+        let view = self.view
         if view != lastView {
             lastView = view
             commands.append(.ui(.status(view)))
         }
     }
 
-    mutating func publishStatus() { publish(); updateView() }
+    mutating func publishStatus() {
+        if lastProjection != nil { publish(projection) }
+        updateView()
+    }
 
     mutating func receive(_ input: ControlRequest, from id: ClientID) {
         switch input {
@@ -95,23 +102,26 @@ extension SessionMachine {
             }
         }
         advance()
-        publishStatus()
+    }
+
+    var transportBlocksSwitch: Bool {
+        transportHealth.map { $0.precedence > TransportHealth.stabilizing.precedence } ?? false
+    }
+
+    mutating func reconsiderDeferral() {
+        if !transportBlocksSwitch { pending?.deferral = nil }
     }
 
     mutating func dispatchRequest() {
-        if rollback != nil { enforce(mode, for: .rollback); return }
         guard applying == nil, let request = pending, request.deferral == nil else { return }
-        if let transportHealth, transportHealth.precedence > TransportHealth.stabilizing.precedence {
+        if transportBlocksSwitch {
             deferRequest(request, because: "the VPN connection is recovering")
-        } else if request.target == mode {
-            pending = nil
-            reply(request.waiters, .alreadyConnected(mode))
         } else {
             applying = request
             pending = nil
+            if request.target == .full { invalidateProbe() }
             enforce(request.target, for: .applying)
         }
-        publishStatus()
     }
 
     private mutating func deferRequest(_ request: Request, because reason: Message) {
@@ -125,17 +135,23 @@ extension SessionMachine {
         applying = nil
         if let rollback {
             self.rollback = nil
-            detail = rollback
             reply(request.waiters, .rolledBack(rollback))
+            if let reverse = pending, reverse.target == mode {
+                reply(reverse.waiters, .applied(mode))
+                pending = nil
+            }
+            guard phase == .connected else { return }
+            diagnostic = .session(rollback)
         } else {
             mode = request.target
-            detail = nil
+            diagnostic = nil
+            if mode == .full && transportHealth == .hostPathDegraded { stabilize(at: now) }
             reply(request.waiters, .applied(mode))
             note("Mode switched to \(mode.modeDescription).")
             resetProbe()
             startProbe()
         }
-        pending?.deferral = nil
+        reconsiderDeferral()
         scheduleAudit(at: now + .seconds(60), now: now)
         publishStatus()
     }
@@ -150,6 +166,7 @@ extension SessionMachine {
             fail("MODE_SWITCH_FAILED", text)
         } else if case .failed = result {
             rollback = reason
+            enforce(mode, for: .rollback)
             publishStatus()
         } else {
             applying = nil
@@ -160,6 +177,23 @@ extension SessionMachine {
             }
             scheduleAudit(at: now + .seconds(3), now: now)
             publishStatus()
+        }
+    }
+
+    mutating func prepareRequestsForRestart() {
+        if let request = applying, rollback == nil {
+            if pending == nil { pending = request }
+            else { reply(request.waiters, .superseded) }
+            applying = nil
+        }
+        if let request = pending {
+            if request.target == mode {
+                reply(request.waiters, .alreadyConnecting(mode))
+                pending = nil
+            } else {
+                reply(request.waiters, .queuedUntilConnected(request.target))
+                pending = Request(target: request.target, waiters: [])
+            }
         }
     }
 

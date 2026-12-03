@@ -4,6 +4,8 @@ import Model
 extension SessionMachine {
     var hasBootstrap: Bool { !intent.configuration.dnsBootstrapServers.isEmpty }
 
+    var authenticationOpen: Bool { signInURL != nil || timers[.signIn] != nil }
+
     var canRetrySignIn: Bool {
         phase == .connecting(.authPending) && connectedAt == nil && !retryUsed && presenting && !asleep && workerLive
     }
@@ -14,7 +16,7 @@ extension SessionMachine {
     }
 
     mutating func retryGateway() {
-        guard phase == .connecting(.handshake), !handshakeObserved, !presenting, !bootstrapRetryUsed else { return }
+        guard phase == .connecting(.handshake), !handshakeObserved, !authenticationOpen, !bootstrapRetryUsed else { return }
         bootstrapRetryUsed = true
         if let host = preparation?.profile.firstRemoteHost, !NetworkValidation.isValidIPAddress(host) {
             resolveGateway(host, initial: false)
@@ -34,7 +36,7 @@ extension SessionMachine {
                 serverOverride = address
             }
             startWorker(at: now)
-        } else if !handshakeObserved && !presenting {
+        } else if !handshakeObserved && !authenticationOpen {
             if let address { beginTeardown(restart: .bootstrap(address: address)) }
             else { note("Could not re-resolve the VPN gateway through the configured DNS bootstrap servers. Continuing with the system resolver.") }
         }
@@ -54,6 +56,7 @@ extension SessionMachine {
     }
 
     mutating func beginSignIn(_ info: String, at now: Instant) {
+        if phase == .connecting(.configuring) { invalidateConfiguration() }
         if transportHealth == .stabilizing { degrade(.reconnecting, at: now) }
         if phase != .connected { phase = .connecting(.authPending) }
         cancel(.connecting)
@@ -62,7 +65,6 @@ extension SessionMachine {
             authReported = true
             commands.append(.launch(.authenticationPending))
         }
-        publishStatus()
     }
 
     mutating func signInInformation(_ text: String, appControl: Bool) {
@@ -77,7 +79,6 @@ extension SessionMachine {
             commands.append(.ui(.closeAuthentication))
             if hasBootstrap {
                 commands.append(.checkSignInDNS(generation: signInGeneration, host: url.host(percentEncoded: true)!))
-                updateView()
             } else { present(signInGeneration) }
         }
     }
@@ -104,11 +105,10 @@ extension SessionMachine {
         presenting = true
         commands += [.ui(.authenticate(url: SignInURL.presentation(signInURL), ephemeral: intent.configuration.webAuthSessionMode == .ephemeral,
                                        generation: generation)), .emit(.info, "Opening sign-in window.")]
-        updateView()
     }
 
     mutating func closeSignIn(force: Bool = false) {
-        if force || signInURL != nil || timers[.signIn] != nil { commands.append(.ui(.closeAuthentication)) }
+        if force || authenticationOpen { commands.append(.ui(.closeAuthentication)) }
         presenting = false
         signInURL = nil
     }
