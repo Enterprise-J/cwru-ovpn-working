@@ -30,15 +30,34 @@ package enum UIAction: Codable, Equatable, Sendable {
 }
 
 package enum SignInURLError: MessageError {
-    case invalidRequest
-    package var message: Message { "The VPN server sent an invalid WebAuth request." }
+    case invalidRequest, unsupportedURLMethod, unsupportedPrompt
+
+    package var message: Message {
+        switch self {
+        case .invalidRequest: "The VPN server sent an invalid WebAuth request."
+        case .unsupportedURLMethod: "The VPN server requested an unsupported URL authentication method."
+        case .unsupportedPrompt: "The VPN server requested an unsupported interactive prompt."
+        }
+    }
 }
 
 package enum SignInURL {
     package static func parse(info: String) -> Result<URL, SignInURLError>? {
+        classify(info.utf8[...])
+    }
+
+    package static func parse(appControl: String) -> Result<URL, SignInURLError>? {
+        let bytes = appControl.utf8
+        guard let colon = bytes.firstIndex(of: 0x3A) else { return nil }
+        return classify(bytes[bytes.index(after: colon)...])
+    }
+
+    private static func classify(_ request: Substring.UTF8View) -> Result<URL, SignInURLError>? {
+        if request.starts(with: "OPEN_URL:".utf8) { return .failure(.unsupportedURLMethod) }
+        if request.starts(with: "CR_TEXT:".utf8) { return .failure(.unsupportedPrompt) }
         let marker = "WEB_AUTH:".utf8
-        guard info.utf8.starts(with: marker) else { return nil }
-        let payload = info.utf8.dropFirst(marker.count)
+        guard request.starts(with: marker) else { return nil }
+        let payload = request.dropFirst(marker.count)
         guard let colon = payload.firstIndex(of: 0x3A),
               let url = URL(string: String(decoding: payload[payload.index(after: colon)...], as: UTF8.self)),
               let accepted = validated(url) else { return .failure(.invalidRequest) }

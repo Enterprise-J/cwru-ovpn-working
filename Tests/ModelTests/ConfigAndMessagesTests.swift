@@ -190,6 +190,44 @@ struct ConfigAndMessagesTests {
         let valid = try request.get()
         #expect(SignInURL.presentation(valid).absoluteString == "https://cwru.openvpn.com:443/login?x=a%2fb%26c&embedded=true#fragment")
     }
+
+    @Test func signInClassification() throws {
+        let address = "https://cwru.openvpn.com/login"
+        let url = try #require(URL(string: address))
+        for text in ["OPEN_URL:" + address, "OPEN_URL:", "OPEN_URL:\u{0301}", "OPEN_URL:WEB_AUTH::" + address] {
+            #expect(SignInURL.parse(info: text) == .failure(.unsupportedURLMethod))
+        }
+        for text in ["CR_TEXT:R,E:Enter the code", "CR_TEXT:", "CR_TEXT:\u{0301}", "CR_TEXT:WEB_AUTH::" + address] {
+            #expect(SignInURL.parse(info: text) == .failure(.unsupportedPrompt))
+        }
+        for text in ["", "OPEN_URL", "CR_TEXT", " OPEN_URL:x", "open_url:x", "xCR_TEXT:y", "\u{0D4E}OPEN_URL:x"] {
+            #expect(SignInURL.parse(info: text) == nil)
+        }
+        for text in ["WEB_AUTH:OPEN_URL:" + address, "WEB_AUTH:CR_TEXT:" + address] {
+            #expect(SignInURL.parse(info: text) == .success(url))
+        }
+        #expect(SignInURLError.invalidRequest.message == "The VPN server sent an invalid WebAuth request.")
+        #expect(SignInURLError.unsupportedURLMethod.message == "The VPN server requested an unsupported URL authentication method.")
+        #expect(SignInURLError.unsupportedPrompt.message == "The VPN server requested an unsupported interactive prompt.")
+    }
+
+    @Test func appControlSignInClassification() throws {
+        let address = "https://cwru.openvpn.com/login"
+        let url = try #require(URL(string: address))
+        #expect(SignInURL.parse(appControl: "p:WEB_AUTH::" + address) == .success(url))
+        for text in ["p:OPEN_URL:x", "p\u{0D4E}:OPEN_URL:x"] {
+            #expect(SignInURL.parse(appControl: text) == .failure(.unsupportedURLMethod))
+        }
+        for text in ["p:CR_TEXT:x", ":CR_TEXT:"] {
+            #expect(SignInURL.parse(appControl: text) == .failure(.unsupportedPrompt))
+        }
+        for text in ["p:WEB_AUTH:broken", "p:WEB_AUTH::https://evil.example/"] {
+            #expect(SignInURL.parse(appControl: text) == .failure(.invalidRequest))
+        }
+        for text in ["", "OPEN_URL", "p:", "OPEN_URL:x", "WEB_AUTH::" + address, "p: OPEN_URL:x", "internal:supported_protocols:OPEN_URL:x"] {
+            #expect(SignInURL.parse(appControl: text) == nil)
+        }
+    }
 }
 
 extension ConfigAndMessagesTests {
