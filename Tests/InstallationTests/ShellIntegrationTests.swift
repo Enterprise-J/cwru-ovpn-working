@@ -8,9 +8,13 @@ import Testing
 struct ShellIntegrationTests {
     @Test func helperCommands() throws {
         try Fixtures.withRoot { root, owner in
-            let url = root.home(of: owner).appending(path: "shortcuts")
+            let home = try ShellIntegration.home(for: owner, in: root)
+            let helper = home.url.appending(path: "shortcuts"), rc = home.file(".zshrc")
             let script = ShellIntegration.helperScript(executable: "/bin/echo")
-            try Data(script.utf8).write(to: url)
+            try Data(script.utf8).write(to: helper)
+            let original = Data("# fixture\r\n".utf8)
+            try original.write(to: home.url.appending(path: rc.name))
+            try ShellIntegration.edit(rc, original: original, helper: helper.path(percentEncoded: false), owner: root.systemOwner).release()
             for shell in ["/bin/zsh", "/bin/bash"] {
                 let body = #"""
                 . "$1"
@@ -21,7 +25,8 @@ struct ShellIntegrationTests {
                   [ "$?" -eq 2 ] || exit 8
                 done
                 """#
-                let result = try CommandRunner().run(shell, ["-c", body, "test", url.path(percentEncoded: false)], until: .now + .seconds(10))
+                let result = try CommandRunner().run(shell, ["-c", body, "test", rc.path], allowNonZero: true, until: .now + .seconds(10))
+                #expect(result.termination == .exited(0), "\(shell)")
                 #expect(result.stdout.split(separator: "\n") == ["/bin/echo connect", "/bin/echo connect --mode full", "/bin/echo connect --mode split", "/bin/echo disconnect", "status"])
             }
             #expect(script.contains("Use sudo \\\"$CWRU_OVPN_BIN\\\" disconnect --force"))
@@ -93,7 +98,7 @@ struct ShellIntegrationTests {
             try edit(snapshot).release()
             var retained: UInt8 = 0
             #expect(getxattr(name.path, key, &retained, 1, 0, 0) == 1 && retained == attribute)
-            #expect(try name.read(owner: id, mode: 0o640, limit: 1024) == Data("é\r\n".utf8) + Data("# >>> cwru-ovpn >>>\r\n. '/home/it'\"'\"'s mine'\r\n# <<< cwru-ovpn <<<\r\nend".utf8))
+            #expect(try name.read(owner: id, mode: 0o640, limit: 1024) == Data("é\r\n".utf8) + Data("# >>> cwru-ovpn >>>\r\n. '/home/it'\"'\"'s mine' #\r\n# <<< cwru-ovpn <<<\r\nend".utf8))
             let removal = ShellIntegration.remove(in: home, owner: id)
             #expect(removal.changed == [url] && removal.failures.isEmpty)
             #expect(try Data(contentsOf: url) == Data("é\r\n".utf8) + Data("end".utf8))

@@ -130,7 +130,8 @@ package enum ShellIntegration {
         if block == nil, !data.isEmpty, data.last != 10 { replacement.append(contentsOf: ending.utf8) }
         let quoted = helper.utf8.split(separator: 39, omittingEmptySubsequences: false)
             .map { String(decoding: $0, as: UTF8.self) }.joined(separator: "'\"'\"'")
-        replacement.append(contentsOf: [startMarker, ". '\(quoted)'", endMarker, ""].joined(separator: ending).utf8)
+        let comment = ending == "\r\n" ? " #" : ""
+        replacement.append(contentsOf: [startMarker, ". '\(quoted)'\(comment)", endMarker, ""].joined(separator: ending).utf8)
         data.replaceSubrange(block ?? data.endIndex..<data.endIndex, with: replacement)
         guard data.count <= limit else { throw InstallFailure("Refusing to write \(path: file.path): content exceeds \(limit) bytes.") }
         return try replace(file, original: original, with: data, owner: owner)
