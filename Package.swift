@@ -110,6 +110,8 @@ let package = Package(
                 linkerSettings: libraries),
         .executableTarget(name: "BridgeChecks", dependencies: ["COpenVPN3"], path: "Tests/BridgeChecks",
                           cxxSettings: bridgeFlags + [.headerSearchPath("../../Sources/COpenVPNBridge/include")], linkerSettings: libraries),
+        .target(name: "Session", dependencies: ["Model", "Networking", "Tunnel", "SystemAccess"], swiftSettings: [.swiftLanguageMode(.v6)]),
+        .testTarget(name: "SessionTests", dependencies: ["Session", "TestSupport", "Model", "Networking", "Tunnel", "SystemAccess"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "Installation", dependencies: ["Model", "SystemAccess", "Networking", "Tunnel"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .testTarget(name: "InstallationTests", dependencies: ["Installation", "Model", "SystemAccess", "Networking", "TestSupport"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "Tunnel", dependencies: ["Model", "COpenVPNBridge"], swiftSettings: [.swiftLanguageMode(.v6)]),
@@ -120,7 +122,7 @@ let package = Package(
         .target(name: "Networking", dependencies: ["Model", "SystemAccess"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .testTarget(name: "PrivilegedTests", dependencies: ["Networking", "SystemAccess", "Model"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .testTarget(name: "NetworkingTests", dependencies: ["Networking", "TestSupport", "SystemAccess", "Model"], swiftSettings: [.swiftLanguageMode(.v6)]),
-        .target(name: "TestSupport", dependencies: ["Model", "SystemAccess", "Networking"], path: "Tests/TestSupport", swiftSettings: [.swiftLanguageMode(.v6)]),
+        .target(name: "TestSupport", dependencies: ["Model", "SystemAccess", "Networking", "Tunnel", "Session"], path: "Tests/TestSupport", swiftSettings: [.swiftLanguageMode(.v6)]),
         .testTarget(name: "SystemAccessTests", dependencies: ["SystemAccess", "TestSupport", "Model"], swiftSettings: [.swiftLanguageMode(.v6)]),
         .testTarget(name: "ModelTests", dependencies: ["Model"], swiftSettings: [.swiftLanguageMode(.v6)])
     ],
