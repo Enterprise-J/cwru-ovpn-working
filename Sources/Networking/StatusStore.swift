@@ -5,7 +5,7 @@ import SystemAccess
 package enum StatusRead: Sendable { case absent, loaded(StatusProjection), invalid(Message) }
 
 package enum StatusStore {
-    package static let maximumBytes = 16 * 1024
+    package static let maximumBytes = 64 * 1024
 
     package static func read(for owner: Account, in root: StateRoot) -> StatusRead {
         do {

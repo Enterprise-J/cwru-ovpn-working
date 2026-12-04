@@ -23,6 +23,9 @@ private struct Jobs: JobLaunching {
     func submit(_ job: LaunchdJob, arguments: [String], holding lock: LifecycleLock, until deadline: ContinuousClock.Instant) throws {
         Issue.record("Setup submitted a job")
     }
+    func submitInterface(for uid: uid_t, arguments: [String], holding lock: LifecycleLock, until deadline: ContinuousClock.Instant) throws {
+        Issue.record("Setup submitted an interface job")
+    }
     func removeAll(holding lock: LifecycleLock, until deadline: ContinuousClock.Instant) throws { try removed() }
 }
 
@@ -597,6 +600,23 @@ struct SetupTests {
             #expect(failure?.message.text == "Failed to remove \(profile): \(SystemFailure(EPERM).message.text)")
             #expect(failure?.completed.last?.text == "Left \(directoryPath(f.user)) in place because it is not empty. Uninstall removes only the files cwru-ovpn created there.")
             #expect(try Data(contentsOf: child) == kept)
+        }
+    }
+}
+
+extension SetupTests {
+    @Test func uninstallInterfaceFiles() async throws {
+        try await Fixtures.withSessionRoot { root, owner in
+            let system = try FakeSystemNetwork(root: root)
+            let held = try await InstallationGuard(operation: "uninstall", root: root, system: system, jobs: Jobs(), clock: SystemClock())
+            let listener = try LocalSocket.listenForInterface(of: owner, in: root, holding: held.lock)
+            defer { close(listener) }
+            try root.withStateDirectory(create: true) { dir in
+                try AnchoredFileIO.writeOwnedRegularFileAtomically(Data("stale".utf8), in: dir, name: LaunchdJob.interfaceFileName, owner: root.systemOwner)
+            }
+            _ = try Setup.uninstall(purge: false, owner: owner, holding: held, root: root, system: system)
+            #expect(try Fixtures.entryIsAbsent(at: root.interfaceSocket.path(percentEncoded: false)))
+            #expect(try Fixtures.entryIsAbsent(at: directoryPath(root.stateDirectory)))
         }
     }
 }

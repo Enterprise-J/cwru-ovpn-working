@@ -285,10 +285,11 @@ package enum Setup {
             }
             if let line = try removeDirectory(layout.helper, in: helperParent, label: "privileged helper directory") { lines.append(line) }
             if let state {
-                let names = [StateRoot.journalName, StateRoot.launchSocketName, StateRoot.controlSocketName] + LaunchdJob.allCases.map { $0.rawValue + ".plist" }
+                let names = [StateRoot.journalName, StateRoot.launchSocketName, StateRoot.controlSocketName, LaunchdJob.interfaceFileName] + LaunchdJob.allCases.map { $0.rawValue + ".plist" }
                 for name in names { _ = try remove(name, in: state) }
                 if let line = try removeDirectory(root.stateDirectory, in: stateParent, label: "privileged state directory") { lines.append(line) }
             }
+            try LocalSocket.unlinkInterface(in: root)
             if purge {
                 if case .success(let dir?) = user {
                     func unlinkName(_ name: String) {

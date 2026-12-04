@@ -161,3 +161,44 @@ extension ProcessTests {
         }
     }
 }
+
+extension ProcessTests.CommandAndJobTests {
+    @Test func guiJobTransaction() throws {
+        try Fixtures.withRoot { root, _ in
+            let lock = try LifecycleLock(in: root), uid: uid_t = 501
+            let label = "io.github.enterprise-j.cwru-ovpn.interface", domain = "gui/501"
+            let file = root.stateDirectory.appending(path: "interface.plist", directoryHint: .notDirectory)
+            let args = ["/fixture/SessionHarness", "ui", "--session", UUID().uuidString]
+            for mode in ["success", "bootstrap error", "loaded"] {
+                try root.withStateDirectory(create: true) { directory in
+                    try AnchoredFileIO.writeOwnedRegularFileAtomically(Data("stale".utf8), in: directory, name: "interface.plist", owner: root.systemOwner)
+                }
+                let calls = Mutex([[String]]())
+                let deadline = ContinuousClock.now + (mode == "loaded" ? .milliseconds(20) : .seconds(5))
+                let launcher = SystemJobLauncher(root: root, runner: CommandRunner { path, argv, allowNonzero, end in
+                    #expect(path == "/bin/launchctl" && end == deadline)
+                    let index = calls.withLock { $0.append(argv); return $0.count }
+                    if argv.first == "bootstrap" {
+                        #expect(!allowNonzero)
+                        let plist = try #require(PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any])
+                        #expect(Set(plist.keys) == ["Label", "ProgramArguments", "EnvironmentVariables", "RunAtLoad", "ProcessType"])
+                        #expect(plist["Label"] as? String == label && plist["ProgramArguments"] as? [String] == args)
+                        #expect(plist["EnvironmentVariables"] as? [String: String] == ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C", "LC_ALL": "C"])
+                        #expect(plist["RunAtLoad"] as? Bool == true && plist["ProcessType"] as? String == "Interactive")
+                        if mode == "bootstrap error" { throw SystemFailure(EIO) }
+                    } else { #expect(allowNonzero) }
+                    return CommandResult(termination: .exited(index == 3 ? 113 : 0), stdout: "")
+                })
+                #expect(throws: SystemFailure(EPERM)) { try launcher.submitInterface(for: 0, arguments: args, holding: lock, until: deadline) }
+                if mode == "success" { try launcher.submitInterface(for: uid, arguments: args, holding: lock, until: deadline) }
+                else { #expect(throws: (any Error).self) { try launcher.submitInterface(for: uid, arguments: args, holding: lock, until: deadline) } }
+                var expected = [["bootout", domain + "/" + label], ["print", domain + "/" + label]]
+                if mode != "loaded" {
+                    expected += [["print", domain + "/" + label], ["bootstrap", domain, file.path(percentEncoded: false)]]
+                }
+                #expect(try Fixtures.entryIsAbsent(at: file.path(percentEncoded: false)))
+                #expect(calls.withLock { $0 } == expected)
+            }
+        }
+    }
+}

@@ -5,6 +5,19 @@ import Networking
 import SystemAccess
 
 package enum Fixtures {
+    package static func socketPair() throws -> (Int32, Int32) {
+        var fds: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw SystemFailure() }
+        for fd in fds {
+            guard fcntl(fd, F_SETFD, FD_CLOEXEC) != -1 else {
+                let failure = SystemFailure()
+                fds.forEach { close($0) }
+                throw failure
+            }
+        }
+        return (fds[0], fds[1])
+    }
+
     package static func entryIsAbsent(at path: String) throws -> Bool {
         try path.withCString { name in
             var info = stat()
@@ -139,5 +152,115 @@ package actor CoreScope {
             else { waiting.removeFirst().resume() }
         }
         try await body()
+    }
+}
+
+extension Fixtures {
+    package static func harnessRoot(at base: URL) throws -> StateRoot {
+        var info = stat()
+        guard lstat(directoryPath(base), &info) == 0 else { throw SystemFailure() }
+        return StateRoot(stateDirectory: base.appending(path: "state"), lockFile: base.appending(path: "lock"),
+                         helperDirectory: base.appending(path: "helper"), sudoersFile: base.appending(path: "sudoers"),
+                         resolverDirectory: base.appending(path: "resolver"), systemOwner: FileOwner(uid: info.st_uid, gid: info.st_gid),
+                         homeOverride: base)
+    }
+
+    package static func waitForFile(_ url: URL) async throws {
+        try await waitForChange(in: url.deletingLastPathComponent()) { try !entryIsAbsent(at: url.path(percentEncoded: false)) }
+    }
+
+    package static func waitForChange(in directory: URL, until deadline: ContinuousClock.Instant = .now + .seconds(30),
+                                      _ condition: @escaping @Sendable () throws -> Bool) async throws {
+        let fd = open(directoryPath(directory), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw SystemFailure() }
+        let events = SystemEvents.directoryChanges(fd, queue: .global())
+        close(fd)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                var iterator = events.makeAsyncIterator()
+                repeat { if try condition() { return } } while await iterator.next() != nil
+                throw CancellationError()
+            }
+            group.addTask { try await ContinuousClock().sleep(until: deadline); throw SystemFailure(ETIMEDOUT) }
+            defer { group.cancelAll() }
+            try await group.next()
+        }
+    }
+
+    package static func withSessionRoot<T: Sendable>(_ body: @Sendable (StateRoot, Account) async throws -> T) async throws -> T {
+        let (root, owner, base) = try temporaryRoot()
+        let result: Result<T, any Error>
+        do { result = .success(try await body(root, owner)) } catch { result = .failure(error) }
+        return try FileIO.withCleanup({ try result.get() }, cleanup: { try FileManager.default.removeItem(at: base) })
+    }
+}
+
+extension Fixtures {
+    package static func waitForExit(_ pid: pid_t, afterRegistration: () throws -> Void = {}) throws {
+        let queue = kqueue()
+        guard queue >= 0 else { throw SystemFailure() }
+        defer { close(queue) }
+        var event = kevent64_s()
+        event.ident = UInt64(pid)
+        event.filter = Int16(EVFILT_PROC)
+        event.flags = UInt16(EV_ADD | EV_ONESHOT)
+        event.fflags = UInt32(NOTE_EXIT)
+        guard kevent64(queue, &event, 1, nil, 0, 0, nil) == 0 else {
+            if errno == ESRCH { return }
+            throw SystemFailure()
+        }
+        try afterRegistration()
+        var bound = timespec(tv_sec: 30, tv_nsec: 0)
+        guard kevent64(queue, nil, 0, &event, 1, 0, &bound) == 1 else { throw SystemFailure(ETIMEDOUT) }
+    }
+
+    package static func awaitSocketClose(_ fd: Int32) async throws {
+        try await Task.detached {
+            let deadline = ContinuousClock.now + .seconds(10)
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            while ContinuousClock.now < deadline {
+                let left = ContinuousClock.now.duration(to: deadline).components
+                let ms = Int32(max(0, left.seconds * 1000 + left.attoseconds / 1_000_000_000_000_000))
+                let ready = poll(&item, 1, ms)
+                if ready == 0 { break }
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    throw SystemFailure()
+                }
+                let length = read(fd, &buffer, buffer.count)
+                if length == 0 || (length < 0 && errno == ECONNRESET) { return }
+                if length < 0 && errno != EINTR && errno != EAGAIN { throw SystemFailure() }
+            }
+            throw SystemFailure(ETIMEDOUT)
+        }.value
+    }
+}
+
+extension Fixtures {
+    package static func sendPacket(_ bytes: Data, to fd: Int32, rights: [Int32] = []) throws {
+        if rights.isEmpty {
+            try FileIO.writeAll(bytes, to: fd)
+            return
+        }
+        let length = MemoryLayout<cmsghdr>.size + rights.count * MemoryLayout<Int32>.size
+        var control = Data(count: length)
+        var header = cmsghdr(cmsg_len: socklen_t(length), cmsg_level: SOL_SOCKET, cmsg_type: SCM_RIGHTS)
+        withUnsafeBytes(of: &header) { control.replaceSubrange(0..<$0.count, with: $0) }
+        rights.withUnsafeBytes { control.replaceSubrange(MemoryLayout<cmsghdr>.size..<length, with: $0) }
+        let sent = bytes.withUnsafeBytes { raw in
+            var io = iovec(iov_base: UnsafeMutableRawPointer(mutating: raw.baseAddress), iov_len: raw.count)
+            return control.withUnsafeMutableBytes { metadata in
+                withUnsafeMutablePointer(to: &io) { vector in
+                    var message = msghdr()
+                    message.msg_iov = vector
+                    message.msg_iovlen = 1
+                    message.msg_control = metadata.baseAddress
+                    message.msg_controllen = socklen_t(length)
+                    return sendmsg(fd, &message, 0)
+                }
+            }
+        }
+        guard sent == bytes.count else { throw SystemFailure(sent < 0 ? errno : EIO) }
     }
 }

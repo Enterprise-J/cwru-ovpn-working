@@ -1,7 +1,9 @@
 import Darwin
 import Foundation
 import Model
-import SystemAccess
+import Session
+import TestSupport
+@testable import SystemAccess
 import SystemConfiguration
 import Testing
 @testable import Networking
@@ -780,6 +782,115 @@ private struct FixtureDump {
                 catch { throw FixtureFailure.cut(cut) }
                 throw FixtureFailure.cut(cut)
             }
+        }
+    }
+}
+
+private final class HarnessBundle: NSObject {}
+
+extension DarwinBackendTests {
+    private func withJobRoot(_ body: (StateRoot, URL) async throws -> Void) async throws {
+        try #require(geteuid() == 0)
+        let base = URL(filePath: "/private/var/db/cwru-s8-" + UUID().uuidString, directoryHint: .isDirectory)
+        try Fixtures.makeDirectory(base)
+        try await checked {
+            let root = try Fixtures.harnessRoot(at: base)
+            let original = Bundle(for: HarnessBundle.self).bundleURL.deletingLastPathComponent().appending(path: "SessionHarness", directoryHint: .notDirectory)
+            let exe = base.appending(path: "SessionHarness", directoryHint: .notDirectory)
+            try Fixtures.write(Data(contentsOf: original), to: exe)
+            guard chmod(exe.path(percentEncoded: false), 0o755) == 0 else { throw SystemFailure() }
+            try await body(root, exe)
+        } cleanup: { try FileManager.default.removeItem(at: base) }
+    }
+
+    private func ready(_ fd: Int32) throws {
+        var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        try #require(poll(&item, 1, 10000) == 1)
+    }
+
+    private func frame<I, O>(_ ch: MessageChannel<I, O>) async throws -> MessageChannel<I, O>.Frame? {
+        let deadline = ContinuousClock.now + .seconds(10)
+        let expiry = Task {
+            do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+            ch.close()
+        }
+        defer { expiry.cancel() }
+        var it = ch.frames().makeAsyncIterator()
+        let value = await it.next()
+        try #require(ContinuousClock.now < deadline)
+        return value
+    }
+
+    @Test func launchdDescriptorHandoff() async throws {
+        try await withJobRoot { root, exe in
+            let lock = try LifecycleLock(in: root), runner = CommandRunner(), launcher = SystemJobLauncher(root: root, runner: runner)
+            let base = root.lockFile.deletingLastPathComponent(), path = exe.path(percentEncoded: false)
+            for _ in 0..<2 {
+                let listener = try LocalSocket.listen(name: StateRoot.launchSocketName, in: root, holding: lock)
+                defer { close(listener) }
+                var submitted = false
+                try await checked {
+                    try launcher.submit(.controller, arguments: [path, "controller", "--root", directoryPath(base), "--scenario", "adopt-only"],
+                                        holding: lock, until: .now + .seconds(30))
+                    submitted = true
+                    try ready(listener)
+                    let fd = try #require(try LocalSocket.accept(listener, in: root))
+                    let ch = try MessageChannel<LaunchReply, LaunchRequest>(owning: fd, maximumFrameBytes: 65536, queue: DispatchQueue(label: "test.launchd.handoff"))
+                    defer { ch.close() }
+                    let peer = try ch.peer()
+                    try #require(peer.uid == 0 && peer.executablePath?.utf8.elementsEqual(path.utf8) == true)
+                    try LocalSocket.unlink(name: StateRoot.launchSocketName, in: root)
+                    ch.send(.handoff(ConnectIntent(owner: 0, profilePath: "/profile", configFilePath: nil, configuration: .defaults,
+                                                  verbosity: .daily, tunnelMode: .split)), descriptor: lock.descriptor)
+                    #expect(try await frame(ch)?.message == .adopted)
+                } cleanup: {
+                    try FileIO.withCleanup({ if submitted { try launcher.removeAll(holding: lock, until: .now + .seconds(10)) } },
+                                           cleanup: { try LocalSocket.unlink(name: StateRoot.launchSocketName, in: root) })
+                }
+            }
+        }
+    }
+
+    @Test func guiJobReplacement() async throws {
+        let owner = try Invoker.current(), runner = CommandRunner(), domain = "gui/\(owner.uid)"
+        let availability = try runner.run("/bin/launchctl", ["print", domain], allowNonZero: true, until: .now + .seconds(10))
+        guard availability.termination == .exited(0) else { return }
+        try await withJobRoot { root, exe in
+            let lock = try LifecycleLock(in: root), jobs = SystemJobLauncher(root: root, runner: runner)
+            let args = [exe.path(percentEncoded: false), "ui", "--root", directoryPath(root.lockFile.deletingLastPathComponent()), "--session"]
+            let target = domain + "/" + LaunchdJob.interfaceLabel
+            typealias Channel = MessageChannel<UIRequest, UIUpdate>
+            var previous: Channel?
+            try await checked {
+                for _ in 0..<2 {
+                    let listener = try LocalSocket.listenForInterface(of: owner, in: root, holding: lock)
+                    defer { close(listener) }
+                    var info = stat()
+                    try #require(lstat(root.interfaceSocket.path(percentEncoded: false), &info) == 0)
+                    #expect(info.st_uid == owner.uid && info.st_gid == owner.gid && info.st_mode & 0o7777 == 0o600)
+                    let session = UUID()
+                    try jobs.submitInterface(for: owner.uid, arguments: args + [session.uuidString], holding: lock, until: .now + .seconds(10))
+                    if let previous { #expect(try await frame(previous) == nil) }
+                    try ready(listener)
+                    let fd = try #require(try LocalSocket.acceptInterface(listener, of: owner))
+                    let channel = try Channel(owning: fd, maximumFrameBytes: 16384, queue: DispatchQueue(label: "test.launchd.interface"))
+                    try #require(try channel.peer().uid == owner.uid)
+                    let greeting = try #require(try await frame(channel))
+                    #expect(greeting.message == .hello(session: session) && greeting.descriptor == nil)
+                    if let right = greeting.descriptor { close(right) }
+                    previous = channel
+                    try LocalSocket.unlinkInterface(in: root)
+                }
+            } cleanup: {
+                previous?.close()
+                try FileIO.withCleanup({
+                    try jobs.remove(target, until: .now + .seconds(10))
+                }, cleanup: { try LocalSocket.unlinkInterface(in: root) })
+            }
+            let unloaded = try runner.run("/bin/launchctl", ["print", target], allowNonZero: true, until: .now + .seconds(10))
+            #expect(unloaded.termination != .exited(0))
+            #expect(try Fixtures.entryIsAbsent(at: root.interfaceSocket.path(percentEncoded: false)))
+            #expect(try Fixtures.entryIsAbsent(at: root.stateDirectory.appending(path: LaunchdJob.interfaceFileName, directoryHint: .notDirectory).path(percentEncoded: false)))
         }
     }
 }

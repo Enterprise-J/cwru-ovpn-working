@@ -25,6 +25,8 @@ package enum ControlReply: Codable, Equatable, Sendable {
 package enum UIUpdate: Codable, Equatable, Sendable {
     case status(StatusView), authenticate(url: URL, ephemeral: Bool, generation: UInt64), closeAuthentication, alert(Alert), terminal(Alert?)
 }
+package enum UIRequest: Codable, Equatable, Sendable { case hello(session: UUID), action(UIAction) }
+
 package enum UIAction: Codable, Equatable, Sendable {
     case disconnect, selectMode(AppTunnelMode), retrySignIn, signInCancelled(generation: UInt64), signInFailed(generation: UInt64)
 }

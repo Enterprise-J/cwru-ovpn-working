@@ -14,32 +14,6 @@ private func packet<T: Encodable>(_ value: T) throws -> Data {
     return withUnsafeBytes(of: &length) { Data($0) } + body
 }
 
-private func writePacket(_ bytes: Data, to fd: Int32, rights: [Int32] = []) throws {
-    if rights.isEmpty {
-        try FileIO.writeAll(bytes, to: fd)
-        return
-    }
-    let length = MemoryLayout<cmsghdr>.size + rights.count * MemoryLayout<Int32>.size
-    var control = Data(count: length)
-    var header = cmsghdr(cmsg_len: socklen_t(length), cmsg_level: SOL_SOCKET, cmsg_type: SCM_RIGHTS)
-    withUnsafeBytes(of: &header) { control.replaceSubrange(0..<$0.count, with: $0) }
-    rights.withUnsafeBytes { control.replaceSubrange(MemoryLayout<cmsghdr>.size..<length, with: $0) }
-    let sent = bytes.withUnsafeBytes { raw in
-        var io = iovec(iov_base: UnsafeMutableRawPointer(mutating: raw.baseAddress), iov_len: raw.count)
-        return control.withUnsafeMutableBytes { metadata in
-            withUnsafeMutablePointer(to: &io) { vector in
-                var message = msghdr()
-                message.msg_iov = vector
-                message.msg_iovlen = 1
-                message.msg_control = metadata.baseAddress
-                message.msg_controllen = socklen_t(length)
-                return sendmsg(fd, &message, 0)
-            }
-        }
-    }
-    try #require(sent == bytes.count)
-}
-
 private func pipePair() throws -> (Int32, Int32) {
     var pair: [Int32] = [-1, -1]
     try FileIO.checked(pipe(&pair))
@@ -66,19 +40,19 @@ private func nextFrame<I, O>(_ stream: inout AsyncStream<MessageChannel<I, O>.Fr
 
 struct MessageChannelTests {
     @Test func fragmentedAndCoalesced() throws {
-        let (fd, peer) = try LocalSocket.pair()
+        let (fd, peer) = try Fixtures.socketPair()
         defer { close(peer) }
         let queue = DispatchQueue(label: "test.fragment")
         let channel = try MessageChannel<String, String>(owning: fd, maximumFrameBytes: 64, queue: queue)
         let first = try packet("fragment")
-        try writePacket(first.prefix(2), to: peer)
+        try Fixtures.sendPacket(first.prefix(2), to: peer)
         let values = Mutex([String]())
         let done = DispatchSemaphore(value: 0)
         channel.activate(onFrame: { frame in values.withLock { $0.append(frame.message) } }, onClose: { done.signal() })
         queue.sync { channel.readReady() }
-        try writePacket(first.dropFirst(2).prefix(4), to: peer)
+        try Fixtures.sendPacket(first.dropFirst(2).prefix(4), to: peer)
         queue.sync { channel.readReady() }
-        try writePacket(first.dropFirst(6) + packet("second") + Data(repeating: 0xff, count: 4), to: peer)
+        try Fixtures.sendPacket(first.dropFirst(6) + packet("second") + Data(repeating: 0xff, count: 4), to: peer)
         #expect(done.wait(timeout: .now() + timeout) == .success)
         #expect(values.withLock { $0 } == ["fragment", "second"])
     }
@@ -88,10 +62,10 @@ struct MessageChannelTests {
                         Data([0, 0, 0, 1, 0x7b]), try packet(27)]
         let partial = [Data([0, 0]), Data([0, 0, 0, 8, 0x22])]
         for bytes in complete + partial {
-            let (fd, peer) = try LocalSocket.pair()
+            let (fd, peer) = try Fixtures.socketPair()
             let channel = try MessageChannel<String, String>(owning: fd, maximumFrameBytes: 16, queue: DispatchQueue(label: "test.bad"))
             defer { close(peer) }
-            try writePacket(bytes, to: peer)
+            try Fixtures.sendPacket(bytes, to: peer)
             if partial.contains(bytes) { try FileIO.checked(shutdown(peer, SHUT_WR)) }
             var stream = channel.frames().makeAsyncIterator()
             #expect(await nextFrame(&stream, from: channel) == nil)
@@ -100,10 +74,10 @@ struct MessageChannelTests {
     }
 
     @Test func onDemandThenActivate() async throws {
-        let (fd, peer) = try LocalSocket.pair()
+        let (fd, peer) = try Fixtures.socketPair()
         defer { close(peer) }
         let channel = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 8, queue: DispatchQueue(label: "test.demand"))
-        try writePacket(packet(1) + packet(2) + packet(3), to: peer)
+        try Fixtures.sendPacket(packet(1) + packet(2) + packet(3), to: peer)
         var stream = channel.frames().makeAsyncIterator()
         #expect(await nextFrame(&stream, from: channel)?.message == 1)
         var remaining = [UInt8](repeating: 0, count: 32)
@@ -118,13 +92,13 @@ struct MessageChannelTests {
     }
 
     @Test func burstStaysInSocket() throws {
-        let (fd, peer) = try LocalSocket.pair()
+        let (fd, peer) = try Fixtures.socketPair()
         defer { close(peer) }
         let channel = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 8, queue: DispatchQueue(label: "test.burst"))
         let frame = try packet(1)
         var burst = Data()
         for _ in 0..<1000 { burst.append(frame) }
-        try writePacket(burst, to: peer)
+        try Fixtures.sendPacket(burst, to: peer)
         let done = DispatchSemaphore(value: 0)
         channel.activate(onFrame: { _ in
             var bytes = [UInt8](repeating: 0, count: 8192)
@@ -135,7 +109,7 @@ struct MessageChannelTests {
     }
 
     @Test func firstRightIsCloseOnExec() async throws {
-        let (fd, peer) = try LocalSocket.pair(), (reader, writer) = try pipePair()
+        let (fd, peer) = try Fixtures.socketPair(), (reader, writer) = try pipePair()
         defer { close(reader) }
         let receiver = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 16, queue: DispatchQueue(label: "test.right"))
         let sender = try MessageChannel<Int, Int>(owning: peer, maximumFrameBytes: 16, queue: DispatchQueue(label: "test.send-right"))
@@ -158,15 +132,15 @@ struct MessageChannelTests {
 
     @Test func rejectedRightsAreReleased() async throws {
         for count in [1, 2, 4] {
-            let (fd, peer) = try LocalSocket.pair(), (reader, writer) = try pipePair()
+            let (fd, peer) = try Fixtures.socketPair(), (reader, writer) = try pipePair()
             defer { close(peer); close(reader) }
             let receiver = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 8, queue: DispatchQueue(label: "test.rights"))
             let bytes = try packet(1)
             if count == 1 {
-                try writePacket(bytes.prefix(4), to: peer)
-                try writePacket(bytes.dropFirst(4), to: peer, rights: [writer])
+                try Fixtures.sendPacket(bytes.prefix(4), to: peer)
+                try Fixtures.sendPacket(bytes.dropFirst(4), to: peer, rights: [writer])
             } else {
-                try writePacket(bytes, to: peer, rights: [writer] + Array(repeating: reader, count: count - 1))
+                try Fixtures.sendPacket(bytes, to: peer, rights: [writer] + Array(repeating: reader, count: count - 1))
             }
             close(writer)
             var stream = receiver.frames().makeAsyncIterator()
@@ -176,7 +150,7 @@ struct MessageChannelTests {
     }
 
     @Test func cancelCannotCarryLock() throws {
-        let (fd, peer) = try LocalSocket.pair(), (reader, writer) = try pipePair()
+        let (fd, peer) = try Fixtures.socketPair(), (reader, writer) = try pipePair()
         defer { close(peer); close(reader) }
         let channel = try MessageChannel<LaunchRequest, LaunchReply>(owning: fd, maximumFrameBytes: 1024, queue: DispatchQueue(label: "test.cancel"))
         let done = DispatchSemaphore(value: 0)
@@ -186,7 +160,7 @@ struct MessageChannelTests {
                 channel.close()
             } else { Issue.record("Expected cancel carrying one right") }
         }, onClose: { done.signal() })
-        try writePacket(packet(LaunchRequest.cancel), to: peer, rights: [writer])
+        try Fixtures.sendPacket(packet(LaunchRequest.cancel), to: peer, rights: [writer])
         close(writer)
         #expect(done.wait(timeout: .now() + timeout) == .success)
         try expectEOF(reader)
@@ -194,7 +168,7 @@ struct MessageChannelTests {
 
     @Test func boundsAndCloseTurn() throws {
         for (count, activateFirst) in [(64, false), (65, false), (65, true)] {
-            let (fd, peer) = try LocalSocket.pair()
+            let (fd, peer) = try Fixtures.socketPair()
             defer { close(peer) }
             let queue = DispatchQueue(label: "test.overflow")
             let channel = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 1024, queue: queue)
@@ -221,7 +195,7 @@ struct MessageChannelTests {
 
     @Test func outboundFailuresClose() throws {
         for oversized in [false, true] {
-            let (fd, peer) = try LocalSocket.pair()
+            let (fd, peer) = try Fixtures.socketPair()
             defer { close(peer) }
             let queue = DispatchQueue(label: "test.byte-bound")
             let channel = try MessageChannel<String, String>(owning: fd, maximumFrameBytes: 32, queue: queue)
@@ -230,7 +204,7 @@ struct MessageChannelTests {
             }
             try expectEOF(peer)
         }
-        let (fd, peer) = try LocalSocket.pair()
+        let (fd, peer) = try Fixtures.socketPair()
         let channel = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 32, queue: DispatchQueue(label: "test.write-error"))
         defer { close(peer) }
         try FileIO.checked(shutdown(fd, SHUT_WR))
@@ -238,7 +212,7 @@ struct MessageChannelTests {
         channel.activate(onFrame: { _ in }, onClose: { closed.signal() })
         channel.send(7)
         #expect(closed.wait(timeout: .now() + timeout) == .success)
-        let (bad, sink) = try LocalSocket.pair()
+        let (bad, sink) = try Fixtures.socketPair()
         defer { close(sink) }
         let badJSON = try MessageChannel<Int, Double>(owning: bad, maximumFrameBytes: 32, queue: DispatchQueue(label: "test.encode-error"))
         badJSON.send(.nan)
@@ -246,7 +220,7 @@ struct MessageChannelTests {
     }
 
     @Test func replaceOnlyUnsentTail() async throws {
-        let (fd, peer) = try LocalSocket.pair()
+        let (fd, peer) = try Fixtures.socketPair()
         let queue = DispatchQueue(label: "test.tail")
         var small: Int32 = 2048
         try FileIO.checked(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small, socklen_t(MemoryLayout<Int32>.size)))
@@ -268,7 +242,7 @@ struct MessageChannelTests {
     }
 
     @Test func stalledPeerDoesNotHoldQueue() throws {
-        let (fd, peer) = try LocalSocket.pair()
+        let (fd, peer) = try Fixtures.socketPair()
         defer { close(peer) }
         var small: Int32 = 2048
         try FileIO.checked(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small, socklen_t(MemoryLayout<Int32>.size)))
@@ -296,7 +270,7 @@ struct MessageChannelTests {
     }
 
     @Test func peerIdentity() throws {
-        let (fd, other) = try LocalSocket.pair()
+        let (fd, other) = try Fixtures.socketPair()
         defer { close(other) }
         let channel = try MessageChannel<Int, Int>(owning: fd, maximumFrameBytes: 16, queue: DispatchQueue(label: "test.peer"))
         let selfPeer = try channel.peer()
@@ -352,6 +326,38 @@ struct MessageChannelTests {
             let accepted = try #require(try LocalSocket.accept(listener, in: root))
             close(accepted)
             try LocalSocket.unlink(name: name, in: root)
+        }
+    }
+}
+
+extension MessageChannelTests {
+    @Test func interfaceSocketOwnershipAndPeers() throws {
+        try Fixtures.withRoot { root, owner in
+            let lock = try LifecycleLock(in: root)
+            try Fixtures.write(Data("stale".utf8), to: root.interfaceSocket)
+            let listener = try LocalSocket.listenForInterface(of: owner, in: root, holding: lock)
+            defer { close(listener) }
+            let path = root.interfaceSocket.path(percentEncoded: false)
+            var info = stat()
+            try #require(lstat(path, &info) == 0)
+            #expect(info.st_mode & S_IFMT == S_IFSOCK && info.st_mode & 0o7777 == 0o600 && info.st_uid == owner.uid && info.st_gid == owner.gid)
+            let client = try LocalSocket.connectInterface(in: root)
+            defer { close(client) }
+            let other = Account(uid: owner.uid + 1, gid: owner.gid, name: "other", home: owner.home, shell: owner.shell)
+            #expect(try LocalSocket.acceptInterface(listener, of: other) == nil)
+            var byte: UInt8 = 0
+            #expect(read(client, &byte, 1) == 0)
+            let otherRoot = StateRoot(stateDirectory: root.stateDirectory, lockFile: root.lockFile, helperDirectory: root.helperDirectory,
+                                      sudoersFile: root.sudoersFile, resolverDirectory: root.resolverDirectory,
+                                      systemOwner: .init(uid: other.uid, gid: other.gid), homeOverride: nil)
+            #expect(throws: SystemFailure(EPERM)) { try LocalSocket.connectInterface(in: otherRoot) }
+            let rejected = try #require(try LocalSocket.acceptInterface(listener, of: owner))
+            defer { close(rejected) }
+            #expect(read(rejected, &byte, 1) == 0)
+            try LocalSocket.unlinkInterface(in: root)
+            try LocalSocket.unlinkInterface(in: root)
+            #expect(throws: SystemFailure(EPERM)) { try LocalSocket.listenForInterface(of: other, in: root, holding: lock) }
+            #expect(try Fixtures.entryIsAbsent(at: path))
         }
     }
 }

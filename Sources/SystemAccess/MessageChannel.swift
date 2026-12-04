@@ -47,21 +47,47 @@ package enum LocalSocket {
     package static func listen(name: String, in root: StateRoot, holding lock: LifecycleLock) throws -> Int32 {
         guard lock.root == root else { throw SystemFailure(EPERM) }
         return try root.withStateDirectory(create: true) { directory in
-            try AnchoredFileIO.removeFileIfPresent(in: directory, name: name)
-            return try addressed(root.stateDirectory.appending(path: name, directoryHint: .notDirectory).path(percentEncoded: false)) { address, length in
-                try makeSocket { fd in
-                    try FileIO.checked(bind(fd, address, length))
-                    do { try FileIO.checked(Darwin.listen(fd, SOMAXCONN)) }
-                    catch {
-                        _ = Result { try AnchoredFileIO.removeFileIfPresent(in: directory, name: name) }
-                        throw error
-                    }
+            let url = root.stateDirectory.appending(path: name, directoryHint: .notDirectory)
+            return try listen(at: url, in: directory, name: name) {}
+        }
+    }
+
+    package static func listenForInterface(of owner: Account, in root: StateRoot, holding lock: LifecycleLock) throws -> Int32 {
+        guard lock.root == root, owner.uid != 0 else { throw SystemFailure(EPERM) }
+        return try root.withLockDirectory { directory in
+            let name = StateRoot.interfaceSocketName
+            return try listen(at: root.interfaceSocket, in: directory, name: name) {
+                try FileIO.checked(fchmodat(directory, name, 0o600, AT_SYMLINK_NOFOLLOW))
+                try FileIO.checked(fchownat(directory, name, owner.uid, owner.gid, AT_SYMLINK_NOFOLLOW))
+            }
+        }
+    }
+
+    private static func listen(at url: URL, in directory: Int32, name: String, configure: () throws -> Void) throws -> Int32 {
+        try AnchoredFileIO.removeFileIfPresent(in: directory, name: name)
+        return try addressed(url.path(percentEncoded: false)) { address, length in
+            try makeSocket { fd in
+                try FileIO.checked(bind(fd, address, length))
+                do {
+                    try configure()
+                    try FileIO.checked(Darwin.listen(fd, SOMAXCONN))
+                } catch {
+                    try AnchoredFileIO.removeFileIfPresent(in: directory, name: name)
+                    throw error
                 }
             }
         }
     }
 
     package static func accept(_ listener: Int32, in root: StateRoot) throws -> Int32? {
+        try accept(listener, uid: root.systemOwner.uid)
+    }
+
+    package static func acceptInterface(_ listener: Int32, of owner: Account) throws -> Int32? {
+        try accept(listener, uid: owner.uid)
+    }
+
+    private static func accept(_ listener: Int32, uid: uid_t) throws -> Int32? {
         var fd: Int32
         repeat { fd = Darwin.accept(listener, nil, nil) } while fd < 0 && errno == EINTR
         if fd < 0 {
@@ -69,7 +95,7 @@ package enum LocalSocket {
             throw SystemFailure()
         }
         do {
-            guard try peerUID(fd) == root.systemOwner.uid else { close(fd); return nil }
+            guard try peerUID(fd) == uid else { close(fd); return nil }
             try markCloseOnExec(fd)
             return fd
         } catch {
@@ -81,22 +107,27 @@ package enum LocalSocket {
     package static func connect(name: String, in root: StateRoot) throws -> Int32 {
         try AnchoredFileIO.validateComponent(name)
         return try root.withStateDirectory(create: false) { _ in
-            try addressed(root.stateDirectory.appending(path: name, directoryHint: .notDirectory).path(percentEncoded: false)) { address, length in
-                try makeSocket { fd in _ = try FileIO.checked(Darwin.connect(fd, address, length)) }
+            try connect(at: root.stateDirectory.appending(path: name, directoryHint: .notDirectory)) { _ in }
+        }
+    }
+
+    package static func connectInterface(in root: StateRoot) throws -> Int32 {
+        try connect(at: root.interfaceSocket) { fd in
+            guard try peerUID(fd) == root.systemOwner.uid else { throw SystemFailure(EPERM) }
+        }
+    }
+
+    private static func connect(at url: URL, check: (Int32) throws -> Void) throws -> Int32 {
+        try addressed(url.path(percentEncoded: false)) { address, length in
+            try makeSocket { fd in
+                try FileIO.checked(Darwin.connect(fd, address, length))
+                try check(fd)
             }
         }
     }
 
-    package static func pair() throws -> (Int32, Int32) {
-        var pair: [Int32] = [-1, -1]
-        try FileIO.checked(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair))
-        do {
-            for descriptor in pair { try markCloseOnExec(descriptor) }
-            return (pair[0], pair[1])
-        } catch {
-            pair.forEach { close($0) }
-            throw error
-        }
+    package static func unlinkInterface(in root: StateRoot) throws {
+        _ = try root.withLockDirectory { try AnchoredFileIO.removeFileIfPresent(in: $0, name: StateRoot.interfaceSocketName) }
     }
 
     package static func unlink(name: String, in root: StateRoot) throws {
@@ -184,7 +215,7 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
             try FileIO.checked(getsockopt(socket.fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size))
             var path = [CChar](repeating: 0, count: Int(4 * MAXPATHLEN))
             let length = proc_pidpath(pid, &path, UInt32(path.count))
-            let executable = length > 0 ? path.withUnsafeBufferPointer { String(cString: $0.baseAddress!) } : nil
+            let executable = length > 0 ? path.withUnsafeBufferPointer { String(validatingCString: $0.baseAddress!) } : nil
             return SocketPeer(uid: uid, pid: pid, executablePath: executable)
         }
     }

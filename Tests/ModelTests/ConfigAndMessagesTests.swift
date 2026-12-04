@@ -132,6 +132,7 @@ struct ConfigAndMessagesTests {
         let url = try #require(URL(string: "https://cwru.openvpn.com/"))
         try roundTrip([UIUpdate.status(view), .authenticate(url: url, ephemeral: false, generation: 1), .closeAuthentication,
                        .alert(alert), .terminal(nil), .terminal(alert)])
+        try roundTrip([UIRequest.hello(session: UUID()), .action(.disconnect)])
         try roundTrip([UIAction.disconnect, .selectMode(.split), .retrySignIn, .signInCancelled(generation: 2), .signInFailed(generation: 3)])
         #expect(try StrictJSON.decode(ControlReply.self, from: Data(#"{"stopped":{"recovery":null}}"#.utf8)) == .stopped(recovery: nil))
     }
@@ -147,6 +148,7 @@ struct ConfigAndMessagesTests {
         reject(LaunchRequest.self, #"{"cancel":{},"handoff":{"_0":{"owner":1,"profilePath":"p","configuration":{},"verbosity":"daily","tunnelMode":"full"}}}"#, .invalid)
         reject(LaunchReply.self, #"{"outcome":{"_0":{"connected":{"extra":1}}}}"#)
         reject(ControlReply.self, #"{"applied":{"_0":"full","extra":null}}"#)
+        reject(UIRequest.self, #"{"unknown":{}}"#)
         reject(UIAction.self, #"{"signInFailed":{"generation":1,"reason":"r"}}"#)
         reject(UIUpdate.self, #"{"terminal":{"_0":{"style":"warning","message":"text","extra":false}}}"#)
         reject(LaunchRequest.self, #"{"handoff":{"_0":{"owner":1,"profilePath":"p","configuration":{"x":1},"verbosity":"daily","tunnelMode":"full"}}}"#)

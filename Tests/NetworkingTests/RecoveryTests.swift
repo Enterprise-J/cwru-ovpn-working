@@ -292,7 +292,7 @@ extension RecoveryTests {
             StatusStore.remove(for: owner, in: root)
             #expect(try Fixtures.entryIsAbsent(at: directoryPath(dir)))
             _ = try root.withUserState(of: owner, create: true) { _ in () }
-            let tooBig = StatusProjection(session: status.session, phase: .connected, configFilePath: String(repeating: "a", count: 16384))
+            let tooBig = StatusProjection(session: status.session, phase: .connected, configFilePath: String(repeating: "a", count: 65536))
             #expect(throws: NetworkFailure.self) { try StatusStore.write(tooBig, for: owner, in: root) }
             #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(dir)).isEmpty)
             try StatusStore.write(status, for: owner, in: root)
@@ -300,7 +300,7 @@ extension RecoveryTests {
             func invalid() {
                 guard case .invalid = StatusStore.read(for: owner, in: root) else { Issue.record("Unsafe projection accepted"); return }
             }
-            try Fixtures.write((bytes + Data(repeating: 32, count: 16385 - bytes.count)), to: url)
+            try Fixtures.write((bytes + Data(repeating: 32, count: 65537 - bytes.count)), to: url)
             invalid()
             try Fixtures.write(bytes, to: url)
             #expect(chmod(url.path(percentEncoded: false), 0o620) == 0)

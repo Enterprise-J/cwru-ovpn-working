@@ -33,6 +33,13 @@ package struct StateRoot: Equatable, Sendable {
     package static let configName = "config.json", profileName = "profile.ovpn", shellHelperName = "cwru-ovpn.zsh"
     package static let launchSocketName = "launch.sock", controlSocketName = "control.sock"
 
+    package static let interfaceSocketName = "cwru-ovpn.ui.sock"
+    package var interfaceSocket: URL { lockFile.deletingLastPathComponent().appending(path: Self.interfaceSocketName, directoryHint: .notDirectory) }
+
+    package func withLockDirectory<T>(_ body: (Int32) throws -> T) throws -> T {
+        try AnchoredFileIO.withAncestor(at: lockFile.deletingLastPathComponent(), systemOwner: systemOwner, requireSystemOwner: true, body)
+    }
+
     package var application: URL { helperDirectory.appending(path: "\(AppIdentity.executableName).app", directoryHint: .isDirectory) }
     package var executable: URL { application.appending(path: "Contents/MacOS/\(AppIdentity.executableName)", directoryHint: .notDirectory) }
     package var approvedProfileDigest: URL { helperDirectory.appending(path: "approved-profile.sha256", directoryHint: .notDirectory) }

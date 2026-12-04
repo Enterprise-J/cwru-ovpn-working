@@ -84,11 +84,14 @@ package struct ScriptedTunnel: TunnelControlling {
 }
 
 package struct ScriptedJobs: JobLaunching {
-    package enum Call: Sendable { case submit(LaunchdJob, [String]), removeAll }
+    package enum Call: Sendable { case submit(LaunchdJob, [String]), submitInterface(uid_t, [String]), removeAll }
     private let perform: @Sendable (Call, LifecycleLock, ContinuousClock.Instant) throws -> Void
     package init(_ perform: @escaping @Sendable (Call, LifecycleLock, ContinuousClock.Instant) throws -> Void) { self.perform = perform }
     package func submit(_ job: LaunchdJob, arguments: [String], holding lock: LifecycleLock, until deadline: ContinuousClock.Instant) throws {
         try perform(.submit(job, arguments), lock, deadline)
+    }
+    package func submitInterface(for uid: uid_t, arguments: [String], holding lock: LifecycleLock, until deadline: ContinuousClock.Instant) throws {
+        try perform(.submitInterface(uid, arguments), lock, deadline)
     }
     package func removeAll(holding lock: LifecycleLock, until deadline: ContinuousClock.Instant) throws {
         try perform(.removeAll, lock, deadline)
