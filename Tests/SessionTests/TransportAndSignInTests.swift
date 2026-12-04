@@ -6,1682 +6,1671 @@ import TestSupport
 import Testing
 import Tunnel
 
-struct TransportAndSignInTests {
-    private let url = "https://cwru.openvpn.com/login"
-    private let ready = TransportProtection.ready(MachineRun.physical, transportAddresses: ["192.0.2.9"], migrated: false)
+struct TransportAndSignInTests {}
 
-    private func information(_ text: String, app: Bool) -> TunnelEvent {
-        app ? .appControl("p:" + text) : .info(text)
+private typealias Element = SessionTrace.Element
+private let s3 = Fixtures.tunnel, s5 = SessionTrace.newer
+private let login = "https://cwru.openvpn.com/login", address = "192.0.2.9"
+private let unavailable: Message = "CWRU data-path check failed for both fixed CWRU DNS endpoints. Reconnect after the network stabilizes."
+
+extension SessionTrace {
+    mutating func queue(_ target: AppTunnelMode, client: UInt64?, shown: AppTunnelMode?, frames: [Element] = [.publication, .status]) throws {
+        let input: Input = client.map { .request(target, $0) } ?? .event(.interface(.selectMode(target)))
+        let pending = Request(target: target, menuStarted: client == nil, waiters: client.map { [ClientID(raw: $0)] } ?? [])
+        try row(input, frames) {
+            $0.pending = pending
+            $0.pendingMode = shown
+        }
     }
 
+    mutating func deferOnAudit(_ id: UInt64, client: UInt64?, probe: UInt64? = nil, target: AppTunnelMode = .full) throws {
+        let why: Message =
+            "The switch to \(target.modeDescription) mode is queued because the VPN connection is recovering. It will apply automatically."
+        let report: [Element] =
+            [.note("Deferred mode switch to \(target.modeDescription) because the VPN connection is recovering.")]
+            + (client.map { [.reply($0, .deferred(why))] } ?? [])
+        try audited(id, probe: probe, follow: report) {
+            $0.pending?.waiters = []
+            $0.pending?.deferral = why
+            $0.pendingDetail = target == $0.mode ? nil : why
+        }
+    }
+
+    mutating func reconnectAndDefer(_ auditID: UInt64, client: UInt64?, probe: UInt64? = nil) throws {
+        try reconnect(auditID)
+        try queue(.full, client: client, shown: .full)
+        try deferOnAudit(auditID, client: client, probe: probe)
+    }
+
+    mutating func dispatchDeferred(_ id: UInt64, snapshot: TunnelSnapshot = Fixtures.tunnel) throws {
+        try stabilize(snapshot, id: id, purpose: .applying, target: .full) {
+            $0.applying = $0.pending
+            $0.applying?.deferral = nil
+            $0.pending = nil
+            $0.pendingDetail = nil
+        }
+    }
+
+    mutating func startRollback(menu: Bool, reverse: Bool = false) throws {
+        try applying(client: menu ? nil : 1)
+        if reverse { try queue(.split, client: 2, shown: nil) }
+        try rollingBack(frames: reverse ? [] : [.publication, .status])
+    }
+
+    mutating func protect(_ request: UInt64, address: String, queued: Bool = false) throws {
+        try row(
+            .native(declared.instance, .endpoint(request: request, address: address)),
+            queued ? [] : [.command(.protectTransport(request: request, address: address))])
+    }
+
+    mutating func probeMiss(_ generation: UInt64, at time: Instant? = nil, next: UInt64, snapshot: TunnelSnapshot = Fixtures.tunnel) throws {
+        try row(.event(.probed(generation: generation, reachableHost: nil)), at: time, [.command(.probe(generation: next, snapshot))])
+    }
+
+    mutating func confirmed(
+        _ generation: UInt64, at time: Instant? = nil, emit: Bool, frames: [Element] = [.publication, .status],
+        health: TransportHealth = .hostPathDegraded
+    ) throws {
+        var batch: [Element] = [.command(.log(.event(name: "DATA_PATH_DEGRADED", isError: true, isFatal: false, phase: .connected)))]
+        if deadlines[.outage] == nil { batch.append(.arm(.outage, after: 600)) }
+        if deadlines[.stable] != nil { batch.append(.command(.cancel(.stable))) }
+        batch.append(.arm(.probeRetry, after: 30))
+        if emit { batch.append(.command(.emit(.error, unavailable))) }
+        try row(.event(.probed(generation: generation, reachableHost: nil)), at: time, batch + frames) { $0.transportHealth = health }
+    }
+}
+
+extension TransportAndSignInTests {
+    @Test func rollbackAcrossSnapshotReplacement() throws {
+        var trace = try SessionTrace()
+        try trace.connect()
+        try trace.startRollback(menu: false)
+        try trace.assignRebuild(cancel: true)
+        try trace.row(.native(1, .connected(s5)), [.arm(.stable, after: 60), .command(.cancel(.audit)), .publication, .status]) {
+            $0.tunnel = s5
+            $0.transportHealth = .stabilizing
+            $0.auditDue = true
+        }
+        try trace.row(.result(3, .cancelled), [.enforce(.rollback, 4, .split, s5)])
+        try trace.queue(.full, client: 2, shown: .full)
+        try trace.rollbackOK(
+            4, reason: "original", snapshot: s5, reports: [.reply(1, .rolledBack("original"))], next: [.enforce(.applying, 5, .full, s5)]
+        ) {
+            $0.applying = $0.pending
+            $0.pending = nil
+        }
+        try trace.switchOK(5, target: .full, snapshot: s5, replies: [.reply(2, .applied(.full))], next: [.enforce(.audit, 6, .full, s5)]) {
+            $0.auditDue = false
+        }
+        try trace.stable()
+    }
+
+    @Test func rollbackReasonThroughRecoveryAndStop() throws {
+        var base = try SessionTrace()
+        try base.connect()
+        try base.startRollback(menu: false)
+        try base.rollbackOK(3, reason: "original", reports: [.reply(1, .rolledBack("original"))])
+        var rebuild = base
+        try rebuild.assignRebuild(cancel: false)
+        try rebuild.stabilize(s5, id: 4)
+        try rebuild.audited(4, snapshot: s5, probe: 2)
+        try rebuild.stable()
+        try rebuild.applying(id: 5, client: 2, snapshot: s5)
+        try rebuild.switchOK(5, target: .full, snapshot: s5, replies: [.reply(2, .applied(.full))])
+
+        var deferred = base
+        try deferred.reconnectAndDefer(4, client: 2, probe: 2)
+        try deferred.dispatchDeferred(5)
+        try deferred.switchOK(5, target: .full, replies: [], next: [.enforce(.audit, 6, .full, s3)]) { $0.auditDue = false }
+        var stopped = base
+        try stopped.signal()
+        var lost = base
+        try lost.failure(.event(.watchdogLost), event: "WATCHDOG_LOST", reason: SessionTrace.watchdog, phase: .connected, alert: true)
+        var restart = base
+        try restart.managedRestart()
+
+        var settling = base
+        try settling.audit(4)
+        try settling.row(.result(4, .settling("x")), [.arm(.outage, after: 600), .arm(.audit, after: 3), .publication, .status]) {
+            $0.transportHealth = .networkSettling
+        }
+        try settling.row(.timer(.audit), [.enforce(.audit, 5, .split, s3)])
+        try settling.audited(5, probe: 2, prefix: [.arm(.stable, after: 60)], status: true) { $0.transportHealth = .stabilizing }
+        try settling.stable()
+    }
+
+    @Test func probeRecoveryFrames() throws {
+        var trace = try SessionTrace()
+        try trace.connect()
+        try trace.probeMiss(1, next: 2)
+        try trace.confirmed(2, emit: true)
+        try trace.row(.timer(.probeRetry), [.command(.probe(generation: 3, s3))])
+        try trace.row(
+            .event(.probed(generation: 3, reachableHost: "192.0.2.8")),
+            [.note("CWRU data-path check recovered via 192.0.2.8."), .arm(.stable, after: 60), .publication, .status]
+        ) { $0.transportHealth = .stabilizing }
+        try trace.stable()
+    }
+
+    @Test func menuRollbackAndTeardown() throws {
+        var base = try SessionTrace()
+        try base.connect()
+        try base.startRollback(menu: true)
+        var success = base
+        try success.rollbackOK(3, reason: "original", reports: [.warning("Mode switch failed: original")])
+        try success.applying(id: 4, client: nil)
+        try success.switchOK(4, target: .full, replies: [])
+        var fail = base
+        let reason: Message =
+            "Mode switch failed, and restoring split-tunnel mode also failed. Disconnecting to avoid inconsistent routing or DNS. Switch error: original. Restore error: new"
+        try fail.failure(
+            .result(3, .failed("new")), event: "MODE_SWITCH_FAILED", reason: reason, phase: .connected, alert: true, drain: [.command(.withdrawDNS)])
+        try fail.cleanup(alert: .init(style: .critical, message: reason), exit: 1)
+        for restarting in [true, false] {
+            var trace = base
+            if restarting { try trace.managedRestart(reports: [.warning("Mode switch failed: original")]) } else { try trace.signal() }
+            for result in retiredResultCases() {
+                var branch = trace
+                try branch.row(.result(3, result), [.command(.withdrawDNS)])
+            }
+        }
+        var joined = try SessionTrace()
+        try joined.connect()
+        try joined.applying(client: nil)
+        try joined.row(.request(.full, 1), []) { $0.applying?.waiters = [ClientID(raw: 1)] }
+        try joined.rollingBack()
+        try joined.rollbackOK(3, reason: "original", reports: [.reply(1, .rolledBack("original")), .warning("Mode switch failed: original")])
+    }
+
+    @Test func deferredMenuSwitchOwnership() throws {
+        var base = try SessionTrace()
+        try base.connect()
+        try base.reconnectAndDefer(2, client: nil)
+        var cancelled = base
+        try cancelled.row(.request(.split, 1), [.reply(1, .pendingCancelled(current: .split, connected: true)), .publication, .status]) {
+            $0.pending = nil
+            $0.pendingMode = nil
+            $0.pendingDetail = nil
+        }
+        try cancelled.stabilize(s3, id: 3)
+        for replace in [false, true] {
+            var trace = base
+            if replace {
+                try trace.row(.request(.full, 1), [.note(SessionTrace.deferredNote), .reply(1, .deferred(SessionTrace.deferred))]) {
+                    $0.pending?.menuStarted = false
+                }
+            }
+            try trace.dispatchDeferred(3)
+            try trace.rollingBack(3, reason: "late")
+            try trace.rollbackOK(
+                4, reason: "late", reports: replace ? [] : [.warning("Mode switch failed: late")], next: [.enforce(.audit, 5, .split, s3)]
+            ) { $0.auditDue = false }
+        }
+    }
+
+    @Test func watchdogAndSignalReports() throws {
+        for foreground in [false, true] {
+            for watchdog in [false, true] {
+                var trace = try SessionTrace(foreground: foreground)
+                try trace.connect()
+                if watchdog {
+                    try trace.failure(
+                        .event(.watchdogLost), event: "WATCHDOG_LOST", reason: SessionTrace.watchdog, phase: .connected, alert: true,
+                        foreground: foreground)
+                } else {
+                    try trace.signal()
+                }
+                let alert = watchdog && !foreground ? Alert(style: .critical, message: SessionTrace.watchdog) : nil
+                try trace.cleanup(alert: alert, exit: watchdog ? 1 : 0)
+            }
+        }
+    }
+
+    @Test func probeThrottleAcrossRestart() throws {
+        var trace = try SessionTrace()
+        try trace.connect()
+        let countdown = trace.now + .seconds(43_140)
+        try trace.probeMiss(1, next: 2)
+        try trace.confirmed(2, emit: true)
+        let warning = trace.now
+        try trace.managedRestart()
+        try trace.row(.staleTimer(.probeRetry), [])
+        try trace.handoff()
+        try trace.configuring(id: 2)
+        try trace.recommit(2, snapshot: s3, countdown: countdown, probe: 3)
+        try trace.row(.stale(.probed(generation: 2, reachableHost: nil)), [])
+        try trace.probeMiss(3, next: 4)
+        try trace.confirmed(4, emit: false)
+        try trace.row(.timer(.probeRetry), [.command(.probe(generation: 5, s3))])
+        try trace.probeMiss(5, next: 6)
+        try trace.confirmed(6, at: warning + .seconds(300), emit: true, frames: [])
+    }
+
+    @Test func restartAnswersModeWaiters() throws {
+        enum Slots: CaseIterable { case applying, reverse, deferredFull, deferredSplit }
+        for slots in Slots.allCases {
+            var trace = try SessionTrace()
+            try trace.connect()
+            let deadline = trace.now + .seconds(43_140)
+            let retain = slots == .applying || slots == .deferredFull
+            let old: UInt64? = slots == .deferredFull ? nil : slots == .deferredSplit ? 3 : 2
+            let entry: [Element] =
+                switch slots {
+                case .applying: [.reply(1, .queuedUntilConnected(.full))]
+                case .reverse: [.reply(1, .superseded), .reply(2, .alreadyConnecting(.split))]
+                default: []
+                }
+            if slots == .deferredFull {
+                try trace.reconnectAndDefer(2, client: 1)
+            } else {
+                try trace.applying()
+                if slots != .applying { try trace.queue(.split, client: 2, shown: nil) }
+                if slots == .deferredSplit {
+                    try trace.reconnect(nil)
+                    try trace.deferReverse(.settling("settling"))
+                }
+            }
+            try trace.managedRestart(
+                alreadyRecovering: slots == .deferredFull || slots == .deferredSplit, reports: entry,
+                pending: retain ? .init(target: .full) : nil)
+            if retain {
+                var stop = trace
+                try stop.row(
+                    .event(.signal(15)), [.note("Stopping VPN: signal 15.", .disconnecting), .command(.cancel(.outage)), .publication, .status]
+                ) {
+                    $0.stop = .init(origin: .signal(15), failure: nil)
+                    $0.restart = nil
+                    $0.pending = nil
+                    $0.pendingMode = nil
+                    $0.pendingDetail = nil
+                }
+                if let old { try stop.row(.result(old, .cancelled), [.command(.withdrawDNS)]) }
+            }
+            if let old { try trace.row(.result(old, .cancelled), [.command(.withdrawDNS)]) }
+            try trace.withdraw()
+            try trace.stopped()
+            var failed = trace
+            try failed.recoveryExit(restore: true, reason: "restore failed")
+            try trace.restored(keep: true)
+            var failedRetire = trace
+            try failedRetire.recoveryExit(restore: false, reason: "retire failed")
+            try trace.resume()
+            let configID: UInt64 = slots == .deferredSplit ? 4 : 3
+            try trace.configuring(s5, id: configID)
+            try trace.recommit(
+                configID, snapshot: s5, countdown: deadline, probe: 2,
+                next: retain ? [.enforce(.applying, configID + 1, .full, s5)] : []
+            ) {
+                $0.applying = retain ? .init(target: .full) : nil
+                $0.pending = nil
+            }
+        }
+    }
+}
+
+extension SessionTrace {
+    mutating func deferReverse(_ result: EnforceResult) throws {
+        let why: Message = "The switch to split-tunnel mode is queued because the VPN connection is recovering. It will apply automatically."
+        try row(
+            .result(2, result),
+            [
+                .reply(1, .superseded), .note("Deferred mode switch to split-tunnel because the VPN connection is recovering."),
+                .reply(2, .deferred(why)), .enforce(.audit, 3, .split, Fixtures.tunnel)
+            ]
+        ) {
+            $0.applying = nil
+            $0.pending?.waiters = []
+            $0.pending?.deferral = why
+            $0.auditDue = false
+        }
+    }
+}
+
+private func bootstrapConfig(systemAuth: Bool = false) throws -> AppConfig {
+    try AppConfig(
+        data: Data((systemAuth ? #"{"dnsBootstrapServers":["1.1.1.1"],"webAuthSession":"system"}"# : #"{"dnsBootstrapServers":["1.1.1.1"]}"#).utf8))
+}
+
+extension SessionTrace {
+    mutating func resolveFirst(sinkholed: Bool = false, override: String? = nil) throws {
+        var commands: [Element] = []
+        if sinkholed {
+            commands.append(
+                .note(
+                    override == nil
+                        ? "This network blocks DNS for the VPN gateway, and the configured DNS bootstrap servers did not respond. Continuing with the system resolver."
+                        : "This network blocks DNS for the VPN gateway. Connecting with the address from the configured DNS bootstrap servers.",
+                    .connecting))
+        }
+        try row(
+            .event(.gatewayResolved(attempt: 1, sinkholed: sinkholed, address: override)),
+            commands + [.command(.startTunnel(instance: 1, serverOverride: override)), .arm(.connecting, after: 60), .arm(.bootstrapRetry, after: 3)]
+        ) { $0.serverOverride = override }
+    }
+
+    mutating func showAfterDNS(
+        _ input: Input, generation: UInt64, text: String = login, ephemeral: Bool = false,
+        retry: Bool = false, prefix: [Element] = [], frames: [Element] = []
+    ) throws {
+        let url = URL(string: text + (text.contains("?") ? "&" : "?") + "embedded=true")!
+        try row(
+            input,
+            prefix + [
+                .command(.ui(.authenticate(url: url, ephemeral: ephemeral, generation: generation))),
+                .command(.emit(.info, "Opening sign-in window."))
+            ] + frames
+        ) {
+            $0.presenting = true
+            $0.canRetrySignIn = retry
+        }
+    }
+
+    mutating func retrySignIn() throws {
+        try teardown(.event(.interface(.retrySignIn)), restart: .signInRetry, reports: []) { $0.retryUsed = true }
+    }
+}
+
+extension TransportAndSignInTests {
     @Test func signInFailures() throws {
         let cases: [(String, SignInURLError, String)] = [
             ("OPEN_URL:x", .unsupportedURLMethod, "UNSUPPORTED_AUTH_METHOD"),
-            ("CR_TEXT:x", .unsupportedPrompt, "UNSUPPORTED_AUTH_CHALLENGE"),
-            ("WEB_AUTH:broken", .invalidRequest, "INVALID_AUTH_REQUEST")
+            ("CR_TEXT:x", .unsupportedPrompt, "UNSUPPORTED_AUTH_CHALLENGE"), ("WEB_AUTH:broken", .invalidRequest, "INVALID_AUTH_REQUEST")
         ]
         for app in [false, true] {
             for (text, error, event) in cases {
-                for phase in [SessionMachine.Phase.connecting(.handshake), .connecting(.authPending), .connected] {
-                    var run = MachineRun()
-                    if phase == .connected { try run.connect() } else { try run.start() }
-                    if phase == .connecting(.authPending) { try run.auth() }
-                    let generation = run.machine.signInGeneration
-                    run.tunnel(information(text, app: app))
-                    #expect(run.machine.stop?.failure == error.message && run.machine.stop?.origin == .failure(event: event))
-                    #expect(run.machine.signInGeneration == generation)
-                    #expect(!run.output.contains { if case .ui(.authenticate) = $0 { return true }; return false })
-                    try run.retireWorker(keepingEmpty: false)
+                for phase in [SessionPhase.connecting, .authPending, .connected] {
+                    var trace = try SessionTrace()
                     if phase == .connected {
-                        #expect(run.output.contains(.finishInterface(Alert(style: .critical, message: error.message))))
-                    } else { #expect(run.output.contains(.launch(.outcome(.failed(error.message))))) }
+                        try trace.connect()
+                    } else {
+                        try trace.start()
+                        if phase == .authPending { try trace.auth() }
+                    }
+                    try trace.failure(
+                        .native(1, app ? .appControl("p:" + text) : .info(text)), event: event, reason: error.message, phase: phase,
+                        alert: phase == .connected)
+                    try trace.cleanup(
+                        outcome: phase == .connected ? nil : .failed(error.message),
+                        alert: phase == .connected ? .init(style: .critical, message: error.message) : nil, exit: 1)
                 }
             }
-            var run = MachineRun()
-            try run.start()
-            try run.auth()
-            let timers = run.machine.timers
-            for text in ["hello", " OPEN_URL:x"] { #expect(run.tunnel(information(text, app: app)).isEmpty) }
-            #expect(run.tunnel(.appControl("OPEN_URL:x")).isEmpty)
-            #expect(run.machine.timers == timers)
-            try run.fire(.signIn)
-            #expect(run.machine.stop?.failure == "The sign-in request expired before the VPN connection completed. Reconnect to start a new request.")
+            var trace = try SessionTrace()
+            try trace.start()
+            try trace.auth()
+            for t in ["hello", " OPEN_URL:x"] { try trace.row(.native(1, app ? .appControl("p:" + t) : .info(t)), []) }
+            try trace.row(.native(1, .appControl("OPEN_URL:x")), [])
+            try trace.failure(.timer(.signIn), event: "AUTH_TIMEOUT", reason: SessionTrace.expired, phase: .authPending)
         }
     }
 
     @Test func signInDuringTeardown() throws {
         for restart in [false, true] {
-            var run = MachineRun()
-            try run.start()
-            try run.auth()
-            run.tunnel(.info("WEB_AUTH::" + url))
-            if restart { run.send(.interface(.retrySignIn)) }
-            else { run.tunnel(.info("OPEN_URL:x")) }
-            let first = run.machine.stop?.failure
-            let generation = run.machine.signInGeneration
-            try run.retireWorker(keepingEmpty: restart, beforeEach: { state in
-                for text in ["OPEN_URL:x", "CR_TEXT:x", "WEB_AUTH::" + url] {
-                    for app in [false, true] { #expect(state.tunnel(information(text, app: app)).isEmpty) }
+            var trace = try SessionTrace()
+            try trace.start()
+            try trace.auth()
+            try trace.present(retry: true, frames: [.status])
+            let reason = SignInURLError.unsupportedURLMethod.message
+            if restart {
+                try trace.retrySignIn()
+            } else {
+                try trace.failure(.native(1, .info("OPEN_URL:x")), event: "UNSUPPORTED_AUTH_METHOD", reason: reason, phase: .authPending)
+            }
+            for step in 0..<4 {
+                for text in ["OPEN_URL:x", "CR_TEXT:x", "WEB_AUTH::" + login] {
+                    for app in [false, true] {
+                        let event = SessionEvent.tunnel(instance: 1, app ? .appControl("p:" + text) : .info(text))
+                        try trace.row(step < 2 ? .event(event) : .stale(event), [])
+                    }
                 }
-                #expect(state.machine.stop?.failure == first && state.machine.signInGeneration == generation)
-            })
+                switch step {
+                case 0: try trace.withdraw()
+                case 1: try trace.stopped()
+                case 2: try trace.restored(keep: restart)
+                default: if restart { try trace.resume() } else { try trace.finish(outcome: .failed(reason), exit: 1) }
+                }
+            }
         }
     }
 
     @Test func signInURLBound() throws {
-        for app in [false, true] {
-            for n in [8192, 8193] {
-                let text = url + String(repeating: "a", count: n - url.utf8.count)
-                var run = MachineRun()
-                try run.start()
-                run.tunnel(information("WEB_AUTH::" + text, app: app))
-                let updates = run.output.filter { if case .ui(.authenticate) = $0 { return true }; return false }
-                if n == 8192 {
-                    let expected = try #require(URL(string: text + "?embedded=true"))
-                    #expect(updates == [.ui(.authenticate(url: expected, ephemeral: false, generation: 1))])
+        for app in [true, false] {
+            for size in [8192, 8193] {
+                var trace = try SessionTrace()
+                let text = login + String(repeating: "a", count: size - login.utf8.count)
+                try trace.start()
+                if size == 8192 {
+                    try trace.present(text, app: app)
                 } else {
-                    #expect(updates.isEmpty && run.machine.stop?.failure == SignInURLError.invalidRequest.message)
+                    try trace.failure(
+                        .native(1, app ? .appControl("p:WEB_AUTH::" + text) : .info("WEB_AUTH::" + text)),
+                        event: "INVALID_AUTH_REQUEST", reason: SignInURLError.invalidRequest.message, phase: .connecting)
                 }
             }
         }
-        var run = MachineRun()
-        try run.start()
-        run.tunnel(.appControl("p:WEB_AUTH::https://evil.example/?secret=private"))
-        #expect(run.machine.stop?.failure == SignInURLError.invalidRequest.message)
+        var trace = try SessionTrace()
+        try trace.start()
+        try trace.failure(
+            .native(1, .appControl("p:WEB_AUTH::https://evil.example/?secret=private")), event: "INVALID_AUTH_REQUEST",
+            reason: SignInURLError.invalidRequest.message, phase: .connecting)
     }
 
     @Test func authDeadlinesAndRetry() throws {
-        for (info, seconds) in [("", 300), ("timeout 0", 300), ("timeout -1", 300), ("timeout 99999999999", 900),
-                                ("timeout 12,timeout 14", 300), ("other,timeout 42", 42)] {
-            var run = MachineRun()
-            try run.start()
-            try run.auth(info, seconds: seconds)
-            let token = try #require(run.issued[.timer(.signIn)])
-            #expect(run.output.contains(.arm(.signIn, token: token, run.now + .seconds(seconds))))
-            #expect(run.output.contains(.launch(.authenticationPending)) && run.machine.timers[.connecting] == nil)
-            try run.auth("timeout 1", seconds: 1)
-            #expect(run.machine.timers[.signIn] == token && !run.output.contains(.launch(.authenticationPending)))
+        for (info, seconds) in [
+            ("", 300), ("timeout 0", 300), ("timeout -1", 300), ("timeout 99999999999", 900), ("timeout 12,timeout 14", 300), ("other,timeout 42", 42)
+        ] {
+            var trace = try SessionTrace()
+            try trace.start()
+            try trace.auth(info, after: seconds)
+            try trace.auth("timeout 1", from: .authPending, launch: false, frames: [])
         }
-
-        var run = MachineRun()
-        try run.start()
-        try run.auth()
-        run.tunnel(.info("WEB_AUTH::" + url + "?request=first"))
-        let old = try #require(run.issued[.signIn])
-        run.tunnel(.info("WEB_AUTH::" + url + "?request=second"))
-        let second = try #require(URL(string: url + "?request=second&embedded=true"))
-        #expect(run.output.contains(.ui(.authenticate(url: second, ephemeral: false, generation: old + 1))))
-        #expect(run.deliver(.interface(.signInCancelled(generation: old))).isEmpty)
-        #expect(run.deliver(.interface(.signInFailed(generation: old))).isEmpty)
-        run.send(.power(.willSleep))
-        #expect(run.send(.interface(.retrySignIn)).isEmpty)
-        run.send(.power(.didWake))
-        #expect(run.machine.canRetrySignIn)
-        run.send(.interface(.retrySignIn))
-        try run.retireWorker(keepingEmpty: true)
-        #expect(run.machine.instance == 2 && run.machine.retryUsed)
-        for stale in [TunnelEvent.connected(Fixtures.tunnel), .endpoint(request: 7, address: "192.0.2.9"), .stopped] {
-            let commands = run.deliver(.tunnel(instance: 1, stale))
-            #expect(commands.count == 1 && commands.contains { if case .log = $0 { return true }; return false })
-            #expect(run.machine.phase == .connecting(.handshake) && run.machine.workerLive)
+        var trace = try SessionTrace()
+        try trace.start()
+        try trace.auth()
+        try trace.present(login + "?request=first", retry: true, frames: [.status])
+        try trace.present(login + "?request=second", retry: true)
+        try trace.row(.event(.interface(.signInCancelled(generation: 1))), [])
+        try trace.row(.event(.interface(.signInFailed(generation: 1))), [])
+        try trace.row(.event(.power(.willSleep)), [.status]) { $0.canRetrySignIn = false }
+        try trace.row(.event(.interface(.retrySignIn)), [])
+        try trace.row(.event(.power(.didWake)), [.status]) { $0.canRetrySignIn = true }
+        try trace.retrySignIn()
+        try trace.handoff()
+        for stale in [TunnelEvent.connected(s3), .endpoint(request: 7, address: address), .stopped] {
+            try trace.row(.stale(.tunnel(instance: 1, stale)), [.note("Ignored an event from retired OpenVPN instance 1.", .connecting)])
         }
-        let staleFatal = TunnelEvent.state(.other, name: "OLD_FATAL", info: "private", isError: true, isFatal: true)
-        #expect(run.deliver(.tunnel(instance: 1, staleFatal)) == [.log(.event(name: "OLD_FATAL", isError: true, isFatal: true, phase: .connecting))])
-        try run.auth()
-        run.tunnel(.info("WEB_AUTH::" + url))
-        #expect(run.send(.interface(.retrySignIn)).isEmpty)
+        try trace.row(
+            .stale(.tunnel(instance: 1, .state(.other, name: "OLD_FATAL", info: "private", isError: true, isFatal: true))),
+            [.command(.log(.event(name: "OLD_FATAL", isError: true, isFatal: true, phase: .connecting)))])
+        try trace.auth(launch: false)
+        try trace.present()
+        try trace.row(.event(.interface(.retrySignIn)), [])
         for cancel in [true, false] {
-            var branch = run
-            let g = try #require(branch.issued[.signIn])
-            branch.send(.interface(cancel ? .signInCancelled(generation: g) : .signInFailed(generation: g)))
-            #expect(branch.machine.stop?.failure == (cancel ? "Sign-in was cancelled." : "The sign-in session failed."))
+            var branch = trace
+            try branch.failure(
+                .event(.interface(cancel ? .signInCancelled(generation: 3) : .signInFailed(generation: 3))),
+                event: cancel ? "AUTH_CANCELLED" : "AUTH_SESSION_FAILED", reason: cancel ? "Sign-in was cancelled." : "The sign-in session failed.",
+                phase: .authPending)
         }
     }
 
     @Test func bootstrapDecisions() throws {
-        let config = try AppConfig(data: Data(#"{"dnsBootstrapServers":["1.1.1.1"],"webAuthSession":"system"}"#.utf8))
-        for host in ["192.0.2.9", "2001:db8::1"] {
-            var literal = MachineRun(config: config, host: host)
-            try literal.start()
-            #expect(literal.output.contains(.startTunnel(instance: 1, serverOverride: nil)))
-            #expect(try literal.fire(.bootstrapRetry).isEmpty)
+        let config = try bootstrapConfig(systemAuth: true)
+        for host in [address, "2001:db8::1"] {
+            var literal = try SessionTrace(config: config, host: host)
+            try literal.start(retry: true)
+            try literal.row(.timer(.bootstrapRetry), []) { $0.bootstrapRetryUsed = true }
         }
-        var run = MachineRun(config: config)
-        try run.start()
-        #expect(run.output.contains(.resolveGateway(attempt: 1, host: "vpn.case.edu", checkSinkhole: true)))
-        #expect(run.deliver(.gatewayResolved(attempt: 8, sinkholed: true, address: "192.0.2.7")).isEmpty)
-        run.send(.gatewayResolved(attempt: 1, sinkholed: true, address: "192.0.2.7"))
-        #expect(run.output.contains(.startTunnel(instance: 1, serverOverride: "192.0.2.7")))
-        var retry = run
-        #expect(try retry.fire(.bootstrapRetry) == [.resolveGateway(attempt: 1, host: "vpn.case.edu", checkSinkhole: false)])
+        var trace = try SessionTrace(config: config)
+        try trace.start(lookup: true)
+        try trace.row(.stale(.gatewayResolved(attempt: 8, sinkholed: true, address: "192.0.2.7")), [])
+        try trace.resolveFirst(sinkholed: true, override: "192.0.2.7")
+        var retry = trace
+        try retry.row(.timer(.bootstrapRetry), [.command(.resolveGateway(attempt: 1, host: "vpn.case.edu", checkSinkhole: false))]) {
+            $0.bootstrapRetryUsed = true
+        }
         var unresolved = retry
-        unresolved.send(.gatewayResolved(attempt: 1, sinkholed: false, address: nil))
-        #expect(unresolved.machine.phase == .connecting(.handshake))
-        retry.send(.gatewayResolved(attempt: 1, sinkholed: false, address: "192.0.2.8"))
-        #expect(retry.output.contains(.withdrawDNS))
-        try retry.retireWorker(keepingEmpty: true)
-        #expect(retry.output.contains(.startTunnel(instance: 2, serverOverride: "192.0.2.8")))
-        run.tunnel(.state(.getConfig, name: "GET_CONFIG", info: "", isError: false, isFatal: false))
-        #expect(try run.fire(.bootstrapRetry).isEmpty)
-        try run.auth()
-        run.tunnel(.info("WEB_AUTH::" + url + "?request=first"))
-        let g = try #require(run.issued[.signIn])
-        #expect(run.output.contains(.checkSignInDNS(generation: g, host: "cwru.openvpn.com")))
-        #expect(run.deliver(.signInDNSChecked(generation: g - 1, sinkholed: true)).isEmpty)
-        var clear = run
-        clear.send(.signInDNSChecked(generation: g, sinkholed: false))
-        #expect(clear.machine.presenting)
-        #expect(run.send(.signInDNSChecked(generation: g, sinkholed: true)) == [.installBootstrap(generation: g)])
-        #expect(run.deliver(.bootstrapInstalled(generation: g - 1, error: nil)).isEmpty)
+        try unresolved.row(
+            .event(.gatewayResolved(attempt: 1, sinkholed: false, address: nil)),
+            [
+                .note(
+                    "Could not re-resolve the VPN gateway through the configured DNS bootstrap servers. Continuing with the system resolver.",
+                    .connecting)
+            ])
+        try retry.teardown(
+            .event(.gatewayResolved(attempt: 1, sinkholed: false, address: "192.0.2.8")), restart: .bootstrap(address: "192.0.2.8"), reports: [])
+        try retry.handoff(override: "192.0.2.8", used: true)
+        try trace.row(
+            .native(1, .state(.getConfig, name: "GET_CONFIG", info: "", isError: false, isFatal: false)), [.nativeLog("GET_CONFIG", .connecting)]
+        ) { $0.handshakeObserved = true }
+        try trace.row(.timer(.bootstrapRetry), [])
+        try trace.auth()
+        let first = login + "?request=first"
+        try trace.present(first, lookup: true)
+        try trace.row(.stale(.signInDNSChecked(generation: 0, sinkholed: true)), [])
+        var clear = trace
+        try clear.showAfterDNS(
+            .event(.signInDNSChecked(generation: 1, sinkholed: false)), generation: 1, text: first, ephemeral: true, retry: true, frames: [.status])
+        try trace.row(.event(.signInDNSChecked(generation: 1, sinkholed: true)), [.command(.installBootstrap(generation: 1))])
+        try trace.row(.stale(.bootstrapInstalled(generation: 0, error: nil)), [])
         for error in [nil, Message("bootstrap failed")] {
-            var branch = run
-            branch.send(.bootstrapInstalled(generation: g, error: error))
-            let expected = try #require(URL(string: url + "?request=first&embedded=true"))
-            #expect(branch.output.contains(.ui(.authenticate(url: expected, ephemeral: true, generation: g))))
-            branch.send(.interface(.retrySignIn))
-            try branch.retireWorker(keepingEmpty: true)
-            #expect(branch.output.contains(.startTunnel(instance: 2, serverOverride: "192.0.2.7")))
-            #expect(branch.machine.timers[.bootstrapRetry] != nil && !branch.machine.handshakeObserved)
+            var branch = trace
+            try branch.showAfterDNS(
+                .event(.bootstrapInstalled(generation: 1, error: error)), generation: 1, text: first, ephemeral: true, retry: true,
+                prefix: error.map { [.note("Could not install scoped resolver files for the sign-in host: \($0)", .authPending)] } ?? [],
+                frames: [.status])
+            try branch.retrySignIn()
+            try branch.handoff(override: "192.0.2.7", retry: true)
         }
-        var replaced = run
-        let second = url + "?request=second"
-        let received = replaced.tunnel(.info("WEB_AUTH::" + second))
-        #expect(!received.contains { if case .ui(.authenticate) = $0 { return true }; return false })
-        let checks = received.compactMap { command -> (generation: UInt64, host: String)? in
-            guard case .checkSignInDNS(let generation, let host) = command else { return nil }
-            return (generation, host)
-        }
-        try #require(checks.count == 1)
-        let check = checks[0]
-        try #require(check.generation == g + 1 && check.host == "cwru.openvpn.com")
-        replaced.send(.signInDNSChecked(generation: check.generation, sinkholed: true))
-        let presentation = try #require(URL(string: second + "&embedded=true"))
-        let windows = replaced.output.filter { if case .ui(.authenticate) = $0 { return true }; return false }
-        #expect(windows == [.ui(.authenticate(url: presentation, ephemeral: true, generation: check.generation))])
-        #expect(!replaced.output.contains { if case .installBootstrap = $0 { return true }; return false })
-        try #require(replaced.machine.work == .bootstrap(g))
-        replaced.send(.bootstrapInstalled(generation: g, error: nil))
-        #expect(replaced.output.isEmpty && replaced.machine.work == nil && replaced.machine.presenting)
-        #expect(replaced.machine.signInGeneration == g + 1 && replaced.machine.signInURL?.absoluteString == second)
-        replaced.tunnel(.state(.assignIP, name: "ASSIGN_IP", info: "", isError: false, isFatal: false))
-        #expect(replaced.output.contains(.ui(.closeAuthentication)) && !replaced.machine.presenting)
-    }
-
-    @Test func requestDispositions() throws {
-        var run = MachineRun()
-        let id = ClientID(raw: 1), other = ClientID(raw: 2)
-        #expect(run.request(.split, 1) == [.control(id, .alreadyConnecting(.split), close: true)])
-        #expect(run.send(.control(id, .connect(mode: .full, configPath: "/cafe\u{301}"))) == [.control(id, .configMismatch, close: true)])
-        run.send(.control(id, .connect(mode: .full, configPath: "/café")))
-        #expect(run.output.contains(.control(id, .queuedUntilConnected(.full), close: true)))
-        #expect(run.request(.full, 2).contains(.control(other, .queuedUntilConnected(.full), close: true)))
-        #expect(run.request(.split, 1).contains(.control(id, .pendingCancelled(current: .split, connected: false), close: true)))
-        try run.connect()
-        #expect(run.request(.split, 1) == [.control(id, .alreadyConnected(.split), close: true)])
-        run.send(.networkChanged(.configuration))
-        run.request(.full, 1)
-        #expect(run.machine.lastProjection?.pendingMode == .full && run.machine.lastView?.pendingMode == .full)
-        run.request(.full, 2)
-        run.send(.controlGone(other))
-        run.request(.split, 2)
-        #expect(run.output.starts(with: [.control(id, .superseded, close: true), .control(other, .pendingCancelled(current: .split, connected: true), close: true)]))
-        run.send(.interface(.selectMode(.full)))
-        run.enforce(.ok(MachineRun.health))
-        #expect(run.machine.applying?.target == .full)
-        run.request(.split, 2)
-        #expect(run.machine.lastProjection?.pendingMode == nil && run.machine.lastView?.pendingMode == nil)
-        run.request(.full, 1)
-        #expect(run.output.contains(.control(other, .superseded, close: true)))
-        #expect(run.machine.lastProjection?.pendingMode == .full && run.machine.lastView?.pendingMode == .full)
-        run.request(.split, 2)
-        run.enforce(.ok(MachineRun.health))
-        #expect(run.output.contains(.control(id, .applied(.full), close: true)))
-        #expect(run.machine.mode == .full && run.machine.applying?.target == .split)
-        run.enforce(.ok(MachineRun.health))
-        #expect(run.output.contains(.control(other, .applied(.split), close: true)))
-        #expect(run.machine.mode == .split && run.machine.lastProjection?.pendingMode == nil)
-        run.send(.signal(2))
-        #expect(run.request(.full, 2) == [.control(other, .stopping, close: true)])
-    }
-
-    @Test func rollbackAndDeferral() throws {
-        let id = ClientID(raw: 1)
-        for mode in AppTunnelMode.allCases {
-            var run = MachineRun(mode: mode)
-            try run.connect()
-            run.request(mode.opposite, 1)
-            #expect(run.machine.lastProjection?.pendingMode == mode.opposite)
-            var deferred = run
-            let deferrals: [(EnforceResult, Message)] = [(.settling("unavailable"), "the physical network is still settling"),
-                                                         (.tunnelMissing, "tunnel interface utun3 is unavailable")]
-            for (result, reason) in deferrals {
-                var branch = deferred
-                branch.enforce(result)
-                let notes = branch.output.filter { if case .log(.note) = $0 { return true }; return false }
-                #expect(notes == [.log(.note("Deferred mode switch to \(mode.opposite.modeDescription) because \(reason).", phase: .connected))])
-                let expected: Message = "The switch to \(mode.opposite.modeDescription) mode is queued because \(reason). It will apply automatically."
-                #expect(branch.machine.lastProjection?.pendingMode == mode.opposite && branch.machine.lastView?.pendingMode == mode.opposite)
-                #expect(branch.machine.lastProjection?.pendingDetail == expected && branch.machine.pending?.waiters == [])
-                #expect(replies(branch.output) == [.control(id, .deferred(expected), close: true)])
-            }
-            deferred.request(mode, 2)
-            #expect(deferred.enforce(.tunnelMissing).contains(.control(id, .superseded, close: true)))
-            run.enforce(.failed("switch failure"))
-            #expect(run.machine.lastProjection?.pendingMode == nil && run.machine.lastView?.pendingMode == nil)
-            #expect(run.output.contains(.enforce(transaction: 3, mode, Fixtures.tunnel, signInPending: false)))
-            for target in AppTunnelMode.allCases {
-                var queued = run
-                queued.request(target, 2)
-                let displayed: AppTunnelMode? = target == mode ? nil : target
-                #expect(queued.machine.lastProjection?.pendingMode == displayed && queued.machine.lastView?.pendingMode == displayed)
-            }
-            var rolledBack = run
-            #expect(rolledBack.enforce(.ok(MachineRun.health)).contains(.control(id, .rolledBack("switch failure"), close: true)))
-            #expect(rolledBack.machine.mode == mode && rolledBack.machine.lastProjection?.detail == "switch failure")
-            rolledBack.request(mode.opposite, 3)
-            rolledBack.enforce(.ok(MachineRun.health))
-            #expect(rolledBack.machine.lastProjection?.detail == nil)
-            for failure in [EnforceResult.failed("rollback failure"), .tunnelMissing, .settling("settling"), .cancelled] {
-                var branch = run
-                branch.enforce(failure)
-                #expect(branch.machine.stop?.failure != nil && branch.output.contains(.withdrawDNS))
-                #expect(branch.output.contains { if case .control(id, .failed, close: true) = $0 { return true }; return false })
-                if failure == .cancelled {
-                    let cancelled: Message = "Mode switch failed, and restoring \(mode.modeDescription) mode also failed. Disconnecting to avoid inconsistent routing or DNS. Switch error: switch failure. Restore error: The network transaction was cancelled."
-                    #expect(branch.machine.stop?.failure == cancelled && branch.output.contains(.control(id, .failed(cancelled), close: true)))
-                }
-            }
-        }
-    }
-
-    @Test func endpointOrdering() throws {
-        var run = MachineRun()
-        try run.connect()
-        run.send(.networkChanged(.configuration))
-        let address = "192.0.2.9"
-        #expect(run.tunnel(.endpoint(request: 41, address: address)).isEmpty)
-        run.request(.full, 1)
-        run.send(.networkChanged(.configuration))
-        run.enforce(.ok(MachineRun.health))
-        #expect(run.output.last == .protectTransport(request: 41, address: address))
-        #expect(run.deliver(.transportProtected(request: 40, ready)).isEmpty)
-        run.send(.transportProtected(request: 41, ready))
-        func lastBind(before answer: Int, in commands: [SessionCommand]) -> SessionCommand? {
-            commands[..<answer].last { if case .setTransportInterface = $0 { return true }; return false }
-        }
-        let allow = try #require(run.output.firstIndex(of: .resolveEndpoint(instance: 1, request: 41, allowed: true)))
-        let change = try #require(run.output.firstIndex(of: .enforce(transaction: 3, .full, Fixtures.tunnel, signInPending: false)))
-        #expect(lastBind(before: allow, in: run.output) == .setTransportInterface(MachineRun.physical.index))
-        #expect(allow < change && run.machine.health?.transportAddresses == [address])
-        #expect(run.enforce(.ok(MachineRun.health)).contains(.enforce(transaction: 4, .full, Fixtures.tunnel, signInPending: false)))
-        for result in [TransportProtection.refused("protected by another route"), .ready(MachineRun.migratedPhysical, transportAddresses: [], migrated: true)] {
-            var idle = MachineRun()
-            try idle.connect()
-            idle.tunnel(.endpoint(request: 4, address: address))
-            idle.send(.transportProtected(request: 4, result))
-            #expect(idle.output.last == .enforce(transaction: 2, .split, Fixtures.tunnel, signInPending: false))
-            if case .ready(let physical, _, _) = result {
-                let answer = try #require(idle.output.firstIndex(of: .resolveEndpoint(instance: 1, request: 4, allowed: true)))
-                #expect(lastBind(before: answer, in: idle.output) == .setTransportInterface(physical.index))
-            } else { #expect(idle.output.contains(.resolveEndpoint(instance: 1, request: 4, allowed: false))) }
-        }
-        for restart in [false, true] {
-            var branch = MachineRun()
-            try branch.start()
-            try branch.auth()
-            branch.tunnel(.info("WEB_AUTH::" + url))
-            branch.tunnel(.endpoint(request: 7, address: address))
-            branch.send(restart ? .interface(.retrySignIn) : .signal(15))
-            #expect(branch.output.contains(.cancelNetwork) && !branch.output.contains(.withdrawDNS))
-            for result in [ready, .cancelled, .refused("late")] {
-                var waiting = branch
-                #expect(waiting.send(.transportProtected(request: 7, result)) == [.resolveEndpoint(instance: 1, request: 7, allowed: false), .withdrawDNS])
-                #expect(waiting.tunnel(.endpoint(request: 8, address: address)) == [.resolveEndpoint(instance: 1, request: 8, allowed: false)])
-            }
-        }
-    }
-}
-
-extension TransportAndSignInTests {
-    @Test func transportWindowsAndBudget() throws {
-        for foreground in [false, true] {
-            var run = MachineRun(foreground: foreground)
-            try run.connect()
-            for (offset, delay) in [0, 2, 1, 9, 1, 7].enumerated() {
-                run.elapse(delay)
-                try run.localFailure(offset + 1, degradesAt: 3, entersAt: 6)
-            }
-            #expect(run.machine.restart == .managed)
-            try run.retireWorker(keepingEmpty: true)
-            run.tunnel(.connected(Fixtures.tunnel))
-            run.enforce(.ok(MachineRun.health))
-            #expect(run.machine.transportHealth == .stabilizing)
-            #expect(!run.output.contains(.launch(.outcome(.connected))))
-            var stable = run
-            try stable.fire(.stable)
-            #expect(stable.machine.budget == nil && stable.machine.transportHealth == nil && stable.machine.timers[.outage] == nil)
-            for attempt in 2...3 {
-                try run.managedRestart(ending: attempt == 2 ? .restart : .exhausted)
-                if attempt == 2 {
-                    #expect(run.machine.restart == .managed)
-                    try run.retireWorker(keepingEmpty: true)
-                    run.tunnel(.connected(Fixtures.tunnel))
-                    run.enforce(.ok(MachineRun.health))
-                } else {
-                    #expect(run.machine.stop?.failure == "VPN recovery failed repeatedly. Automatic reconnect stopped to restore normal network settings. Reconnect when the network is stable.")
-                }
-            }
-        }
-        var run = MachineRun()
-        try run.connect()
-        run.send(.power(.willSleep))
-        try run.managedRestart(ending: .asleep)
-        #expect(run.machine.phase == .connected && run.machine.budget == nil)
-        run.elapse(61)
-        #expect(run.tunnel(.localTransportFailure).isEmpty)
-        #expect(run.machine.localFailures?.count == 1)
-        #expect(try run.fire(.outage).contains(.withdrawDNS))
-        #expect(run.machine.stop?.failure == "VPN recovery did not complete within 10 minutes. Disconnecting to restore normal network settings. Reconnect when the network is stable.")
-    }
-
-    @Test func budgetWindowExpires() throws {
-        var run = MachineRun()
-        try run.connect()
-        for i in 1...3 {
-            try run.managedRestart()
-            #expect(run.machine.restart == .managed)
-            #expect(run.machine.budget?.count == (i == 2 ? 2 : 1))
-            try run.retireWorker(keepingEmpty: true)
-            run.tunnel(.connected(Fixtures.tunnel))
-            run.enforce(.ok(MachineRun.health))
-            if i == 2 { run.elapse(860) }
-        }
-    }
-
-    @Test func probeConfirmationAndThrottling() throws {
-        var run = MachineRun()
-        try run.connect()
-        #expect(run.output.contains(.probe(generation: 1, Fixtures.tunnel)))
-        #expect(run.deliver(.probed(generation: 0, reachableHost: nil)).isEmpty)
-        let alert: SessionCommand = .emit(.error, "CWRU data-path check failed for both fixed CWRU DNS endpoints. Reconnect after the network stabilizes.")
-        for elapsed in [0, 30, 270] {
-            run.elapse(elapsed)
-            if elapsed > 0 { try run.fire(.probeRetry) }
-            let first = try #require(run.issued[.probe])
-            try #require(run.send(.probed(generation: first, reachableHost: nil)) == [.probe(generation: first + 1, Fixtures.tunnel)])
-            run.send(.probed(generation: first + 1, reachableHost: nil))
-            #expect(run.output.contains(alert) == (elapsed != 30))
-            #expect(run.machine.transportHealth == .hostPathDegraded)
-            let token = try #require(run.issued[.timer(.probeRetry)])
-            #expect(run.output.contains(.arm(.probeRetry, token: token, run.now + .seconds(30))))
-        }
-        run.request(.full, 9)
-        #expect(run.machine.pending?.waiters == [] && run.machine.pending?.deferral != nil)
-        try run.fire(.probeRetry)
-        let probe = try #require(run.issued[.probe])
-        run.send(.probed(generation: probe, reachableHost: "192.0.2.8"))
-        #expect(run.machine.lastProjection?.detail == nil && run.machine.lastProjection?.transportHealth == .stabilizing)
-        #expect(run.output.contains(.enforce(transaction: 2, .full, Fixtures.tunnel, signInPending: false)))
-        run.enforce(.ok(MachineRun.health))
-        #expect(!run.machine.probeOutstanding && run.machine.mode == .full)
-    }
-
-    @Test func auditDeadlinesAndResults() throws {
-        var run = MachineRun()
-        try run.connect()
-        run.send(.networkChanged(.routes))
-        let token = try #require(run.issued[.timer(.audit)])
-        #expect(run.output == [.arm(.audit, token: token, run.now + .seconds(1))])
-        #expect(run.send(.networkChanged(.routes)).isEmpty)
-        run.send(.networkChanged(.configuration))
-        #expect(run.deliver(.timer(.audit, token: token)).isEmpty)
-        for result in [EnforceResult.tunnelMissing, .failed("policy error")] {
-            var branch = run
-            branch.enforce(result)
-            #expect(branch.machine.stop?.failure != nil && branch.output.contains(.withdrawDNS))
-        }
-        run.enforce(.settling("network change"))
-        #expect(run.machine.transportHealth == .networkSettling)
-        #expect(run.machine.auditDeadline == run.now + .seconds(3))
-        run.elapse(3)
-        try run.fire(.audit)
-        run.enforce(.migrated(MachineRun.health, physicalIndex: 8, transportAffecting: true))
-        #expect(run.machine.lastProjection?.detail == nil && run.machine.lastProjection?.transportHealth == .stabilizing)
-        #expect(run.output.contains(.setTransportInterface(8)))
-        #expect(run.output.contains(.reconnectTunnel(instance: 1)))
-        run.send(.networkChanged(.configuration))
-        run.enforce(.migrated(MachineRun.health, physicalIndex: 9, transportAffecting: true))
-        #expect(run.output.contains(.setTransportInterface(9)) && !run.output.contains(.reconnectTunnel(instance: 1)))
-        let stable = try #require(run.issued[.timer(.stable)])
-        try run.auth()
-        #expect(run.machine.transportHealth == .reconnecting)
-        #expect(run.deliver(.timer(.stable, token: stable)).isEmpty)
-    }
-
-    @Test func endpointAcrossModeSlots() throws {
-        let protect = SessionCommand.protectTransport(request: 3, address: "192.0.2.9")
-        for duringRollback in [false, true] {
-            var run = MachineRun()
-            try run.connect()
-            run.request(.full, 1)
-            if duringRollback { run.enforce(.failed("switch error")) }
-            #expect(run.tunnel(.endpoint(request: 3, address: "192.0.2.9")).isEmpty)
-            #expect(run.enforce(.ok(MachineRun.health)).contains(protect))
-            #expect(run.send(.transportProtected(request: 3, ready)).contains(.resolveEndpoint(instance: 1, request: 3, allowed: true)))
-        }
-        for fails in [false, true] {
-            var run = MachineRun()
-            try run.connect()
-            run.request(.full, 1)
-            run.tunnel(.endpoint(request: 3, address: "192.0.2.9"))
-            run.enforce(.failed("switch error"))
-            #expect(run.output.contains(.enforce(transaction: 3, .split, Fixtures.tunnel, signInPending: false)))
-            #expect(!run.output.contains(protect))
-            run.send(.networkChanged(.configuration))
-            run.request(.full, 2)
-            run.enforce(fails ? .failed("rollback error") : .ok(MachineRun.health))
-            if fails {
-                #expect(run.output.suffix(2) == [.resolveEndpoint(instance: 1, request: 3, allowed: false), .withdrawDNS])
-            } else {
-                #expect(run.output.contains(protect) && enforcements(run.output).isEmpty)
-                run.send(.transportProtected(request: 3, ready))
-                let actions = run.output.filter {
-                    switch $0 { case .setTransportInterface, .resolveEndpoint, .enforce: true; default: false }
-                }
-                #expect(actions == [.setTransportInterface(4), .resolveEndpoint(instance: 1, request: 3, allowed: true),
-                                    .enforce(transaction: 4, .full, Fixtures.tunnel, signInPending: false)])
-                run.enforce(.ok(MachineRun.health))
-                #expect(run.output.contains(.enforce(transaction: 5, .full, Fixtures.tunnel, signInPending: false)))
-            }
-        }
-        var run = MachineRun()
-        try run.start()
-        run.tunnel(.endpoint(request: 7, address: "192.0.2.9"))
-        run.tunnel(.connected(Fixtures.tunnel))
-        #expect(!run.output.contains(.enforce(transaction: 1, .split, Fixtures.tunnel, signInPending: false)))
-        run.send(.transportProtected(request: 7, ready))
-        #expect(run.output.last == .enforce(transaction: 1, .split, Fixtures.tunnel, signInPending: false))
-    }
-}
-
-
-extension TransportAndSignInTests {
-    @Test func endpointInPreparationAndTeardown() throws {
-        let endpoint = TunnelEvent.endpoint(request: 5, address: "192.0.2.9")
-        var run = MachineRun()
-        #expect(run.deliver(.tunnel(instance: 0, endpoint)) == [.resolveEndpoint(instance: 0, request: 5, allowed: false)])
-        try run.start()
-        #expect(run.tunnel(endpoint) == [.protectTransport(request: 5, address: "192.0.2.9")])
-        run.send(.transportProtected(request: 5, .cancelled))
-        try run.auth()
-        run.tunnel(.info("WEB_AUTH::" + url))
-        for restart in [false, true] {
-            var branch = run
-            branch.send(restart ? .interface(.retrySignIn) : .signal(2))
-            try branch.retireWorker(keepingEmpty: restart, beforeEach: { state in
-                #expect(state.tunnel(endpoint) == [.resolveEndpoint(instance: 1, request: 5, allowed: false)])
-            })
+        let second = login + "?request=second"
+        try trace.present(second, lookup: true)
+        try trace.showAfterDNS(
+            .event(.signInDNSChecked(generation: 2, sinkholed: true)), generation: 2, text: second, ephemeral: true, retry: true, frames: [.status])
+        try trace.row(.event(.bootstrapInstalled(generation: 1, error: nil)), [])
+        try trace.row(.native(1, SessionTrace.assignIP), [.nativeLog("ASSIGN_IP", .authPending)] + SessionTrace.assignReports + [.status]) {
+            $0.handshakeObserved = true
+            $0.presenting = false
+            $0.signInURL = nil
+            $0.canRetrySignIn = false
         }
     }
 
     @Test func lateProbeForPreviousSnapshot() throws {
-        var run = MachineRun()
-        try run.connect()
-        let generation = try #require(run.issued[.probe])
-        run.tunnel(.connected(Fixtures.tunnel))
-        #expect(run.send(.probed(generation: generation, reachableHost: nil)).isEmpty)
-        run.enforce(.ok(MachineRun.health))
-        #expect(run.output.contains(.probe(generation: generation + 1, Fixtures.tunnel)))
+        var trace = try SessionTrace()
+        try trace.connect()
+        try trace.row(.native(1, .connected(s3)), [.command(.cancel(.audit)), .enforce(.audit, 2, .split, s3)])
+        try trace.row(.event(.probed(generation: 1, reachableHost: nil)), [])
+        try trace.audited(2, probe: 2)
     }
 
     @Test func currentRequestWhileCheckingDNS() throws {
-        let config = try AppConfig(data: Data(#"{"dnsBootstrapServers":["1.1.1.1"]}"#.utf8))
-        var run = MachineRun(config: config, host: "192.0.2.12")
-        try run.start()
-        try run.auth()
-        run.tunnel(.info("WEB_AUTH::" + url))
-        let generation = try #require(run.issued[.signIn])
-        run.send(.interface(.signInFailed(generation: generation)))
-        #expect(run.machine.stop?.failure == "The sign-in session failed.")
-        #expect(run.send(.signInDNSChecked(generation: generation, sinkholed: true)).isEmpty)
+        var trace = try SessionTrace(config: bootstrapConfig(), host: "192.0.2.12")
+        try trace.start(retry: true)
+        try trace.auth()
+        try trace.present(lookup: true)
+        try trace.failure(
+            .event(.interface(.signInFailed(generation: 1))), event: "AUTH_SESSION_FAILED", reason: "The sign-in session failed.", phase: .authPending
+        )
+        try trace.row(.event(.signInDNSChecked(generation: 1, sinkholed: true)), [])
     }
-}
 
-extension TransportAndSignInTests {
     @Test func gatewayRetryAndAuthenticationAttempt() throws {
-        let config = try AppConfig(data: Data(#"{"dnsBootstrapServers":["1.1.1.1"]}"#.utf8))
-        var base = MachineRun(config: config)
-        try base.start()
-        base.send(.gatewayResolved(attempt: 1, sinkholed: false, address: nil))
+        var base = try SessionTrace(config: bootstrapConfig())
+        try base.start(lookup: true)
+        try base.resolveFirst()
         var early = base
-        let connectToken = try #require(early.issued[.timer(.connecting)])
-        early.tunnel(.info("WEB_AUTH::" + url))
-        #expect(early.output.contains(.checkSignInDNS(generation: 1, host: "cwru.openvpn.com")))
-        #expect(!early.output.contains(.launch(.authenticationPending)) && early.machine.phase == .connecting(.handshake))
-        #expect(early.machine.timers[.connecting] == connectToken && early.machine.timers[.signIn] == nil)
-        #expect(try early.fire(.bootstrapRetry).isEmpty)
-        early.send(.signInDNSChecked(generation: 1, sinkholed: false))
-        #expect(early.machine.presenting)
-        var timedOut = early
-        try timedOut.fire(.connecting)
-        #expect(timedOut.machine.stop?.origin == .failure(event: "CONNECT_TIMEOUT"))
-        try early.auth("timeout 60", seconds: 60)
-        let deadline = try #require(early.issued[.timer(.signIn)])
-        #expect(early.machine.phase == .connecting(.authPending) && early.output.contains(.cancel(.connecting)))
-        #expect(early.output.contains(.launch(.authenticationPending)) && early.output.contains(.arm(.signIn, token: deadline, early.now + .seconds(60))))
-        #expect(try base.fire(.bootstrapRetry) == [.resolveGateway(attempt: 1, host: "vpn.case.edu", checkSinkhole: false)])
-        base.tunnel(.info("WEB_AUTH::" + url))
+        try early.present(lookup: true)
+        try early.row(.timer(.bootstrapRetry), [])
+        try early.showAfterDNS(.event(.signInDNSChecked(generation: 1, sinkholed: false)), generation: 1)
+        var expired = early
+        try expired.failure(.timer(.connecting), event: "CONNECT_TIMEOUT", reason: SessionTrace.timeout, phase: .connecting)
+        try early.auth("timeout 60", after: 60) { $0.canRetrySignIn = true }
+        try base.row(.timer(.bootstrapRetry), [.command(.resolveGateway(attempt: 1, host: "vpn.case.edu", checkSinkhole: false))]) {
+            $0.bootstrapRetryUsed = true
+        }
+        try base.present(lookup: true)
         for stage in 0..<3 {
-            var branch = base
-            if stage > 0 { branch.send(.signInDNSChecked(generation: 1, sinkholed: true)) }
-            if stage == 2 { branch.send(.bootstrapInstalled(generation: 1, error: nil)) }
-            #expect(branch.send(.gatewayResolved(attempt: 1, sinkholed: false, address: "192.0.2.4")).isEmpty)
-            #expect(branch.machine.restart == nil && branch.machine.phase == .connecting(.handshake))
+            var trace = base
+            if stage > 0 { try trace.row(.event(.signInDNSChecked(generation: 1, sinkholed: true)), [.command(.installBootstrap(generation: 1))]) }
+            if stage == 2 { try trace.showAfterDNS(.event(.bootstrapInstalled(generation: 1, error: nil)), generation: 1) }
+            try trace.row(.event(.gatewayResolved(attempt: 1, sinkholed: false, address: "192.0.2.4")), [])
         }
     }
 
     @Test func connectedSignInDeadline() throws {
-        let config = try AppConfig(data: Data(#"{"dnsBootstrapServers":["1.1.1.1"]}"#.utf8))
-        var run = MachineRun(config: config)
-        try run.start()
-        run.send(.gatewayResolved(attempt: 1, sinkholed: false, address: nil))
-        run.tunnel(.connected(Fixtures.tunnel))
-        run.enforce(.ok(MachineRun.health))
-        run.tunnel(MachineRun.reconnecting)
-        run.enforce(.ok(MachineRun.health))
-        try run.auth("timeout 60", seconds: 60)
-        let token = try #require(run.issued[.timer(.signIn)])
-        #expect(run.machine.phase == .connected && run.output.contains(.arm(.signIn, token: token, run.now + .seconds(60))))
-        run.tunnel(.info("WEB_AUTH::" + url))
-        #expect(run.output.contains(.checkSignInDNS(generation: 1, host: "cwru.openvpn.com")))
-        run.send(.signInDNSChecked(generation: 1, sinkholed: false))
-        let presented = try #require(URL(string: url + "?embedded=true"))
-        #expect(run.output.contains(.ui(.authenticate(url: presented, ephemeral: false, generation: 1))))
-        var expired = run
-        expired.elapse(60)
-        expired.send(.timer(.signIn, token: token))
-        let expiry: Message = "The sign-in request expired before the VPN connection completed. Reconnect to start a new request."
-        #expect(expired.machine.stop?.failure == expiry)
-        try expired.retireWorker(keepingEmpty: false)
-        #expect(expired.output.contains(.finishInterface(Alert(style: .critical, message: expiry))))
-        run.tunnel(.connected(Fixtures.tunnel))
-        #expect(run.output.contains(.ui(.closeAuthentication)) && run.output.contains(.cancel(.signIn)))
-        #expect(run.deliver(.timer(.signIn, token: token)).isEmpty && run.machine.stop == nil)
-        try run.auth()
-        let newToken = try #require(run.issued[.timer(.signIn)])
-        #expect(newToken != token && run.output.contains(.arm(.signIn, token: newToken, run.now + .seconds(300))))
+        var trace = try SessionTrace(config: bootstrapConfig())
+        try trace.start(lookup: true)
+        try trace.resolveFirst()
+        try trace.configuring()
+        try trace.commit()
+        try trace.reconnect()
+        try trace.audited(2)
+        try trace.auth("timeout 60", after: 60, from: .connected, launch: false, frames: [])
+        try trace.present(lookup: true)
+        try trace.showAfterDNS(.event(.signInDNSChecked(generation: 1, sinkholed: false)), generation: 1)
+        var expired = trace
+        try expired.failure(.timer(.signIn), event: "AUTH_TIMEOUT", reason: SessionTrace.expired, phase: .connected, alert: true)
+        try expired.cleanup(alert: .init(style: .critical, message: SessionTrace.expired), exit: 1)
+        try trace.stabilize(s3, id: 3, prefix: [.command(.ui(.closeAuthentication)), .command(.cancel(.signIn))]) {
+            $0.presenting = false
+            $0.signInURL = nil
+        }
+        try trace.row(.staleTimer(.signIn), [])
+        try trace.auth(from: .connected, prefix: [.command(.cancel(.stable))], launch: false) { $0.transportHealth = .reconnecting }
     }
 
     @Test func phaseSpecificTransportEvents() throws {
         for auth in [false, true] {
-            var run = MachineRun()
-            try run.start()
+            var trace = try SessionTrace()
+            try trace.start()
             if auth {
-                try run.auth("timeout 900", seconds: 900)
-                run.tunnel(.info("WEB_AUTH::" + url))
+                try trace.auth("timeout 900", after: 900)
+                try trace.present(retry: true, frames: [.status])
             }
-            let timers = run.machine.timers
-            #expect(run.tunnel(MachineRun.reconnecting) == [.log(.event(name: "RECONNECTING", isError: false, isFatal: false, phase: auth ? .authPending : .connecting))])
-            for n in 0..<5 {
-                if n > 0 { run.elapse(5) }
-                #expect(run.tunnel(.localTransportFailure).isEmpty)
-            }
-            #expect(run.machine.timers == timers && run.machine.budget == nil && run.machine.transportHealth == nil)
-            #expect(run.machine.presenting == auth && run.machine.phase == .connecting(auth ? .authPending : .handshake))
+            try trace.row(.native(1, SessionTrace.reconnecting), [.nativeLog("RECONNECTING", auth ? .authPending : .connecting)])
+            for n in 0..<5 { try trace.row(.native(1, .localTransportFailure), at: trace.now + (n == 0 ? .milliseconds(1) : .seconds(5)), []) }
         }
-        var run = MachineRun()
-        try run.connect()
-        try run.auth()
-        run.tunnel(.info("WEB_AUTH::" + url))
-        run.tunnel(MachineRun.assignIP)
-        #expect(run.machine.tunnel == nil && run.machine.transportHealth == .reconnecting)
-        #expect(!run.output.contains(.ui(.closeAuthentication)) && run.machine.presenting)
+        var trace = try SessionTrace()
+        try trace.connect()
+        try trace.auth(from: .connected, launch: false, frames: [])
+        try trace.present()
+        try trace.assignRebuild(cancel: false)
     }
 
-    private func replies(_ commands: [SessionCommand]) -> [SessionCommand] {
-        commands.filter { if case .control = $0 { return true }; return false }
+    @Test func signInDuringConfiguration() throws {
+        var base = try SessionTrace()
+        try base.start()
+        try base.configuring()
+        try base.present()
+        var a = base
+        try a.invalidate(SessionTrace.assignIP, extra: SessionTrace.assignReports)
+        try a.row(.event(.interface(.signInCancelled(generation: 1))), [])
+        var b = base
+        try b.invalidate(SessionTrace.reconnecting)
+        try b.failure(.timer(.connecting), event: "CONNECT_TIMEOUT", reason: SessionTrace.timeout, phase: .connecting)
+        var c = base
+        try c.failure(
+            .result(1, .failed("x")), event: "CONFIGURATION_FAILED", reason: "Could not complete the split-tunnel configuration: x",
+            phase: .connecting, drain: [.command(.withdrawDNS)])
+        var live = base
+        try live.commit()
+        try live.audit(2, signIn: true)
+        var closed = live
+        try closed.row(.native(1, .connected(s3)), [.command(.ui(.closeAuthentication)), .command(.cancelNetwork)]) {
+            $0.signInURL = nil
+            $0.presenting = false
+            $0.auditDue = true
+        }
+        var cancelled = live
+        try cancelled.failure(
+            .event(.interface(.signInCancelled(generation: 1))), event: "AUTH_CANCELLED", reason: "Sign-in was cancelled.", phase: .connected,
+            alert: true)
+        for connected in [false, true] {
+            var trace = connected ? live : base
+            try trace.auth(
+                "timeout 60", after: 60, from: connected ? .connected : .connecting, prefix: connected ? [] : [.command(.cancelNetwork)],
+                launch: !connected, frames: connected ? [] : [.publication, .status]
+            ) {
+                if !connected {
+                    $0.tunnel = nil
+                    $0.canRetrySignIn = true
+                }
+            }
+        }
     }
 
-    private func workerStarts(_ commands: [SessionCommand]) -> [SessionCommand] {
-        commands.filter { if case .startTunnel = $0 { return true }; return false }
+    @Test func signInLookupAcrossCommit() throws {
+        var trace = try SessionTrace(config: bootstrapConfig())
+        try trace.start(lookup: true)
+        try trace.resolveFirst()
+        try trace.configuring()
+        try trace.present(lookup: true)
+        let check = SessionEvent.signInDNSChecked(generation: 1, sinkholed: true)
+        var early = trace
+        try early.showAfterDNS(.event(check), generation: 1)
+        try trace.commit()
+        try trace.row(.event(check), [.command(.installBootstrap(generation: 1))])
+        try trace.showAfterDNS(.event(.bootstrapInstalled(generation: 1, error: nil)), generation: 1)
+    }
+}
+
+extension TransportAndSignInTests {
+    @Test func endpointOrdering() throws {
+        var trace = try SessionTrace()
+        try trace.connect()
+        try trace.audit(2)
+        try trace.protect(41, address: address, queued: true)
+        try trace.queue(.full, client: 1, shown: .full)
+        try trace.row(.event(.networkChanged(.configuration)), []) { $0.auditDue = true }
+        let h = SessionTrace.health()
+        try trace.row(.result(2, .ok(h)), [.command(.protectTransport(request: 41, address: address)), .publication]) { $0.health = h }
+        let ready = TransportProtection.ready(SessionTrace.physical, transportAddresses: [address], migrated: false)
+        try trace.row(.stale(.transportProtected(request: 40, ready)), [])
+        try trace.row(
+            .event(.transportProtected(request: 41, ready)),
+            [
+                .command(.setTransportInterface(4)), .publication,
+                .command(.resolveEndpoint(instance: 1, request: 41, allowed: true)), .note("Prepared VPN transport endpoint 192.0.2.9 via en0."),
+                .enforce(.applying, 3, .full, s3)
+            ]
+        ) {
+            $0.health?.transportAddresses = [address]
+            $0.applying = $0.pending
+            $0.pending = nil
+        }
+        try trace.switchOK(3, target: .full, replies: [.reply(1, .applied(.full))], next: [.enforce(.audit, 4, .full, s3)]) { $0.auditDue = false }
+        for result in [
+            TransportProtection.refused("protected by another route"), .ready(SessionTrace.migratedPhysical, transportAddresses: [], migrated: true)
+        ] {
+            var idle = try SessionTrace()
+            try idle.connect()
+            try idle.protect(4, address: address)
+            let prefix: [Element] =
+                if case .ready = result {
+                    [
+                        .command(.setTransportInterface(8)), .command(.resolveEndpoint(instance: 1, request: 4, allowed: true)),
+                        .note("Prepared VPN transport endpoint 192.0.2.9 via en1.")
+                    ]
+                } else {
+                    [
+                        .command(.resolveEndpoint(instance: 1, request: 4, allowed: false)),
+                        .note("Could not prepare VPN transport endpoint 192.0.2.9: protected by another route")
+                    ]
+                }
+            try idle.row(.event(.transportProtected(request: 4, result)), prefix + [.command(.cancel(.audit)), .enforce(.audit, 2, .split, s3)])
+        }
+        for restart in [false, true] {
+            var branch = try SessionTrace()
+            try branch.start()
+            try branch.auth()
+            try branch.present(retry: true, frames: [.status])
+            try branch.protect(7, address: address)
+            if restart { try branch.retrySignIn() } else { try branch.signal(phase: .authPending) }
+            for result in [ready, .cancelled, .refused("late")] {
+                var waiting = branch
+                try waiting.row(
+                    .event(.transportProtected(request: 7, result)),
+                    [.command(.resolveEndpoint(instance: 1, request: 7, allowed: false)), .command(.withdrawDNS)])
+                try waiting.row(
+                    .native(1, .endpoint(request: 8, address: address)), [.command(.resolveEndpoint(instance: 1, request: 8, allowed: false))])
+            }
+        }
+        var marked = try SessionTrace()
+        try marked.connect()
+        try marked.protect(4, address: address)
+        try marked.row(.native(1, .localTransportFailure), []) { $0.localFailures = 1 }
+        try marked.row(
+            .native(1, .localTransportFailure), at: marked.now + .seconds(3),
+            [.arm(.outage, after: 600), .command(.reconnectTunnel(instance: 1)), .publication, .status]
+        ) {
+            $0.localFailures = 2
+            $0.transportHealth = .reconnecting
+        }
+        try marked.queue(.full, client: 1, shown: .full)
+        try marked.row(
+            .event(.transportProtected(request: 4, ready)),
+            [
+                .command(.setTransportInterface(4)), .publication,
+                .mark { $0.health?.transportAddresses = [address] }, .command(.resolveEndpoint(instance: 1, request: 4, allowed: true)),
+                .note("Prepared VPN transport endpoint 192.0.2.9 via en0."), .note(SessionTrace.deferredNote),
+                .reply(1, .deferred(SessionTrace.deferred)), .publication
+            ]
+        ) {
+            $0.pending?.waiters = []
+            $0.pending?.deferral = SessionTrace.deferred
+            $0.pendingDetail = SessionTrace.deferred
+        }
     }
 
-    private func enforcements(_ commands: [SessionCommand]) -> [SessionCommand] {
-        commands.filter { if case .enforce = $0 { return true }; return false }
+    @Test func transportWindowsAndBudget() throws {
+        for foreground in [false, true] {
+            var trace = try SessionTrace(foreground: foreground)
+            try trace.connect()
+            let countdown = trace.now + .seconds(43_140)
+            try trace.row(.native(1, .localTransportFailure), []) { $0.localFailures = 1 }
+            let start = trace.now
+            try trace.row(.native(1, .localTransportFailure), at: start + .seconds(2), []) { $0.localFailures = 2 }
+            try trace.row(
+                .native(1, .localTransportFailure), at: start + .seconds(3),
+                [.arm(.outage, after: 600), .command(.reconnectTunnel(instance: 1)), .publication, .status]
+            ) {
+                $0.localFailures = 3
+                $0.transportHealth = .reconnecting
+            }
+            try trace.row(.native(1, .localTransportFailure), at: start + .seconds(12), []) { $0.localFailures = 4 }
+            try trace.row(.native(1, .localTransportFailure), at: start + .seconds(13), [.command(.reconnectTunnel(instance: 1))]) {
+                $0.localFailures = 5
+            }
+            try trace.restartEntry(at: start + .seconds(20))
+            try trace.handoff()
+            try trace.configuring(id: 2)
+            try trace.recommit(2, snapshot: s3, countdown: countdown, probe: 2)
+            var stable = trace
+            try stable.stable()
+            try trace.managedRestart(count: 2)
+            try trace.handoff()
+            try trace.configuring(id: 3)
+            try trace.recommit(3, snapshot: s3, countdown: countdown, probe: 3)
+            try trace.windowPrefix()
+            let reason = SessionTrace.exhaustion
+            try trace.teardown(
+                .native(3, .localTransportFailure), stop: .init(origin: .failure(event: "RECONNECT_EXHAUSTED"), failure: reason),
+                at: trace.now + .seconds(5),
+                reports: [.note("Stopping VPN: RECONNECT_EXHAUSTED."), .note(reason)] + (foreground ? [.command(.emit(.error, reason))] : []),
+                alert: foreground ? nil : Alert(style: .critical, message: reason)
+            ) { $0.localFailures = 5 }
+        }
+        var trace = try SessionTrace()
+        try trace.connect()
+        try trace.row(.event(.power(.willSleep)), [])
+        try trace.windowPrefix()
+        try trace.row(.native(1, .localTransportFailure), at: trace.now + .seconds(5), []) { $0.localFailures = 5 }
+        try trace.row(.native(1, .localTransportFailure), at: trace.now + .seconds(61), []) { $0.localFailures = 1 }
+        try trace.failure(.timer(.outage), event: "TRANSPORT_OUTAGE", reason: SessionTrace.outage, phase: .connected, alert: true)
+    }
+
+    @Test func budgetWindowExpires() throws {
+        var trace = try SessionTrace()
+        try trace.connect()
+        let countdown = trace.now + .seconds(43_140)
+        for n in 1...3 {
+            try trace.windowPrefix(at: n == 3 ? trace.now + .seconds(860) : nil)
+            try trace.restartEntry(at: trace.now + .seconds(5), count: n == 2 ? 2 : 1)
+            try trace.handoff()
+            let id = UInt64(n + 1)
+            try trace.configuring(id: id)
+            try trace.recommit(id, snapshot: s3, countdown: countdown, probe: id)
+        }
+    }
+
+    @Test func probeConfirmationAndThrottling() throws {
+        var trace = try SessionTrace()
+        try trace.connect()
+        try trace.row(.stale(.probed(generation: 0, reachableHost: nil)), [])
+        try trace.probeMiss(1, next: 2)
+        try trace.confirmed(2, emit: true)
+        let first = trace.now
+        for i in [3, 5] {
+            let id = UInt64(i)
+            try trace.row(.timer(.probeRetry), [.command(.probe(generation: id, s3))])
+            try trace.probeMiss(id, next: id + 1)
+            try trace.confirmed(id + 1, at: i == 5 ? first + .seconds(300) : nil, emit: i == 5, frames: [])
+        }
+        try trace.row(.request(.full, 9), [.note(SessionTrace.deferredNote), .reply(9, .deferred(SessionTrace.deferred)), .publication, .status]) {
+            $0.pending = .init(target: .full, deferral: SessionTrace.deferred)
+            $0.pendingMode = .full
+            $0.pendingDetail = SessionTrace.deferred
+        }
+        try trace.row(.timer(.probeRetry), [.command(.probe(generation: 7, s3))])
+        try trace.row(
+            .event(.probed(generation: 7, reachableHost: "192.0.2.8")),
+            [
+                .note("CWRU data-path check recovered via 192.0.2.8."),
+                .arm(.stable, after: 60), .enforce(.applying, 2, .full, s3), .publication, .status
+            ]
+        ) {
+            $0.transportHealth = .stabilizing
+            $0.pending = nil
+            $0.applying = .init(target: .full)
+            $0.pendingDetail = nil
+        }
+        try trace.switchOK(2, target: .full, replies: [])
+    }
+
+    @Test func auditDeadlinesAndResults() throws {
+        var trace = try SessionTrace()
+        try trace.connect()
+        try trace.row(.event(.networkChanged(.routes)), [.arm(.audit, after: 1)])
+        try trace.row(.event(.networkChanged(.routes)), [])
+        try trace.audit(2)
+        try trace.row(.staleTimer(.audit), [])
+        for missing in [true, false] {
+            var branch = trace
+            try branch.failure(
+                .result(2, missing ? .tunnelMissing : .failed("policy error")), event: missing ? "TUNNEL_MISSING" : "ROUTE_HEALTH_FAILED",
+                reason: missing
+                    ? SessionTrace.missingTunnel : "The route health check failed: policy error. Disconnecting to restore normal network settings.",
+                phase: .connected, alert: true, drain: [.command(.withdrawDNS)])
+        }
+        try trace.row(.result(2, .settling("network change")), [.arm(.outage, after: 600), .arm(.audit, after: 3), .publication, .status]) {
+            $0.transportHealth = .networkSettling
+        }
+        try trace.row(.timer(.audit), [.enforce(.audit, 3, .split, s3)])
+        for index in [UInt32(8), 9] {
+            if index == 9 { try trace.audit(4) }
+            let h = SessionTrace.health()
+            let actions: [Element] = index == 8 ? [.command(.reconnectTunnel(instance: 1)), .arm(.stable, after: 60)] : []
+            try trace.row(
+                .result(index == 8 ? 3 : 4, .migrated(h, physicalIndex: index, transportAffecting: true)),
+                [.command(.setTransportInterface(index))] + actions + [.arm(.audit, after: 60), .publication] + (index == 8 ? [.status] : [])
+            ) {
+                $0.health = h
+                $0.transportHealth = .stabilizing
+            }
+        }
+        try trace.auth(from: .connected, prefix: [.command(.cancel(.stable))], launch: false) { $0.transportHealth = .reconnecting }
+        try trace.row(.staleTimer(.stable), [])
+    }
+
+    @Test func endpointInPreparationAndTeardown() throws {
+        let event = TunnelEvent.endpoint(request: 5, address: address)
+        var base = try SessionTrace()
+        try base.row(.stale(.tunnel(instance: 0, event)), [.command(.resolveEndpoint(instance: 0, request: 5, allowed: false))])
+        try base.start()
+        try base.protect(5, address: address)
+        try base.row(.event(.transportProtected(request: 5, .cancelled)), [.command(.resolveEndpoint(instance: 1, request: 5, allowed: false))])
+        try base.auth()
+        try base.present(retry: true, frames: [.status])
+        for restart in [false, true] {
+            var trace = base
+            if restart { try trace.retrySignIn() } else { try trace.signal(2, phase: .authPending) }
+            for step in 0...3 {
+                let input = SessionEvent.tunnel(instance: 1, event)
+                try trace.row(step < 2 ? .event(input) : .stale(input), [.command(.resolveEndpoint(instance: 1, request: 5, allowed: false))])
+                switch step {
+                case 0: try trace.withdraw()
+                case 1: try trace.stopped()
+                case 2: try trace.restored(keep: restart)
+                default: if restart { try trace.resume() } else { try trace.finish(outcome: .stopped, exit: 0) }
+                }
+            }
+        }
+    }
+
+    @Test func menuSwitchAfterWaitingForConnection() throws {
+        for branch in 0..<3 {
+            var trace = try SessionTrace()
+            try trace.start()
+            let menu = SessionEvent.interface(.selectMode(.full))
+            let retained = SessionTrace.Request(target: .full, menuStarted: true)
+            if branch == 0 {
+                try trace.row(.event(menu), [.publication, .status]) {
+                    $0.pending = retained
+                    $0.pendingMode = .full
+                    $0.pendingDetail = SessionTrace.queuedDetail(.full)
+                }
+            }
+            try trace.configuring()
+            try trace.commit(follow: branch == 0 ? [.enforce(.applying, 2, .full, s3)] : []) {
+                if branch == 0 {
+                    $0.pending = nil
+                    $0.applying = retained
+                }
+            }
+            if branch != 0 {
+                let countdown = trace.now + .seconds(43_140)
+                if branch == 2 { try trace.reconnectAndDefer(2, client: nil) } else { try trace.applying(client: nil) }
+                try trace.managedRestart(alreadyRecovering: branch == 2, pending: retained)
+                if branch == 1 { try trace.row(.result(2, .cancelled), [.command(.withdrawDNS)]) }
+                try trace.handoff()
+                try trace.configuring(s5, id: 3)
+                try trace.recommit(3, snapshot: s5, countdown: countdown, probe: 2, next: [.enforce(.applying, 4, .full, s5)]) {
+                    $0.pending = nil
+                    $0.applying = retained
+                }
+            }
+            let id: UInt64 = branch == 0 ? 2 : 4, snapshot = branch == 0 ? s3 : s5
+            try trace.rollingBack(id, reason: "d", snapshot: snapshot)
+            try trace.rollbackOK(id + 1, reason: "d", snapshot: snapshot, reports: [.warning("Mode switch failed: d")])
+        }
+    }
+}
+
+extension SessionTrace {
+    mutating func replaceDuringSwitch(_ snapshot: TunnelSnapshot, frames: [Element]) throws {
+        try row(.native(declared.instance, .connected(snapshot)), [.command(.cancelNetwork), .command(.cancel(.audit))] + frames) {
+            $0.tunnel = snapshot
+            $0.auditDue = true
+        }
+    }
+
+    mutating func rollbackFailure(
+        _ id: UInt64, result: EnforceResult, original: Message, reason: Message,
+        waiter: UInt64, pendingWaiter: UInt64? = nil, endpoint: UInt64? = nil
+    ) throws {
+        let text: Message =
+            "Mode switch failed, and restoring \(declared.mode.modeDescription) mode also failed. Disconnecting to avoid inconsistent routing or DNS. Switch error: \(original). Restore error: \(reason)"
+        let replies: [Element] = pendingWaiter.map { [.reply($0, .stopping)] } ?? []
+        let denial: [Element] = endpoint.map { [.command(.resolveEndpoint(instance: declared.instance, request: $0, allowed: false))] } ?? []
+        try teardown(
+            .result(id, result), stop: .init(origin: .failure(event: "MODE_SWITCH_FAILED"), failure: text),
+            reports: [.reply(waiter, .failed(text)), .note("Stopping VPN: MODE_SWITCH_FAILED."), .note(text)] + replies,
+            alert: .init(style: .critical, message: text), drain: denial + [.command(.withdrawDNS)])
+    }
+
+    mutating func deferredSwitch(_ id: UInt64, target: AppTunnelMode, result: EnforceResult, reason: Message, client: UInt64) throws {
+        let text: Message = "The switch to \(target.modeDescription) mode is queued because \(reason). It will apply automatically."
+        try row(
+            .result(id, result),
+            [
+                .note("Deferred mode switch to \(target.modeDescription) because \(reason)."), .reply(client, .deferred(text)),
+                .arm(.audit, after: 3), .publication
+            ]
+        ) {
+            $0.applying = nil
+            $0.pending = .init(target: target, deferral: text)
+            $0.pendingDetail = text
+        }
+    }
+
+    mutating func protectedReady(
+        _ id: UInt64, requestAddress: String = "192.0.2.9", next: [Element] = [],
+        change: (inout Checked) -> Void = { _ in }
+    ) throws {
+        try row(
+            .event(.transportProtected(request: id, .ready(Self.physical, transportAddresses: [address], migrated: false))),
+            [
+                .command(.setTransportInterface(4)), .publication,
+                .command(.resolveEndpoint(instance: declared.instance, request: id, allowed: true)),
+                .note("Prepared VPN transport endpoint \(address: requestAddress) via en0.")
+            ] + next
+        ) {
+            $0.health?.transportAddresses = [address]
+            change(&$0)
+        }
+    }
+}
+
+extension TransportAndSignInTests {
+    @Test func requestDispositions() throws {
+        var trace = try SessionTrace()
+        try trace.row(.request(.split, 1), [.reply(1, .alreadyConnecting(.split))])
+        try trace.row(.event(.control(.init(raw: 1), .connect(mode: .full, configPath: "/cafe\u{301}"))), [.reply(1, .configMismatch)])
+        try trace.row(
+            .event(.control(.init(raw: 1), .connect(mode: .full, configPath: "/café"))), [.reply(1, .queuedUntilConnected(.full)), .publication]
+        ) {
+            $0.pending = .init(target: .full)
+            $0.pendingMode = .full
+            $0.pendingDetail = SessionTrace.queuedDetail(.full)
+        }
+        try trace.row(.request(.full, 2), [.reply(2, .queuedUntilConnected(.full))])
+        try trace.row(.request(.split, 1), [.reply(1, .pendingCancelled(current: .split, connected: false)), .publication]) {
+            $0.pending = nil
+            $0.pendingMode = nil
+            $0.pendingDetail = nil
+        }
+        try trace.connect()
+        try trace.row(.request(.split, 1), [.reply(1, .alreadyConnected(.split))])
+        try trace.audit(2)
+        try trace.queue(.full, client: 1, shown: .full)
+        try trace.row(.request(.full, 2), []) { $0.pending?.waiters.append(.init(raw: 2)) }
+        try trace.row(.event(.controlGone(.init(raw: 2))), []) { $0.pending?.waiters = [.init(raw: 1)] }
+        try trace.row(
+            .request(.split, 2), [.reply(1, .superseded), .reply(2, .pendingCancelled(current: .split, connected: true)), .publication, .status]
+        ) {
+            $0.pending = nil
+            $0.pendingMode = nil
+        }
+        try trace.queue(.full, client: nil, shown: .full)
+        try trace.audited(2, follow: [.enforce(.applying, 3, .full, s3)]) {
+            $0.applying = $0.pending
+            $0.pending = nil
+        }
+        try trace.queue(.split, client: 2, shown: nil)
+        try trace.row(.request(.full, 1), [.reply(2, .superseded), .publication, .status]) {
+            $0.applying?.waiters = [.init(raw: 1)]
+            $0.pending = nil
+            $0.pendingMode = .full
+        }
+        try trace.queue(.split, client: 2, shown: nil)
+        try trace.switchOK(3, target: .full, replies: [.reply(1, .applied(.full))], next: [.enforce(.applying, 4, .split, s3)]) {
+            $0.applying = $0.pending
+            $0.pending = nil
+            $0.pendingMode = .split
+        }
+        try trace.switchOK(4, target: .split, replies: [.reply(2, .applied(.split))], probe: 2)
+        try trace.signal(2)
+        try trace.row(.request(.full, 2), [.reply(2, .stopping)])
+    }
+
+    @Test func rollbackAndDeferral() throws {
+        for mode in AppTunnelMode.allCases {
+            let target = mode.opposite
+            var base = try SessionTrace(mode: mode)
+            try base.connect()
+            try base.applying(target)
+            for (result, reason) in [
+                (EnforceResult.settling("unavailable"), Message("the physical network is still settling")),
+                (.tunnelMissing, "tunnel interface utun3 is unavailable")
+            ] {
+                var branch = base
+                try branch.deferredSwitch(2, target: target, result: result, reason: reason, client: 1)
+            }
+            var deferred = base
+            try deferred.queue(mode, client: 2, shown: nil)
+            try deferred.row(.result(2, .tunnelMissing), [.reply(1, .superseded), .arm(.audit, after: 3), .enforce(.applying, 3, mode, s3)]) {
+                $0.applying = $0.pending
+                $0.pending = nil
+            }
+            try base.rollingBack(reason: "switch failure")
+            for choice in AppTunnelMode.allCases {
+                var trace = base
+                try trace.queue(choice, client: 2, shown: choice == mode ? nil : choice, frames: choice == mode ? [] : [.publication, .status])
+            }
+            var completed = base
+            try completed.rollbackOK(3, reason: "switch failure", reports: [.reply(1, .rolledBack("switch failure"))])
+            try completed.applying(target, id: 4, client: 3)
+            try completed.switchOK(4, target: target, replies: [.reply(3, .applied(target))], probe: target == .split ? 1 : nil)
+            for (result, reason) in [
+                (EnforceResult.failed("rollback failure"), Message("rollback failure")), (.tunnelMissing, SessionTrace.missingTunnel),
+                (.settling("settling"), "settling"), (.cancelled, "The network transaction was cancelled.")
+            ] {
+                var trace = base
+                try trace.rollbackFailure(3, result: result, original: "switch failure", reason: reason, waiter: 1)
+            }
+        }
+    }
+
+    @Test func endpointAcrossModeSlots() throws {
+        let protect = Element.command(.protectTransport(request: 3, address: address))
+        for rollback in [false, true] {
+            var trace = try SessionTrace()
+            try trace.connect()
+            try trace.applying()
+            if rollback { try trace.rollingBack(reason: "switch error") }
+            try trace.protect(3, address: address, queued: true)
+            if rollback {
+                try trace.rollbackOK(3, reason: "switch error", reports: [.reply(1, .rolledBack("switch error"))], next: [protect])
+            } else {
+                try trace.switchOK(2, target: .full, replies: [.reply(1, .applied(.full))], next: [protect])
+            }
+            try trace.protectedReady(3)
+        }
+        for fails in [false, true] {
+            var trace = try SessionTrace()
+            try trace.connect()
+            try trace.applying()
+            try trace.protect(3, address: address, queued: true)
+            try trace.rollingBack(reason: "switch error")
+            try trace.row(.event(.networkChanged(.configuration)), [.command(.cancel(.audit))]) { $0.auditDue = true }
+            try trace.queue(.full, client: 2, shown: .full)
+            if fails {
+                try trace.rollbackFailure(
+                    3, result: .failed("rollback error"), original: "switch error", reason: "rollback error", waiter: 1, pendingWaiter: 2, endpoint: 3
+                )
+            } else {
+                try trace.rollbackOK(3, reason: "switch error", reports: [.reply(1, .rolledBack("switch error"))], next: [protect])
+                try trace.protectedReady(3, next: [.enforce(.applying, 4, .full, s3)]) {
+                    $0.applying = $0.pending
+                    $0.pending = nil
+                }
+                try trace.switchOK(4, target: .full, replies: [.reply(2, .applied(.full))], next: [.enforce(.audit, 5, .full, s3)]) {
+                    $0.auditDue = false
+                }
+            }
+        }
+        var trace = try SessionTrace()
+        try trace.start()
+        try trace.protect(7, address: address)
+        try trace.row(.native(1, .connected(s3)), [.command(.cancel(.connecting)), .publication, .status]) {
+            $0.tunnel = s3
+            $0.phase = .connecting(.configuring)
+        }
+        try trace.row(
+            .event(.transportProtected(request: 7, .ready(SessionTrace.physical, transportAddresses: [address], migrated: false))),
+            [
+                .command(.setTransportInterface(4)), .command(.resolveEndpoint(instance: 1, request: 7, allowed: true)),
+                .note("Prepared VPN transport endpoint 192.0.2.9 via en0.", .connecting), .enforce(.configuration, 1, .split, s3)
+            ])
     }
 
     @Test func retainedReverseRequest() throws {
-        let first = ClientID(raw: 1), second = ClientID(raw: 2)
+        let why: Message = "The switch to split-tunnel mode is queued because the VPN connection is recovering. It will apply automatically."
         for degraded in [false, true] {
             for result in [EnforceResult.failed("switch error"), .settling("settling"), .tunnelMissing] {
-                var run = MachineRun()
-                try run.connect()
-                run.request(.full, 1)
-                run.request(.split, 2)
+                var trace = try SessionTrace()
+                try trace.connect()
+                try trace.applying()
+                try trace.queue(.split, client: 2, shown: nil)
                 if degraded {
-                    try run.localFailure(1)
-                    run.elapse(3)
-                    try run.localFailure(2)
+                    try trace.row(.native(1, .localTransportFailure), []) { $0.localFailures = 1 }
+                    try trace.row(
+                        .native(1, .localTransportFailure), at: trace.now + .seconds(3),
+                        [.arm(.outage, after: 600), .command(.reconnectTunnel(instance: 1)), .publication, .status]
+                    ) {
+                        $0.localFailures = 2
+                        $0.transportHealth = .reconnecting
+                    }
                 }
-                run.enforce(result)
-                if result == .failed("switch error") {
-                    run.enforce(.ok(MachineRun.health))
-                    #expect(replies(run.output) == [.control(first, .rolledBack("switch error"), close: true),
-                                                    .control(second, .applied(.split), close: true)])
-                    #expect(!run.output.contains { if case .enforce = $0 { return true }; return false })
-                    #expect(run.machine.applying == nil && run.machine.pending == nil)
-                    #expect(run.machine.lastProjection?.pendingDetail == nil && run.machine.lastProjection?.detail == "switch error")
+                if case .failed = result {
+                    try trace.rollingBack(reason: "switch error", frames: [])
+                    try trace.rollbackOK(3, reason: "switch error", reports: [.reply(1, .rolledBack("switch error")), .reply(2, .applied(.split))]) {
+                        $0.pending = nil
+                    }
                 } else {
-                    let deferred: Message = "The switch to split-tunnel mode is queued because the VPN connection is recovering. It will apply automatically."
-                    var expected: [SessionCommand] = [.control(first, .superseded, close: true)]
-                    if degraded { expected.append(.control(second, .deferred(deferred), close: true)) }
-                    #expect(replies(run.output) == expected)
+                    let effects: [Element] =
+                        degraded
+                        ? [.note("Deferred mode switch to split-tunnel because the VPN connection is recovering."), .reply(2, .deferred(why))]
+                        : [.enforce(.applying, 3, .split, s3)]
+                    try trace.row(.result(2, result), [.reply(1, .superseded), .arm(.audit, after: 3)] + effects) {
+                        if degraded {
+                            $0.applying = nil
+                            $0.pending?.waiters = []
+                            $0.pending?.deferral = why
+                        } else {
+                            $0.applying = $0.pending
+                            $0.pending = nil
+                        }
+                    }
                     if degraded {
-                        #expect(run.machine.pending?.deferral == deferred && run.machine.pending?.waiters == [])
-                        #expect(run.machine.lastProjection?.pendingDetail == nil)
-                        run.tunnel(.connected(Fixtures.tunnel))
+                        try trace.stabilize(s3, id: 3, purpose: .applying) {
+                            $0.applying = .init(target: .split)
+                            $0.pending = nil
+                        }
                     }
-                    #expect(run.machine.applying?.target == .split)
-                    _ = try run.issuedEnforcement(for: .split, on: Fixtures.tunnel)
-                    run.enforce(.ok(MachineRun.health))
-                    #expect(replies(run.output) == (degraded ? [] : [.control(second, .applied(.split), close: true)]))
-                }
-                #expect(run.machine.lastProjection?.pendingMode == nil && run.machine.lastView?.pendingMode == nil)
-            }
-        }
-    }
-
-    @Test func restartAnswersModeWaiters() throws {
-        let first = ClientID(raw: 1), second = ClientID(raw: 2)
-        enum Slots: CaseIterable { case applying, reverse, deferredFull, deferredSplit }
-        for slots in Slots.allCases {
-            var run = MachineRun()
-            let started = run.wall, session = run.session
-            let connectedAt = try run.connect()
-            let retained = slots == .applying || slots == .deferredFull
-            let pendingMode: AppTunnelMode? = retained ? .full : nil
-            let queued = pendingMode.map { SessionPresentation.queuedUntilConnectedDetail(for: $0) }
-            let deferredTarget: AppTunnelMode = slots == .deferredSplit ? .split : .full
-            let deferral: Message = "The switch to \(deferredTarget.modeDescription) mode is queued because the VPN connection is recovering. It will apply automatically."
-            let entryReplies: [SessionCommand] = switch slots {
-            case .applying: [.control(first, .queuedUntilConnected(.full), close: true)]
-            case .reverse: [.control(first, .superseded, close: true), .control(second, .alreadyConnecting(.split), close: true)]
-            case .deferredFull, .deferredSplit: []
-            }
-            func projection(_ phase: SessionPhase, _ snapshot: TunnelSnapshot?, _ transport: TransportHealth, health: HealthInputs?, detail: Message? = nil) -> StatusProjection {
-                StatusProjection(session: session, controller: MachineRun.stamp, phase: phase, mode: .split, pendingMode: pendingMode,
-                                 pendingDetail: detail, transportHealth: transport, startedAt: started, connectedAt: connectedAt,
-                                 gatewayHost: snapshot?.serverHost, configFilePath: "/café", profilePath: "/profile", health: health)
-            }
-            func view(_ phase: SessionPhase, _ snapshot: TunnelSnapshot?, _ transport: TransportHealth) -> StatusView {
-                StatusView(phase: phase, mode: .split, pendingMode: pendingMode, transportHealth: transport, connectedAt: connectedAt,
-                           gatewayHost: snapshot?.serverHost, canRetrySignIn: false)
-            }
-            func handoffEffects(_ batch: [SessionCommand]) -> [SessionCommand] {
-                batch.filter { switch $0 { case .publish, .ui(.status), .startTunnel, .enforce, .control, .cancelNetwork: true; default: false } }
-            }
-            func checkRetained(_ slot: SessionMachine.Request?) throws {
-                if retained {
-                    let request = try #require(slot)
-                    try #require(request.target == .full && !request.menuStarted && request.waiters.isEmpty && request.deferral == nil)
-                } else { try #require(slot == nil) }
-            }
-            let entry = projection(.disconnecting, Fixtures.tunnel, .reconnecting, health: MachineRun.health, detail: queued)
-            let outstanding: UInt64?
-            try #require(run.machine.phase == .connected && run.machine.tunnel == Fixtures.tunnel)
-            if slots == .deferredFull {
-                run.tunnel(MachineRun.reconnecting)
-                let audit = try run.issuedEnforcement(for: .split, on: Fixtures.tunnel)
-                run.request(.full, 1)
-                try #require(run.machine.pending?.waiters == [first] && replies(run.output).isEmpty)
-                run.send(.enforced(transaction: audit, .ok(MachineRun.health)))
-                try #require(replies(run.output) == [.control(first, .deferred(deferral), close: true)] && enforcements(run.output).isEmpty)
-                outstanding = nil
-            } else {
-                run.request(.full, 1)
-                let applying = try run.issuedEnforcement(for: .full, on: Fixtures.tunnel)
-                if slots != .applying {
-                    run.request(.split, 2)
-                    try #require(run.machine.pending?.waiters == [second] && replies(run.output).isEmpty)
-                }
-                if slots == .deferredSplit {
-                    run.tunnel(MachineRun.reconnecting)
-                    try #require(run.machine.transportHealth == .reconnecting && run.machine.work == .enforce(.applying))
-                    run.send(.enforced(transaction: applying, .settling("settling")))
-                    try #require(replies(run.output) == [.control(first, .superseded, close: true), .control(second, .deferred(deferral), close: true)])
-                    outstanding = try run.issuedEnforcement(for: .split, on: Fixtures.tunnel)
-                } else { outstanding = applying }
-            }
-
-            for failure in 1...5 {
-                if failure > 1 { run.elapse(5) }
-                if failure == 5 {
-                    switch slots {
-                    case .deferredFull, .deferredSplit:
-                        let pending = try #require(run.machine.pending)
-                        try #require(pending.target == deferredTarget && !pending.menuStarted && pending.waiters.isEmpty && pending.deferral == deferral)
-                    case .applying, .reverse:
-                        try #require(run.machine.applying?.target == .full && run.machine.applying?.waiters == [first])
-                        if slots == .reverse { try #require(run.machine.pending?.target == .split && run.machine.pending?.waiters == [second]) }
-                        else { try #require(run.machine.pending == nil) }
+                    let h = SessionTrace.health()
+                    let replies: [Element] = degraded ? [] : [.reply(2, .applied(.split))]
+                    try trace.row(
+                        .result(3, .ok(h)),
+                        replies + [.note("Mode switched to split-tunnel."), .command(.probe(generation: 2, s3))]
+                            + (degraded ? [.enforce(.audit, 4, .split, s3)] : []) + [.publication]
+                    ) {
+                        $0.health = h
+                        $0.applying = nil
+                        $0.auditDue = false
                     }
                 }
-                try run.localFailure(failure)
-                if failure < 5 { try #require(run.machine.localFailures?.count == failure && replies(run.output).isEmpty) }
             }
-            try #require(run.machine.restart == .managed && run.machine.phase == .tearingDown(.withdrawingDNS))
-            #expect(replies(run.output) == entryReplies)
-            try #require(run.machine.applying == nil)
-            try checkRetained(run.machine.pending)
-            #expect(run.output.filter { if case .publish = $0 { return true }; return false } == [.publish(entry)])
-            if retained {
-                var stopped = run
-                if let outstanding {
-                    try #require(stopped.machine.work == .retiredEnforcement && stopped.issued[.enforcement] == outstanding)
-                } else { try #require(stopped.machine.work == .withdraw && stopped.issued[.withdrawal] != nil) }
-                stopped.send(.signal(15))
-                #expect(stopped.machine.stop?.origin == .signal(15) && stopped.machine.restart == nil)
-                #expect(stopped.machine.pending == nil && stopped.machine.lastProjection?.pendingMode == nil && stopped.machine.lastView?.pendingMode == nil)
-                try #require(replies(stopped.output).isEmpty && stopped.networkCommands.isEmpty)
-                if let outstanding {
-                    try #require(stopped.machine.work == .retiredEnforcement)
-                    try #require(stopped.send(.enforced(transaction: outstanding, .cancelled)) == [.withdrawDNS])
-                } else { try #require(stopped.machine.work == .withdraw && stopped.issued[.withdrawal] != nil) }
-            }
-            let drain = run.output.filter { $0 == .cancelNetwork || $0 == .withdrawDNS }
-            if let outstanding {
-                try #require(drain == [.cancelNetwork] && run.output.last == .cancelNetwork && run.machine.work == .retiredEnforcement)
-                try #require(run.send(.enforced(transaction: outstanding, .cancelled)) == [.withdrawDNS])
-                #expect(run.machine.health == MachineRun.health && run.machine.lastProjection?.health == MachineRun.health)
-            } else { try #require(drain == [.withdrawDNS] && run.output.last == .withdrawDNS && run.machine.work == .withdraw) }
-            try run.stopWorkerAfterWithdrawal(1)
-            try #require(run.send(.tunnel(instance: 1, .stopped)) == [.cancel(.workerStop), .restore])
-            var failedRestore = run
-            failedRestore.send(.restored("restore failed"))
-            #expect(replies(failedRestore.output).isEmpty && failedRestore.output.last == .exit(1))
-            try #require(run.send(.restored(nil)) == [.retire(keepEmpty: true)])
-            var failedRetirement = run
-            failedRetirement.send(.retired("retire failed"))
-            #expect(replies(failedRetirement.output).isEmpty && failedRetirement.output.last == .exit(1))
-
-            let handshake = projection(.connecting, nil, .reconnecting, health: nil, detail: queued)
-            let resumed = run.send(.retired(nil))
-            try #require(handoffEffects(resumed) == [.startTunnel(instance: 2, serverOverride: nil), .publish(handshake),
-                                                     .ui(.status(view(.connecting, nil, .reconnecting)))])
-            try #require(run.machine.phase == .connecting(.handshake) && run.machine.connectedAt == connectedAt)
-            let snapshot = MachineRun.newer
-            let configuring = projection(.connecting, snapshot, .reconnecting, health: nil, detail: queued)
-            let native = run.send(.tunnel(instance: 2, .connected(snapshot)))
-            let id = try run.issuedEnforcement(for: .split, on: snapshot)
-            try #require(handoffEffects(native) == [.publish(configuring), .ui(.status(view(.connecting, snapshot, .reconnecting))),
-                                                    .enforce(transaction: id, .split, snapshot, signInPending: false)])
-            try #require(run.machine.phase == .connecting(.configuring) && run.machine.tunnel == snapshot && run.machine.work == .enforce(.configuration))
-            let health = MachineRun.inputs(for: snapshot)
-            let connected = projection(.connected, snapshot, .stabilizing, health: health)
-            var expectedCommit: [SessionCommand] = [.publish(connected), .ui(.status(view(.connected, snapshot, .stabilizing)))]
-            if retained { expectedCommit.append(.enforce(transaction: id + 1, .full, snapshot, signInPending: false)) }
-            let committed = run.send(.enforced(transaction: id, .ok(health)))
-            try #require(handoffEffects(committed) == expectedCommit)
-            try #require(run.machine.phase == .connected && run.machine.tunnel == snapshot && run.machine.health == health && run.machine.pending == nil)
-            try checkRetained(run.machine.applying)
         }
     }
 
     @Test func restartDuringRollback() throws {
-        let first = ClientID(raw: 1), second = ClientID(raw: 2)
-        let entryReplies: [SessionCommand] = [.control(first, .rolledBack("original"), close: true), .control(second, .alreadyConnecting(.split), close: true)]
-        let assigning = SessionCommand.log(.event(name: "ASSIGN_IP", isError: false, isFatal: false, phase: .disconnecting))
-        let results: [EnforceResult] = [.ok(MachineRun.retiredHealth), .migrated(MachineRun.retiredHealth, physicalIndex: 8, transportAffecting: true),
-                                        .tunnelMissing, .failed("x"), .settling("settling"), .cancelled]
-        let rollingBack = try switching(rollback: true)
-        var restart = rollingBack
-        try restart.managedRestart()
-        #expect(replies(restart.output) == entryReplies && restart.machine.restart == .managed)
-        #expect(restart.output.contains { if case .publish(let p?) = $0 { return p.phase == .disconnecting && p.detail == nil }; return false })
-        #expect(restart.output.last == .cancelNetwork && restart.output.filter { $0 == .cancelNetwork }.count == 1 && !restart.output.contains(.withdrawDNS))
-        #expect(restart.machine.applying == nil && restart.machine.rollback == nil && restart.machine.pending == nil)
-        var drained = restart
-        #expect(drained.drain(.tunnelMissing) == [.withdrawDNS])
-        #expect(drained.tunnel(MachineRun.assignIP) == [assigning] && drained.tunnel(.connected(MachineRun.newer)).isEmpty)
-        var persisted = restart
-        #expect(persisted.tunnel(.connected(Fixtures.tunnel)).isEmpty && persisted.drain(.tunnelMissing) == [.withdrawDNS])
-        #expect(restart.tunnel(MachineRun.assignIP) == [assigning] && restart.tunnel(.connected(MachineRun.newer)).isEmpty)
-        #expect(restart.machine.tunnel == Fixtures.tunnel)
+        var base = try SessionTrace()
+        try base.connect()
+        let countdown = base.now + .seconds(43_140), reports: [Element] = [.reply(1, .rolledBack("original")), .reply(2, .alreadyConnecting(.split))]
+        try base.startRollback(menu: false, reverse: true)
+        var restarted = base
+        try restarted.managedRestart(reports: reports)
+        var drained = restarted
+        try drained.row(.result(3, .tunnelMissing), [.command(.withdrawDNS)])
+        try drained.row(.native(1, SessionTrace.assignIP), [.nativeLog("ASSIGN_IP", .disconnecting)])
+        try drained.row(.native(1, .connected(s5)), [])
+        var persisted = restarted
+        try persisted.row(.native(1, .connected(s3)), [])
+        try persisted.row(.result(3, .tunnelMissing), [.command(.withdrawDNS)])
+        try restarted.row(.native(1, SessionTrace.assignIP), [.nativeLog("ASSIGN_IP", .disconnecting)])
+        try restarted.row(.native(1, .connected(s5)), [])
+        let results: [EnforceResult] = [
+            .ok(SessionTrace.health()), .migrated(SessionTrace.health(), physicalIndex: 8, transportAffecting: true), .tunnelMissing, .failed("x"),
+            .settling("settling"), .cancelled
+        ]
         for result in results {
-            var branch = restart
-            #expect(branch.drain(result) == [.withdrawDNS] && branch.machine.stop == nil)
-            try branch.retireWorker(keepingEmpty: true)
-            #expect(branch.output.contains(.startTunnel(instance: 2, serverOverride: nil)))
-            branch.tunnel(.connected(MachineRun.newer))
-            #expect(enforcements(branch.output) == [.enforce(transaction: 4, .split, MachineRun.newer, signInPending: false)])
-            let fresh = MachineRun.inputs(for: MachineRun.newer)
-            branch.enforce(.ok(fresh))
-            #expect(branch.machine.phase == .connected && branch.machine.mode == .split && branch.machine.lastProjection?.health == fresh)
+            var trace = restarted
+            try trace.row(.result(3, result), [.command(.withdrawDNS)])
+            try trace.handoff()
+            try trace.configuring(s5, id: 4)
+            try trace.recommit(4, snapshot: s5, countdown: countdown, probe: 2)
         }
-        var invalidated = rollingBack
-        invalidated.tunnel(MachineRun.assignIP)
-        #expect(invalidated.output.filter { $0 == .cancelNetwork }.count == 1)
-        var live = invalidated
-        #expect(live.drain(.tunnelMissing).isEmpty && live.machine.stop == nil)
-        invalidated.tunnel(.connected(MachineRun.newer))
-        #expect(!invalidated.output.contains(.cancelNetwork))
-        try invalidated.managedRestart()
-        #expect(replies(invalidated.output) == entryReplies && !invalidated.output.contains(.cancelNetwork))
-        #expect(invalidated.drain(.tunnelMissing) == [.withdrawDNS])
-
-        var failed = rollingBack
-        failed.enforce(.tunnelMissing)
-        let failure: Message = "Mode switch failed, and restoring split-tunnel mode also failed. Disconnecting to avoid inconsistent routing or DNS. Switch error: original. Restore error: \(SessionMachine.missingTunnel)"
-        #expect(replies(failed.output) == [.control(first, .failed(failure), close: true), .control(second, .stopping, close: true)])
-        #expect(failed.machine.stop?.origin == .failure(event: "MODE_SWITCH_FAILED"))
-        for n in 0..<5 {
-            if n > 0 { failed.elapse(5) }
-            #expect(failed.tunnel(.localTransportFailure).isEmpty)
+        var invalid = base
+        try invalid.assignRebuild(cancel: true)
+        var live = invalid
+        try live.row(.result(3, .tunnelMissing), [])
+        try invalid.row(.native(1, .connected(s5)), [.arm(.stable, after: 60), .command(.cancel(.audit)), .publication, .status]) {
+            $0.tunnel = s5
+            $0.transportHealth = .stabilizing
+            $0.auditDue = true
         }
-        #expect(try !failed.retireWorker(keepingEmpty: false).contains(.startTunnel(instance: 2, serverOverride: nil)) && failed.output.last == .exit(1))
+        try invalid.managedRestart(reports: reports)
+        try invalid.row(.result(3, .tunnelMissing), [.command(.withdrawDNS)])
+        var failed = base
+        try failed.rollbackFailure(3, result: .tunnelMissing, original: "original", reason: SessionTrace.missingTunnel, waiter: 1, pendingWaiter: 2)
+        for n in 0..<5 { try failed.row(.native(1, .localTransportFailure), at: failed.now + (n == 0 ? .milliseconds(1) : .seconds(5)), []) }
+        try failed.cleanup(alert: failed.declared.pendingAlert, exit: 1)
     }
 
     @Test func stopBeforeRollbackDrains() throws {
-        let initial = try switching(rollback: true)
-        var direct = initial
-        direct.send(.signal(15))
-        let answers = replies(direct.output)
-        #expect(answers.count == 2 && [1, 2].allSatisfy { answers.contains(.control(ClientID(raw: $0), .stopping, close: true)) })
-        #expect(direct.output.contains { if case .publish(let p?) = $0 { return p.phase == .disconnecting && p.detail == nil }; return false })
-        #expect(direct.output.last == .cancelNetwork && direct.output.filter { $0 == .cancelNetwork }.count == 1 && !direct.output.contains(.withdrawDNS))
-        for result in MachineRun.obsoleteResults {
-            var branch = direct
-            #expect(branch.drain(result) == [.withdrawDNS])
+        var base = try SessionTrace()
+        try base.connect()
+        try base.startRollback(menu: false, reverse: true)
+        var direct = base
+        try direct.signal(replies: [.reply(2, .stopping), .reply(1, .stopping)])
+        for result in retiredResultCases() {
+            var trace = direct
+            try trace.row(.result(3, result), [.command(.withdrawDNS)])
         }
-        var restart = initial
-        try restart.managedRestart()
-        let stopClient = ClientID(raw: 3)
-        let watchdog: Message = "The cleanup watchdog stopped unexpectedly. Disconnecting to restore normal network settings."
-        for userStop in [false, true] {
-            var stopped = restart
-            stopped.send(userStop ? .control(stopClient, .stop) : .watchdogLost)
-            #expect(replies(stopped.output) == (userStop ? [.control(stopClient, .stopping, close: false)] : []))
-            #expect(!stopped.output.contains(.cancelNetwork) && !stopped.output.contains(.withdrawDNS))
-            if !userStop {
-                let cancel = try #require(stopped.output.firstIndex(of: .cancel(.outage)))
-                let publish = try #require(stopped.output.firstIndex { if case .publish(let p?) = $0 { return p.detail == watchdog }; return false })
-                #expect(cancel < publish && !stopped.output.contains { if case .ui(.status) = $0 { return true }; return false })
+        try base.managedRestart(reports: [.reply(1, .rolledBack("original")), .reply(2, .alreadyConnecting(.split))])
+        for user in [false, true] {
+            var stopped = base
+            let reason = SessionTrace.watchdog, alert = user ? nil : Alert(style: .critical, message: reason)
+            let input = user ? SessionEvent.control(.init(raw: 3), .stop) : .watchdogLost
+            let reports: [Element] =
+                user
+                ? [.command(.control(.init(raw: 3), .stopping, close: false)), .note("Stopping VPN: user request.", .disconnecting)]
+                : [.note("Stopping VPN: WATCHDOG_LOST.", .disconnecting), .note(reason, .disconnecting)]
+            try stopped.row(.event(input), reports + [.command(.cancel(.outage))] + (user ? [] : [.publication])) {
+                $0.stop = .init(origin: user ? .user : .failure(event: "WATCHDOG_LOST"), failure: user ? nil : reason)
+                $0.restart = nil
+                $0.detail = user ? nil : reason
+                $0.pendingAlert = alert
+                $0.stopWaiters = user ? [.init(raw: 3)] : []
             }
-            #expect(stopped.deliver(.enforced(transaction: 2, .cancelled)).isEmpty)
-            for result in [EnforceResult.cancelled, .ok(MachineRun.retiredHealth)] {
-                var branch = stopped
-                #expect(branch.drain(result) == [.withdrawDNS])
-                #expect(try !branch.retireWorker(keepingEmpty: false).contains { if case .startTunnel = $0 { return true }; return false })
-                let finish: [SessionCommand] = userStop
-                    ? [.control(stopClient, .stopped(recovery: nil), close: true), .finishInterface(nil), .retireWatchdog, .exit(0)]
-                    : [.finishInterface(Alert(style: .critical, message: watchdog)), .retireWatchdog, .exit(1)]
-                #expect(branch.output == finish)
+            try stopped.row(.stale(.enforced(transaction: 2, .cancelled)), [])
+            for result in [EnforceResult.cancelled, .ok(SessionTrace.health())] {
+                var trace = stopped
+                try trace.row(.result(3, result), [.command(.withdrawDNS)])
+                try trace.withdraw()
+                try trace.stopped()
+                try trace.restored(keep: false)
+                try trace.finish(alert: alert, exit: user ? 0 : 1, prefix: user ? [.reply(3, .stopped(recovery: nil))] : [])
             }
         }
     }
 
     @Test func restartRetiresAuditSwitchAndConfiguration() throws {
-        for applying in [false, true] {
-            var run = MachineRun()
-            try run.connect()
-            if applying { run.request(.full, 1) }
-            else { run.send(.networkChanged(.configuration)) }
-            try run.managedRestart()
-            let reply = SessionCommand.control(ClientID(raw: 1), .queuedUntilConnected(.full), close: true)
-            #expect(replies(run.output) == (applying ? [reply] : []))
-            #expect(run.output.filter { $0 == .cancelNetwork }.count == 1 && run.output.last == .cancelNetwork && !run.output.contains(.withdrawDNS))
-            for result in MachineRun.obsoleteResults {
-                var branch = run
-                #expect(branch.drain(result) == [.withdrawDNS] && branch.machine.mode == .split && branch.machine.stop == nil)
+        for applying in [true, false] {
+            var base = try SessionTrace()
+            try base.connect()
+            if applying { try base.applying() } else { try base.audit(2) }
+            try base.managedRestart(
+                reports: applying ? [.reply(1, .queuedUntilConnected(.full))] : [], pending: applying ? .init(target: .full) : nil)
+            for result in retiredResultCases() {
+                var trace = base
+                try trace.row(.result(2, result), [.command(.withdrawDNS)])
             }
         }
-        var retry = MachineRun()
-        try retry.start()
-        retry.tunnel(.connected(Fixtures.tunnel))
-        try retry.auth()
-        #expect(retry.output.filter { $0 == .cancelNetwork }.count == 1)
-        retry.tunnel(.info("WEB_AUTH::" + url))
-        retry.send(.interface(.retrySignIn))
-        #expect(retry.machine.restart == .signInRetry && !retry.output.contains(.cancelNetwork) && !retry.output.contains(.withdrawDNS))
-        #expect(retry.drain(.failed("x")) == [.withdrawDNS] && retry.machine.stop == nil)
+        var trace = try SessionTrace()
+        try trace.start()
+        try trace.configuring()
+        try trace.auth(prefix: [.command(.cancelNetwork)]) { $0.tunnel = nil }
+        try trace.present(retry: true, frames: [.status])
+        try trace.retrySignIn()
+        try trace.row(.result(1, .failed("x")), [.command(.withdrawDNS)])
     }
-}
 
-extension TransportAndSignInTests {
     @Test func fullSwitchRetiresSplitProbes() throws {
         for confirming in [false, true] {
-            var run = MachineRun()
-            try run.connect()
-            if confirming { run.send(.probed(generation: 1, reachableHost: nil)) }
-            let stale = try #require(run.issued[.probe])
-            run.request(.full, 1)
-            #expect(run.deliver(.probed(generation: stale, reachableHost: nil)).isEmpty)
-            run.enforce(.ok(MachineRun.health))
-            run.send(.networkChanged(.configuration))
-            run.enforce(.ok(MachineRun.health))
-            #expect(run.deliver(.probed(generation: stale, reachableHost: nil)).isEmpty)
-            #expect(run.machine.transportHealth == nil && run.machine.timers[.outage] == nil && run.machine.timers[.probeRetry] == nil)
-            run.elapse(600)
-            run.request(.split, 2)
-            #expect(run.output.contains(.enforce(transaction: 4, .split, Fixtures.tunnel, signInPending: false)))
+            var trace = try SessionTrace()
+            try trace.connect()
+            if confirming { try trace.probeMiss(1, next: 2) }
+            let gen: UInt64 = confirming ? 2 : 1
+            try trace.applying()
+            try trace.row(.event(.probed(generation: gen, reachableHost: nil)), [])
+            try trace.switchOK(2, target: .full, replies: [.reply(1, .applied(.full))])
+            try trace.audit(3, mode: .full)
+            try trace.audited(3)
+            try trace.row(.stale(.probed(generation: gen, reachableHost: nil)), [])
+            try trace.row(.request(.split, 2), at: trace.now + .seconds(600), [.enforce(.applying, 4, .split, s3), .publication, .status]) {
+                $0.applying = .init(target: .split, waiters: [.init(raw: 2)])
+                $0.pendingMode = .split
+            }
         }
-        var independent = MachineRun()
-        try independent.connect()
-        independent.request(.full, 1)
-        independent.tunnel(MachineRun.reconnecting)
-        let outage = try #require(independent.issued[.timer(.outage)])
-        independent.enforce(.ok(MachineRun.health))
-        independent.enforce(.ok(MachineRun.health))
-        #expect(independent.machine.transportHealth == .reconnecting && independent.machine.timers[.outage] == outage)
-        independent.elapse(600)
-        #expect(try independent.fire(.outage).contains(.withdrawDNS))
-    }
-
-    @Test func probeThrottleAcrossRestart() throws {
-        let alert = SessionCommand.emit(.error, "CWRU data-path check failed for both fixed CWRU DNS endpoints. Reconnect after the network stabilizes.")
-        var run = MachineRun()
-        func confirm(_ run: inout MachineRun, expectingAlert: Bool) throws -> UInt64 {
-            let first = try #require(run.issued[.probe])
-            try #require(run.send(.probed(generation: first, reachableHost: nil)) == [.probe(generation: first + 1, Fixtures.tunnel)])
-            let second = try #require(run.issued[.probe])
-            run.elapse(1)
-            let retryAt = run.now + .seconds(30)
-            let batch = run.send(.probed(generation: second, reachableHost: nil))
-            let token = try #require(run.issued[.timer(.probeRetry)])
-            let reports = batch.filter { switch $0 { case .arm(.probeRetry, _, _), .emit(.error, _), .probe: true; default: false } }
-            let expected = [SessionCommand.arm(.probeRetry, token: token, retryAt)] + (expectingAlert ? [alert] : [])
-            try #require(reports == expected && run.machine.transportHealth == .hostPathDegraded && !run.machine.probeOutstanding)
-            return second
-        }
-        try run.connect()
-        let old = try confirm(&run, expectingAlert: true)
-        let retry = try #require(run.issued[.timer(.probeRetry)])
-        try run.managedRestart()
-        #expect(run.output.filter { $0 == .cancel(.probeRetry) }.count == 1 && run.deliver(.timer(.probeRetry, token: retry)).isEmpty)
-        try run.retireWorker(keepingEmpty: true)
-        run.tunnel(.connected(Fixtures.tunnel))
-        run.enforce(.ok(MachineRun.health))
-        #expect(run.deliver(.probed(generation: old, reachableHost: nil)).isEmpty)
-        _ = try confirm(&run, expectingAlert: false)
-        run.elapse(280)
-        try run.fire(.probeRetry)
-        _ = try confirm(&run, expectingAlert: true)
+        var trace = try SessionTrace()
+        try trace.connect()
+        try trace.applying()
+        try trace.reconnect(nil)
+        try trace.switchOK(2, target: .full, replies: [.reply(1, .applied(.full))], next: [.enforce(.audit, 3, .full, s3)]) { $0.auditDue = false }
+        try trace.audited(3)
+        try trace.failure(.timer(.outage), event: "TRANSPORT_OUTAGE", reason: SessionTrace.outage, phase: .connected, alert: true)
     }
 
     @Test func deferralSurvivesAuditAndProbe() throws {
-        var run = MachineRun()
-        try run.connect()
-        run.tunnel(MachineRun.reconnecting)
-        run.request(.full, 1)
-        run.enforce(.ok(MachineRun.health))
-        let reason = try #require(run.machine.pending?.deferral)
-        #expect(run.machine.lastProjection?.pendingDetail == reason)
-        run.send(.networkChanged(.configuration))
-        run.tunnel(.endpoint(request: 3, address: "192.0.2.9"))
-        run.enforce(.migrated(MachineRun.health, physicalIndex: 8, transportAffecting: false))
-        #expect(run.output.contains(.protectTransport(request: 3, address: "192.0.2.9")))
-        var emitted = run.output
-        let probe = try #require(run.issued[.probe])
-        emitted += run.send(.probed(generation: probe, reachableHost: "192.0.2.8"))
-        emitted += run.send(.transportProtected(request: 3, ready))
-        for command in emitted {
-            switch command {
-            case .publish(let projection?): #expect(projection.pendingMode == .full && projection.pendingDetail == reason)
-            case .ui(.status(let view)): #expect(view.pendingMode == .full)
-            case .enforce: Issue.record("Dispatched a deferred request during reconnect")
-            default: break
-            }
-        }
-        #expect(run.machine.pending?.deferral == reason && run.machine.lastProjection?.pendingDetail == reason)
-        run.tunnel(.connected(Fixtures.tunnel))
-        #expect(run.output.filter { if case .enforce(_, .full, _, _) = $0 { return true }; return false }.count == 1)
-        #expect(run.machine.pending == nil && run.machine.applying?.target == .full)
+        var trace = try SessionTrace()
+        try trace.connect()
+        try trace.reconnectAndDefer(2, client: 1)
+        try trace.audit(3)
+        try trace.protect(3, address: address, queued: true)
+        let h = SessionTrace.health()
+        try trace.row(
+            .result(3, .migrated(h, physicalIndex: 8, transportAffecting: false)),
+            [
+                .command(.setTransportInterface(8)), .arm(.audit, after: 60),
+                .command(.protectTransport(request: 3, address: address)), .publication
+            ]
+        ) { $0.health = h }
+        try trace.row(.event(.probed(generation: 1, reachableHost: "192.0.2.8")), [])
+        try trace.protectedReady(3)
+        try trace.dispatchDeferred(4)
     }
 }
 
 extension TransportAndSignInTests {
-    private func switching(rollback: Bool) throws -> MachineRun {
-        var run = MachineRun()
-        try run.connect()
-        let full = run.request(.full, 1)
-        let id = try run.issuedEnforcement(for: .full, on: Fixtures.tunnel)
-        try #require(replies(full).isEmpty && run.machine.applying?.waiters == [ClientID(raw: 1)])
-        if rollback {
-            let reverse = run.request(.split, 2)
-            try #require(enforcements(reverse).isEmpty && replies(reverse).isEmpty && run.machine.pending?.waiters == [ClientID(raw: 2)])
-            run.send(.enforced(transaction: id, .failed("original")))
-            _ = try run.issuedEnforcement(for: .split, on: Fixtures.tunnel)
-            try #require(replies(run.output).isEmpty && run.machine.rollback == "original" && run.machine.work == .enforce(.rollback))
-        }
-        return run
-    }
-
     @Test func switchOnReplacementSnapshot() throws {
-        let first = ClientID(raw: 1), second = ClientID(raw: 2)
         for rollback in [false, true] {
-            let run = try switching(rollback: rollback)
-            let target: AppTunnelMode = rollback ? .split : .full
-            let next = try #require(run.issued[.enforcement]) + 1
-            for snapshot in [Fixtures.tunnel, MachineRun.newer] {
-                var replaced = run
-                replaced.tunnel(.connected(snapshot))
-                #expect(replaced.output.filter { $0 == .cancelNetwork }.count == 1 && replies(replaced.output).isEmpty)
-                let fresh = MachineRun.inputs(for: snapshot)
-                let reissue = SessionCommand.enforce(transaction: next, target, snapshot, signInPending: false)
-                let migration = EnforceResult.migrated(MachineRun.retiredHealth, physicalIndex: 8, transportAffecting: true)
-                for result in MachineRun.obsoleteResults + [migration] {
-                    var branch = replaced
-                    branch.drain(result)
-                    var expected: [SessionCommand] = []
-                    if case .migrated(_, let index, let affecting) = result {
-                        expected.append(.setTransportInterface(index))
-                        if affecting { expected.append(.reconnectTunnel(instance: 1)) }
+            var base = try SessionTrace()
+            try base.connect()
+            if rollback { try base.startRollback(menu: false, reverse: true) } else { try base.applying() }
+            let id: UInt64 = rollback ? 3 : 2, target: AppTunnelMode = rollback ? .split : .full
+            let purpose: SessionMachine.Enforcement = rollback ? .rollback : .applying
+            for snapshot in [s3, s5] {
+                var replaced = base
+                try replaced.replaceDuringSwitch(snapshot, frames: snapshot == s3 ? [] : [.publication, .status])
+                let migration = EnforceResult.migrated(SessionTrace.health(), physicalIndex: 8, transportAffecting: true)
+                for result in retiredResultCases() + [migration] {
+                    var trace = replaced
+                    var prefix = migrationBinding(result)
+                    if case .migrated(_, _, true) = result { prefix.append(.command(.reconnectTunnel(instance: 1))) }
+                    try trace.row(.result(id, result), prefix + [.enforce(purpose, id + 1, target, snapshot)])
+                    let next: [Element] = [.enforce(.audit, id + 2, target, snapshot)]
+                    if rollback {
+                        try trace.rollbackOK(
+                            id + 1, reason: "original", snapshot: snapshot,
+                            reports: [.reply(1, .rolledBack("original")), .reply(2, .applied(.split))], next: next
+                        ) {
+                            $0.pending = nil
+                            $0.auditDue = false
+                        }
+                    } else {
+                        try trace.switchOK(id + 1, target: .full, snapshot: snapshot, replies: [.reply(1, .applied(.full))], next: next) {
+                            $0.auditDue = false
+                        }
                     }
-                    expected.append(reissue)
-                    #expect(branch.output == expected && branch.machine.stop == nil && branch.machine.mode == .split)
-                    #expect(branch.machine.health == MachineRun.health && branch.machine.lastProjection?.health == MachineRun.health)
-                    #expect(branch.machine.applying?.waiters == [first] && branch.machine.pending?.waiters == (rollback ? [second] : nil))
-                    #expect(branch.machine.rollback == (rollback ? "original" : nil))
-                    branch.enforce(.ok(fresh))
-                    let answered: [SessionCommand] = rollback
-                        ? [.control(first, .rolledBack("original"), close: true), .control(second, .applied(.split), close: true)]
-                        : [.control(first, .applied(.full), close: true)]
-                    #expect(replies(branch.output) == answered && branch.machine.applying == nil && branch.machine.pending == nil)
-                    #expect(branch.machine.lastProjection?.health == fresh && branch.machine.lastProjection?.mode == target)
-                    #expect(enforcements(branch.output) == [.enforce(transaction: next + 1, target, snapshot, signInPending: false)])
                 }
             }
-            var failed = run
-            failed.tunnel(.connected(MachineRun.newer))
-            failed.drain(.ok(MachineRun.retiredHealth))
-            failed.enforce(.failed("new"))
+            var failed = base
+            try failed.replaceDuringSwitch(s5, frames: [.publication, .status])
+            try failed.row(.result(id, .ok(SessionTrace.health())), [.enforce(purpose, id + 1, target, s5)])
             if rollback {
-                let message: Message = "Mode switch failed, and restoring split-tunnel mode also failed. Disconnecting to avoid inconsistent routing or DNS. Switch error: original. Restore error: new"
-                #expect(replies(failed.output) == [.control(first, .failed(message), close: true), .control(second, .stopping, close: true)])
-                #expect(failed.machine.stop?.failure == message)
+                try failed.rollbackFailure(id + 1, result: .failed("new"), original: "original", reason: "new", waiter: 1, pendingWaiter: 2)
             } else {
-                #expect(enforcements(failed.output) == [.enforce(transaction: 4, .split, MachineRun.newer, signInPending: false)])
-                failed.enforce(.ok(MachineRun.inputs(for: MachineRun.newer)))
-                #expect(replies(failed.output) == [.control(first, .rolledBack("new"), close: true)])
+                try failed.rollingBack(id + 1, reason: "new", snapshot: s5)
+                try failed.rollbackOK(
+                    id + 2, reason: "new", snapshot: s5, reports: [.reply(1, .rolledBack("new"))],
+                    next: [.enforce(.audit, id + 3, .split, s5)]
+                ) { $0.auditDue = false }
             }
             for replaceFirst in [true, false] {
-                var rebuild = run
-                rebuild.tunnel(MachineRun.assignIP)
-                #expect(rebuild.output.filter { $0 == .cancelNetwork }.count == 1)
+                var trace = base
+                try trace.assignRebuild(cancel: true)
+                let result: EnforceResult = rollback ? .tunnelMissing : .ok(SessionTrace.health())
                 if replaceFirst {
-                    rebuild.tunnel(.connected(MachineRun.newer))
-                    #expect(enforcements(rebuild.output).isEmpty && !rebuild.output.contains(.cancelNetwork))
+                    try trace.row(.native(1, .connected(s5)), [.arm(.stable, after: 60), .command(.cancel(.audit)), .publication, .status]) {
+                        $0.tunnel = s5
+                        $0.transportHealth = .stabilizing
+                        $0.auditDue = true
+                    }
+                    try trace.row(.result(id, result), [.enforce(purpose, id + 1, target, s5)])
+                } else {
+                    try trace.row(.result(id, result), [])
+                    try trace.stabilize(s5, id: id + 1, purpose: purpose, target: target)
                 }
-                rebuild.drain(rollback ? .tunnelMissing : .ok(MachineRun.retiredHealth))
-                if !replaceFirst {
-                    #expect(rebuild.output.isEmpty && rebuild.machine.stop == nil)
-                    rebuild.tunnel(.connected(MachineRun.newer))
-                }
-                #expect(enforcements(rebuild.output) == [.enforce(transaction: next, target, MachineRun.newer, signInPending: false)])
-                #expect(replies(rebuild.output).isEmpty && rebuild.machine.stop == nil)
                 if !rollback {
-                    rebuild.enforce(.ok(MachineRun.inputs(for: MachineRun.newer)))
-                    #expect(rebuild.machine.work == .enforce(.audit))
-                    #expect(rebuild.machine.lastProjection?.detail == nil && rebuild.machine.lastProjection?.transportHealth == .stabilizing)
+                    try trace.switchOK(
+                        id + 1, target: .full, snapshot: s5, replies: [.reply(1, .applied(.full))],
+                        next: [.enforce(.audit, id + 2, .full, s5)]
+                    ) { $0.auditDue = false }
                 }
             }
         }
     }
 
     @Test func obsoleteSwitchBeforeProtectionOrTeardown() throws {
-        let first = ClientID(raw: 1), second = ClientID(raw: 2)
         for rollback in [false, true] {
-            var run = try switching(rollback: rollback)
-            let next = try #require(run.issued[.enforcement]) + 1
-            run.tunnel(.connected(MachineRun.newer))
-            var stopped = run
-            stopped.send(.signal(15))
-            #expect(!stopped.output.contains(.cancelNetwork) && stopped.output.contains(.control(first, .stopping, close: true)))
-            #expect(stopped.drain(.cancelled) == [.withdrawDNS])
-
-            let protect = SessionCommand.protectTransport(request: 7, address: "192.0.2.7")
-            run.tunnel(.endpoint(request: 7, address: "192.0.2.7"))
-            #expect(run.drain(.ok(MachineRun.retiredHealth)) == [.enforce(transaction: next, rollback ? .split : .full, MachineRun.newer, signInPending: false)])
-            run.enforce(.ok(MachineRun.inputs(for: MachineRun.newer)))
-            let applied = try #require(run.output.firstIndex(of: .control(rollback ? second : first, .applied(rollback ? .split : .full), close: true)))
-            let protection = try #require(run.output.firstIndex(of: protect))
-            #expect(applied < protection)
+            var trace = try SessionTrace()
+            try trace.connect()
+            if rollback { try trace.startRollback(menu: false, reverse: true) } else { try trace.applying() }
+            let id: UInt64 = rollback ? 3 : 2
+            try trace.replaceDuringSwitch(s5, frames: [.publication, .status])
+            var stopped = trace
+            try stopped.signal(replies: (rollback ? [.reply(2, .stopping)] : []) + [.reply(1, .stopping)])
+            try stopped.row(.result(id, .cancelled), [.command(.withdrawDNS)])
+            try trace.protect(7, address: "192.0.2.7", queued: true)
+            try trace.row(.result(id, .ok(SessionTrace.health())), [.enforce(rollback ? .rollback : .applying, id + 1, rollback ? .split : .full, s5)])
+            let protect: [Element] = [.command(.protectTransport(request: 7, address: "192.0.2.7"))]
+            if rollback {
+                try trace.rollbackOK(
+                    id + 1, reason: "original", snapshot: s5, reports: [.reply(1, .rolledBack("original")), .reply(2, .applied(.split))],
+                    next: protect
+                ) { $0.pending = nil }
+            } else {
+                try trace.switchOK(id + 1, target: .full, snapshot: s5, replies: [.reply(1, .applied(.full))], next: protect)
+            }
         }
-        for owed in [false, true] {
-            var run = try switching(rollback: true)
-            run.tunnel(owed ? MachineRun.assignIP : .connected(MachineRun.newer))
-            if owed { #expect(run.drain(.tunnelMissing).isEmpty) }
-            try run.managedRestart()
-            #expect(replies(run.output) == [.control(first, .rolledBack("original"), close: true), .control(second, .alreadyConnecting(.split), close: true)])
-            #expect(run.machine.applying == nil && run.machine.rollback == nil && run.machine.pending == nil)
-            #expect(!run.output.contains(.cancelNetwork) && run.output.contains(.withdrawDNS) == owed)
-            if !owed { #expect(run.drain(.cancelled) == [.withdrawDNS]) }
+        for owed in [true, false] {
+            var trace = try SessionTrace()
+            try trace.connect()
+            try trace.startRollback(menu: false, reverse: true)
+            if owed {
+                try trace.assignRebuild(cancel: true)
+                try trace.row(.result(3, .tunnelMissing), [])
+            } else {
+                try trace.replaceDuringSwitch(s5, frames: [.publication, .status])
+            }
+            try trace.managedRestart(alreadyRecovering: owed, reports: [.reply(1, .rolledBack("original")), .reply(2, .alreadyConnecting(.split))])
+            if !owed { try trace.row(.result(3, .cancelled), [.command(.withdrawDNS)]) }
         }
     }
 
     @Test func repeatedCurrentMode() throws {
-        let first = ClientID(raw: 1), second = ClientID(raw: 2)
-        let reason: Message = "The switch to split-tunnel mode is queued because the VPN connection is recovering. It will apply automatically."
+        let why: Message = "The switch to split-tunnel mode is queued because the VPN connection is recovering. It will apply automatically."
         for result in [EnforceResult.settling("x"), .tunnelMissing] {
-            var run = try switching(rollback: false)
-            run.request(.split, 2)
-            run.tunnel(MachineRun.reconnecting)
-            run.enforce(result)
-            #expect(replies(run.output) == [.control(first, .superseded, close: true), .control(second, .deferred(reason), close: true)])
-            #expect(run.machine.pending?.target == .split && run.machine.pending?.deferral == reason)
-            let audit = SessionCommand.enforce(transaction: 3, .split, Fixtures.tunnel, signInPending: false)
-            #expect(enforcements(run.output) == [audit])
-            run.enforce(.ok(MachineRun.health))
+            var trace = try SessionTrace()
+            try trace.connect()
+            try trace.applying()
+            try trace.queue(.split, client: 2, shown: nil)
+            try trace.reconnect(nil)
+            try trace.deferReverse(result)
+            try trace.audited(3, probe: 2)
             for id: UInt64 in [3, 4] {
-                #expect(run.request(.split, id) == [.log(.note("Deferred mode switch to split-tunnel because the VPN connection is recovering.", phase: .connected)),
-                                                   .control(ClientID(raw: id), .deferred(reason), close: true)])
-                #expect(run.machine.pending?.target == .split && run.machine.pending?.deferral == reason && run.machine.pending?.waiters == [])
+                try trace.row(
+                    .request(.split, id),
+                    [.note("Deferred mode switch to split-tunnel because the VPN connection is recovering."), .reply(id, .deferred(why))])
             }
-            run.tunnel(.connected(MachineRun.newer))
-            #expect(enforcements(run.output) == [.enforce(transaction: 4, .split, MachineRun.newer, signInPending: false)])
-            run.enforce(.ok(MachineRun.inputs(for: MachineRun.newer)))
-            #expect(replies(run.output).isEmpty && run.machine.applying == nil && run.machine.pending == nil)
+            try trace.stabilize(s5, id: 4, purpose: .applying) {
+                $0.applying = .init(target: .split)
+                $0.pending = nil
+            }
+            let h = SessionTrace.health(for: s5)
+            try trace.row(
+                .result(4, .ok(h)),
+                [.note("Mode switched to split-tunnel."), .command(.probe(generation: 3, s5)), .enforce(.audit, 5, .split, s5), .publication]
+            ) {
+                $0.health = h
+                $0.applying = nil
+                $0.auditDue = false
+            }
         }
-        var joined = try switching(rollback: false)
-        joined.request(.split, 2)
-        joined.tunnel(.endpoint(request: 7, address: "192.0.2.7"))
-        joined.enforce(.settling("x"))
-        #expect(joined.request(.split, 3).isEmpty)
-        joined.send(.transportProtected(request: 7, ready))
-        #expect(enforcements(joined.output) == [.enforce(transaction: 3, .split, Fixtures.tunnel, signInPending: false)])
-        joined.enforce(.ok(MachineRun.health))
-        #expect(replies(joined.output) == [.control(second, .applied(.split), close: true), .control(ClientID(raw: 3), .applied(.split), close: true)])
-        joined.tunnel(MachineRun.reconnecting)
-        joined.request(.full, 1)
-        joined.enforce(.ok(MachineRun.health))
-        #expect(joined.machine.pending?.deferral != nil)
-        #expect(replies(joined.request(.split, 2)) == [.control(second, .pendingCancelled(current: .split, connected: true), close: true)])
-        #expect(joined.machine.pending == nil && joined.request(.split, 1) == [.control(first, .alreadyConnected(.split), close: true)])
+        var trace = try SessionTrace()
+        try trace.connect()
+        try trace.applying()
+        try trace.queue(.split, client: 2, shown: nil)
+        try trace.protect(7, address: "192.0.2.7", queued: true)
+        try trace.row(
+            .result(2, .settling("x")),
+            [.reply(1, .superseded), .arm(.audit, after: 3), .command(.protectTransport(request: 7, address: "192.0.2.7"))]
+        ) { $0.applying = nil }
+        try trace.row(.request(.split, 3), []) { $0.pending?.waiters.append(.init(raw: 3)) }
+        try trace.protectedReady(7, requestAddress: "192.0.2.7", next: [.enforce(.applying, 3, .split, s3)]) {
+            $0.applying = $0.pending
+            $0.pending = nil
+        }
+        let h = SessionTrace.health()
+        try trace.row(
+            .result(3, .ok(h)),
+            [
+                .reply(2, .applied(.split)), .reply(3, .applied(.split)), .note("Mode switched to split-tunnel."),
+                .command(.probe(generation: 2, s3)), .publication
+            ]
+        ) {
+            $0.applying = nil
+            $0.health = h
+        }
+        try trace.reconnectAndDefer(4, client: 1)
+        try trace.row(.request(.split, 2), [.reply(2, .pendingCancelled(current: .split, connected: true)), .publication, .status]) {
+            $0.pending = nil
+            $0.pendingDetail = nil
+            $0.pendingMode = nil
+        }
+        try trace.row(.request(.split, 1), [.reply(1, .alreadyConnected(.split))])
     }
 
     @Test func repeatWaitsForSettlingAudit() throws {
-        var run = try switching(rollback: false)
-        run.request(.split, 2)
-        run.enforce(.settling("x"))
-        run.enforce(.settling("y"))
-        run.elapse(3)
-        try run.fire(.audit)
-        run.enforce(.settling("z"))
-        run.elapse(3)
-        try run.fire(.audit)
-        #expect(run.machine.transportHealth == .networkSettling && run.machine.work == .enforce(.audit))
-        let client = ClientID(raw: 3)
-        #expect(run.request(.split, 3).isEmpty && run.machine.pending?.waiters == [client])
-        run.enforce(.ok(MachineRun.health))
-        #expect(enforcements(run.output) == [.enforce(transaction: 6, .split, Fixtures.tunnel, signInPending: false)] && replies(run.output).isEmpty)
-        #expect(replies(run.enforce(.ok(MachineRun.health))) == [.control(client, .applied(.split), close: true)])
+        var trace = try SessionTrace()
+        try trace.connect()
+        try trace.applying()
+        try trace.queue(.split, client: 2, shown: nil)
+        try trace.row(.result(2, .settling("x")), [.reply(1, .superseded), .arm(.audit, after: 3), .enforce(.applying, 3, .split, s3)]) {
+            $0.applying = $0.pending
+            $0.pending = nil
+        }
+        let why: Message = "The switch to split-tunnel mode is queued because the physical network is still settling. It will apply automatically."
+        try trace.row(
+            .result(3, .settling("y")),
+            [.note("Deferred mode switch to split-tunnel because the physical network is still settling."), .reply(2, .deferred(why))]
+        ) {
+            $0.applying = nil
+            $0.pending = .init(target: .split, deferral: why)
+        }
+        try trace.row(.timer(.audit), [.enforce(.audit, 4, .split, s3)])
+        try trace.row(.result(4, .settling("z")), [.arm(.outage, after: 600), .arm(.audit, after: 3), .publication, .status]) {
+            $0.transportHealth = .networkSettling
+        }
+        try trace.row(.timer(.audit), [.enforce(.audit, 5, .split, s3)])
+        try trace.queue(.split, client: 3, shown: nil, frames: [])
+        try trace.audited(5, probe: 2, prefix: [.arm(.stable, after: 60)], follow: [.enforce(.applying, 6, .split, s3)], status: true) {
+            $0.transportHealth = .stabilizing
+            $0.applying = $0.pending
+            $0.pending = nil
+        }
+        let h = SessionTrace.health()
+        try trace.row(
+            .result(6, .ok(h)),
+            [.reply(3, .applied(.split)), .note("Mode switched to split-tunnel."), .command(.probe(generation: 3, s3)), .publication]
+        ) {
+            $0.applying = nil
+            $0.health = h
+        }
     }
 
     @Test func reconsiderDeferralOnReplacementAndStableExpiry() throws {
-        var run = MachineRun(mode: .full)
-        try run.connect()
-        run.request(.split, 1)
-        run.enforce(.tunnelMissing)
-        #expect(run.machine.pending?.deferral?.text.contains("utun3") == true)
-        run.tunnel(.connected(MachineRun.newer))
-        #expect(enforcements(run.output) == [.enforce(transaction: 3, .split, MachineRun.newer, signInPending: false)])
-        #expect(run.machine.lastProjection?.pendingDetail == nil)
-        let fresh = MachineRun.inputs(for: MachineRun.newer)
-        run.enforce(.ok(fresh))
-        #expect(enforcements(run.output) == [.enforce(transaction: 4, .split, MachineRun.newer, signInPending: false)])
-
-        var stable = MachineRun(mode: .full)
+        var trace = try SessionTrace(mode: .full)
+        try trace.connect()
+        try trace.applying(.split)
+        try trace.deferredSwitch(2, target: .split, result: .tunnelMissing, reason: "tunnel interface utun3 is unavailable", client: 1)
+        try trace.row(.native(1, .connected(s5)), [.command(.cancel(.audit)), .enforce(.applying, 3, .split, s5), .publication, .status]) {
+            $0.tunnel = s5
+            $0.applying = .init(target: .split)
+            $0.pending = nil
+            $0.pendingDetail = nil
+            $0.auditDue = true
+        }
+        try trace.switchOK(3, target: .split, snapshot: s5, replies: [], probe: 1, next: [.enforce(.audit, 4, .split, s5)]) { $0.auditDue = false }
+        var stable = try SessionTrace(mode: .full)
         try stable.connect()
-        stable.tunnel(MachineRun.reconnecting)
-        stable.enforce(.ok(MachineRun.health))
-        stable.tunnel(.connected(Fixtures.tunnel))
-        stable.enforce(.ok(MachineRun.health))
-        stable.elapse(59)
-        stable.request(.split, 2)
-        stable.enforce(.settling("x"))
-        #expect(stable.machine.pending?.deferral != nil && stable.machine.work == nil)
-        stable.elapse(1)
-        try stable.fire(.stable)
-        #expect(enforcements(stable.output) == [.enforce(transaction: 5, .split, Fixtures.tunnel, signInPending: false)])
-        #expect(stable.machine.transportHealth == nil && stable.machine.lastProjection?.pendingDetail == nil)
+        try stable.reconnect()
+        try stable.audited(2)
+        try stable.stabilize(s3, id: 3, target: .full)
+        try stable.audited(3)
+        try stable.row(.request(.split, 2), at: stable.now + .seconds(59), [.enforce(.applying, 4, .split, s3), .publication, .status]) {
+            $0.applying = .init(target: .split, waiters: [.init(raw: 2)])
+            $0.pendingMode = .split
+        }
+        let why: Message = "The switch to split-tunnel mode is queued because the physical network is still settling. It will apply automatically."
+        try stable.row(
+            .result(4, .settling("x")),
+            [.note("Deferred mode switch to split-tunnel because the physical network is still settling."), .reply(2, .deferred(why)), .publication]
+        ) {
+            $0.applying = nil
+            $0.pending = .init(target: .split, deferral: why)
+            $0.pendingDetail = why
+        }
+        try stable.stable(next: [.enforce(.applying, 5, .split, s3)]) {
+            $0.applying = .init(target: .split)
+            $0.pending = nil
+            $0.pendingDetail = nil
+        }
     }
 
     @Test func publishAfterDegradedDispatch() throws {
-        for purpose in [SessionMachine.Enforcement.applying, .rollback, .audit] {
-            var run = MachineRun()
-            try run.connect()
-            if purpose == .audit { run.send(.networkChanged(.configuration)) }
-            else {
-                run.request(.full, 1)
-                if purpose == .rollback { run.enforce(.failed("original")) }
-            }
-            run.tunnel(MachineRun.reconnecting)
-            let target: AppTunnelMode = purpose == .applying ? .split : .full
-            run.request(target, 2)
-            var changed = MachineRun.health
-            changed.transportAddresses = ["192.0.2.88"]
-            run.enforce(.ok(changed))
-            let reason: Message = "The switch to \(target.modeDescription) mode is queued because the VPN connection is recovering. It will apply automatically."
-            #expect(run.machine.projection.pendingMode == target && run.machine.projection.pendingDetail == reason)
-            #expect(run.machine.view.pendingMode == target)
-            let displays = run.output.filter { switch $0 { case .publish, .ui(.status): true; default: false } }
-            #expect(displays == (purpose == .applying ? [.publish(run.machine.projection), .ui(.status(run.machine.view))] : [.publish(run.machine.projection)]))
-        }
-    }
-}
-
-extension TransportAndSignInTests {
-    @Test func signInDuringConfiguration() throws {
-        let shown = SessionCommand.ui(.authenticate(url: try #require(URL(string: url + "?embedded=true")), ephemeral: false, generation: 1))
-        var run = MachineRun()
-        try run.start()
-        run.tunnel(.connected(Fixtures.tunnel))
-        #expect(enforcements(run.output) == [.enforce(transaction: 1, .split, Fixtures.tunnel, signInPending: false)])
-        run.tunnel(.info("WEB_AUTH::" + url))
-        #expect(run.output.contains(shown) && !run.output.contains(.launch(.authenticationPending)))
-        #expect(run.machine.phase == .connecting(.configuring) && run.machine.timers[.signIn] == nil && run.machine.timers[.connecting] == nil)
-        var invalidated = run
-        invalidated.tunnel(MachineRun.assignIP)
-        let connecting = try #require(invalidated.issued[.timer(.connecting)])
-        #expect(invalidated.output.contains(.ui(.closeAuthentication)) && invalidated.output.contains(.arm(.connecting, token: connecting, invalidated.now + .seconds(60))))
-        #expect(invalidated.deliver(.interface(.signInCancelled(generation: 1))).isEmpty)
-        var reconnect = run
-        reconnect.tunnel(MachineRun.reconnecting)
-        #expect(reconnect.machine.presenting && !reconnect.output.contains(.ui(.closeAuthentication)))
-        try reconnect.fire(.connecting)
-        #expect(reconnect.machine.stop?.origin == .failure(event: "CONNECT_TIMEOUT"))
-        var failed = run
-        failed.enforce(.failed("x"))
-        #expect(failed.machine.stop?.origin == .failure(event: "CONFIGURATION_FAILED") && failed.output.contains(.ui(.closeAuthentication)))
-
-        var committed = run
-        committed.enforce(.ok(MachineRun.health))
-        #expect(committed.output.contains(.launch(.outcome(.connected))) && !committed.output.contains(.ui(.closeAuthentication)) && committed.machine.presenting)
-        #expect(enforcements(committed.send(.networkChanged(.configuration))) == [.enforce(transaction: 2, .split, Fixtures.tunnel, signInPending: true)])
-        var closed = committed
-        #expect(closed.tunnel(.connected(Fixtures.tunnel)).contains(.ui(.closeAuthentication)))
-        var cancelled = committed
-        cancelled.send(.interface(.signInCancelled(generation: 1)))
-        #expect(cancelled.machine.stop?.failure == "Sign-in was cancelled.")
-        for connected in [false, true] {
-            var auth = connected ? committed : run
-            try auth.auth("timeout 60", seconds: 60)
-            let deadline = try #require(auth.issued[.timer(.signIn)])
-            #expect(auth.machine.phase == (connected ? .connected : .connecting(.authPending)) && auth.machine.presenting)
-            #expect(auth.output.contains(.arm(.signIn, token: deadline, auth.now + .seconds(60))))
-        }
-    }
-
-    @Test func signInLookupAcrossCommit() throws {
-        let config = try AppConfig(data: Data(#"{"dnsBootstrapServers":["1.1.1.1"]}"#.utf8))
-        var run = MachineRun(config: config)
-        try run.start()
-        run.send(.gatewayResolved(attempt: 1, sinkholed: false, address: nil))
-        run.tunnel(.connected(Fixtures.tunnel))
-        run.tunnel(.info("WEB_AUTH::" + url))
-        #expect(run.output.contains(.checkSignInDNS(generation: 1, host: "cwru.openvpn.com")))
-        let check = SessionEvent.signInDNSChecked(generation: 1, sinkholed: true)
-        let shown = SessionCommand.ui(.authenticate(url: try #require(URL(string: url + "?embedded=true")), ephemeral: false, generation: 1))
-        var early = run
-        early.send(check)
-        #expect(early.output.contains(shown) && !early.output.contains(.installBootstrap(generation: 1)))
-        run.enforce(.ok(MachineRun.health))
-        #expect(run.output.contains(.launch(.outcome(.connected))) && !run.output.contains {
-            switch $0 { case .ui(.authenticate), .ui(.closeAuthentication): true; default: false }
-        })
-        #expect(run.send(check) == [.installBootstrap(generation: 1)])
-        #expect(run.send(.bootstrapInstalled(generation: 1, error: nil)).contains(shown))
-    }
-}
-
-private struct SwitchTrace {
-    static let deferred: Message = "The switch to full-tunnel mode is queued because the VPN connection is recovering. It will apply automatically."
-    static let deferredNote: Message = "Deferred mode switch to full-tunnel because the VPN connection is recovering."
-    static let watchdog: Message = "The cleanup watchdog stopped unexpectedly. Disconnecting to restore normal network settings."
-    static let failedRestore: Message = "Mode switch failed, and restoring split-tunnel mode also failed. Disconnecting to avoid inconsistent routing or DNS. Switch error: original. Restore error: new"
-    static let menu = SessionEvent.interface(.selectMode(.full))
-    static let fresh = MachineRun.inputs(for: MachineRun.newer)
-
-    var run: MachineRun
-    let start: Date, connectedAt: Date
-    private var projection: StatusProjection?, view: StatusView?
-
-    init(foreground: Bool = false) throws {
-        run = MachineRun(foreground: foreground)
-        start = run.wall
-        connectedAt = try run.connect()
-        check()
-    }
-
-    static func reply(_ id: UInt64, _ reply: ControlReply) -> SessionCommand {
-        .control(ClientID(raw: id), reply, close: true)
-    }
-
-    mutating func check(phase: SessionPhase = .connected, mode: AppTunnelMode = .split, pending: AppTunnelMode? = nil,
-                        pendingDetail: Message? = nil, transport: TransportHealth? = nil, gateway: String? = Fixtures.tunnel.serverHost,
-                        health: HealthInputs = MachineRun.health, detail: Message? = nil, cleared: Bool = false,
-                        notes: [Message] = [], warnings: [Message] = [], replies: [SessionCommand] = []) {
-        let next: StatusProjection? = cleared ? nil : StatusProjection(
-            session: run.session, controller: MachineRun.stamp, phase: phase, mode: mode, pendingMode: pending, pendingDetail: pendingDetail,
-            transportHealth: transport, startedAt: start, connectedAt: connectedAt, gatewayHost: gateway, configFilePath: "/café",
-            profilePath: "/profile", detail: detail, health: health)
-        let helper = StatusView(phase: phase, mode: mode, pendingMode: pending, transportHealth: transport, connectedAt: connectedAt,
-                                gatewayHost: gateway, canRetrySignIn: false)
-        let frames = run.output.filter { switch $0 { case .publish, .ui(.status): true; default: false } }
-        var expected: [SessionCommand] = []
-        if next != projection { expected.append(.publish(next)) }
-        if helper != view { expected.append(.ui(.status(helper))) }
-        #expect(frames == expected)
-        #expect(run.machine.lastProjection == next && run.machine.lastView == helper)
-        projection = next
-        view = helper
-        let logged = run.output.filter { if case .log(.note) = $0 { return true }; return false }
-        let alerts = run.output.filter { if case .ui(.alert) = $0 { return true }; return false }
-        let controls = run.output.filter { if case .control = $0 { return true }; return false }
-        let expectedNotes: [SessionCommand] = notes.map { .log(.note($0, phase: .connected)) }
-        #expect(logged == expectedNotes)
-        if expectedNotes.count == 2, let stop = run.output.firstIndex(of: expectedNotes[0]) {
-            #expect(run.output[stop...].starts(with: expectedNotes))
-        }
-        #expect(alerts == warnings.map { .ui(.alert(Alert(style: .warning, message: $0))) })
-        #expect(controls == replies)
-    }
-
-    mutating func startRollback(menu: Bool) throws {
-        if menu { run.send(Self.menu) } else { run.request(.full, 1) }
-        check(pending: .full)
-        let applying = try run.issuedEnforcement(for: .full, on: Fixtures.tunnel)
-        run.send(.enforced(transaction: applying, .failed("original")))
-        check(notes: ["Mode switch failed: original"])
-        _ = try run.issuedEnforcement(for: .split, on: Fixtures.tunnel)
-    }
-
-    mutating func reconnectAndDefer(menu: Bool, detail: Message?, transaction: UInt64) throws {
-        run.tunnel(MachineRun.reconnecting)
-        check(transport: .reconnecting, detail: detail)
-        let audit = try run.issuedEnforcement(for: .split, on: Fixtures.tunnel)
-        try #require(audit == transaction && run.machine.work == .enforce(.audit))
-        if menu { run.send(Self.menu) } else { run.request(.full, 2) }
-        check(pending: .full, transport: .reconnecting, detail: detail)
-        try #require(run.networkCommands.isEmpty && run.machine.pending?.target == .full)
-        run.send(.enforced(transaction: audit, .ok(MachineRun.health)))
-        check(pending: .full, pendingDetail: Self.deferred, transport: .reconnecting, detail: detail, notes: [Self.deferredNote],
-              replies: menu ? [] : [Self.reply(2, .deferred(Self.deferred))])
-    }
-
-    mutating func restart(detail: Message?, warnings: [Message] = []) throws {
-        for failure in 1...5 {
-            if failure > 1 { run.elapse(5) }
-            try run.localFailure(failure)
-            check(phase: failure == 5 ? .disconnecting : .connected, transport: failure == 1 ? nil : .reconnecting,
-                  detail: failure == 5 ? nil : detail, warnings: failure == 5 ? warnings : [])
-        }
-    }
-
-    mutating func finishStop(reason: Message?, alert: Alert?) throws {
-        try run.stopWorkerAfterWithdrawal(1)
-        check(phase: .disconnecting, detail: reason)
-        run.tunnel(.stopped)
-        #expect(run.output == [.cancel(.workerStop), .restore])
-        check(phase: .disconnecting, detail: reason)
-        run.send(.restored(nil))
-        #expect(run.output == [.publish(nil), .retire(keepEmpty: false)])
-        check(phase: .disconnecting, detail: reason, cleared: true)
-        run.send(.retired(nil))
-        #expect(run.output == [.finishInterface(alert), .retireWatchdog, .exit(reason == nil ? 0 : 1)])
-        check(phase: .disconnecting, detail: reason, cleared: true)
-    }
-}
-
-extension TransportAndSignInTests {
-    @Test func rollbackAcrossSnapshotReplacement() throws {
-        var trace = try SwitchTrace()
-        let newer = MachineRun.newer, fresh = SwitchTrace.fresh
-        try trace.startRollback(menu: false)
-        trace.run.tunnel(MachineRun.assignIP)
-        trace.check(transport: .reconnecting, gateway: nil)
-        #expect(trace.run.output.filter { $0 == .cancelNetwork }.count == 1)
-        trace.run.tunnel(.connected(newer))
-        trace.check(transport: .stabilizing, gateway: newer.serverHost)
-        trace.run.drain(.cancelled)
-        #expect(trace.run.output == [.enforce(transaction: 4, .split, newer, signInPending: false)])
-        trace.check(transport: .stabilizing, gateway: newer.serverHost)
-        trace.run.request(.full, 2)
-        trace.check(pending: .full, transport: .stabilizing, gateway: newer.serverHost)
-        trace.run.send(.enforced(transaction: 4, .ok(fresh)))
-        trace.check(pending: .full, transport: .stabilizing, gateway: newer.serverHost, health: fresh, detail: "original",
-                    replies: [SwitchTrace.reply(1, .rolledBack("original"))])
-        try #require(enforcements(trace.run.output) == [.enforce(transaction: 5, .full, newer, signInPending: false)])
-        trace.run.send(.enforced(transaction: 5, .ok(fresh)))
-        trace.check(mode: .full, transport: .stabilizing, gateway: newer.serverHost, health: fresh, notes: ["Mode switched to full-tunnel."],
-                    replies: [SwitchTrace.reply(2, .applied(.full))])
-        #expect(enforcements(trace.run.output) == [.enforce(transaction: 6, .full, newer, signInPending: false)])
-        #expect(trace.run.machine.work == .enforce(.audit))
-        trace.run.elapse(60)
-        try trace.run.fire(.stable)
-        trace.check(mode: .full, gateway: newer.serverHost, health: fresh)
-    }
-
-    @Test func rollbackReasonThroughRecoveryAndStop() throws {
-        var original = try SwitchTrace()
-        try original.startRollback(menu: false)
-        original.run.send(.enforced(transaction: 3, .ok(MachineRun.health)))
-        original.check(detail: "original", replies: [SwitchTrace.reply(1, .rolledBack("original"))])
-
-        var rebuild = original
-        let newer = MachineRun.newer, fresh = SwitchTrace.fresh
-        rebuild.run.tunnel(MachineRun.assignIP)
-        rebuild.check(transport: .reconnecting, gateway: nil, detail: "original")
-        rebuild.run.tunnel(.connected(newer))
-        rebuild.check(transport: .stabilizing, gateway: newer.serverHost, detail: "original")
-        rebuild.run.send(.enforced(transaction: 4, .ok(fresh)))
-        rebuild.check(transport: .stabilizing, gateway: newer.serverHost, health: fresh, detail: "original")
-        rebuild.run.elapse(60)
-        try rebuild.run.fire(.stable)
-        rebuild.check(gateway: newer.serverHost, health: fresh, detail: "original")
-        rebuild.run.request(.full, 2)
-        rebuild.check(pending: .full, gateway: newer.serverHost, health: fresh, detail: "original")
-        rebuild.run.send(.enforced(transaction: 5, .ok(fresh)))
-        rebuild.check(mode: .full, gateway: newer.serverHost, health: fresh, notes: ["Mode switched to full-tunnel."],
-                      replies: [SwitchTrace.reply(2, .applied(.full))])
-
-        var deferred = original
-        try deferred.reconnectAndDefer(menu: false, detail: "original", transaction: 4)
-        deferred.run.tunnel(.connected(Fixtures.tunnel))
-        deferred.check(pending: .full, transport: .stabilizing, detail: "original")
-        #expect(deferred.run.output.contains(.enforce(transaction: 5, .full, Fixtures.tunnel, signInPending: false)))
-        deferred.run.send(.enforced(transaction: 5, .ok(MachineRun.health)))
-        deferred.check(mode: .full, transport: .stabilizing, notes: ["Mode switched to full-tunnel."])
-
-        var stopped = original
-        stopped.run.send(.signal(15))
-        stopped.check(phase: .disconnecting, notes: ["Stopping VPN: signal 15."])
-        var lost = original
-        lost.run.send(.watchdogLost)
-        lost.check(phase: .disconnecting, detail: SwitchTrace.watchdog, notes: ["Stopping VPN: WATCHDOG_LOST.", SwitchTrace.watchdog])
-        var restart = original
-        try restart.restart(detail: "original")
-
-        var settling = original
-        settling.run.send(.networkChanged(.configuration))
-        settling.check(detail: "original")
-        settling.run.send(.enforced(transaction: 4, .settling("x")))
-        settling.check(transport: .networkSettling, detail: "original")
-        settling.run.elapse(3)
-        try settling.run.fire(.audit)
-        settling.check(transport: .networkSettling, detail: "original")
-        settling.run.send(.enforced(transaction: 5, .ok(MachineRun.health)))
-        settling.check(transport: .stabilizing, detail: "original")
-        settling.run.elapse(60)
-        try settling.run.fire(.stable)
-        settling.check(detail: "original")
-    }
-
-    @Test func probeRecoveryFrames() throws {
-        var trace = try SwitchTrace()
-        trace.run.send(.probed(generation: 1, reachableHost: nil))
-        trace.check()
-        trace.run.send(.probed(generation: 2, reachableHost: nil))
-        trace.check(transport: .hostPathDegraded)
-        #expect(trace.run.output.contains(.log(.event(name: "DATA_PATH_DEGRADED", isError: true, isFatal: false, phase: .connected))))
-        #expect(trace.run.output.contains(.emit(.error, "CWRU data-path check failed for both fixed CWRU DNS endpoints. Reconnect after the network stabilizes.")))
-        trace.run.elapse(30)
-        try trace.run.fire(.probeRetry)
-        trace.check(transport: .hostPathDegraded)
-        trace.run.send(.probed(generation: 3, reachableHost: "192.0.2.8"))
-        trace.check(transport: .stabilizing, notes: ["CWRU data-path check recovered via 192.0.2.8."])
-        trace.run.elapse(60)
-        try trace.run.fire(.stable)
-        trace.check()
-    }
-
-    @Test func menuRollbackAndTeardown() throws {
-        var rollback = try SwitchTrace()
-        try rollback.startRollback(menu: true)
-        var restored = rollback
-        restored.run.send(.enforced(transaction: 3, .ok(MachineRun.health)))
-        restored.check(detail: "original", warnings: ["Mode switch failed: original"])
-        restored.run.send(SwitchTrace.menu)
-        restored.check(pending: .full, detail: "original")
-        restored.run.send(.enforced(transaction: 4, .ok(MachineRun.health)))
-        restored.check(mode: .full, notes: ["Mode switched to full-tunnel."])
-
-        var failed = rollback
-        failed.run.send(.enforced(transaction: 3, .failed("new")))
-        let reason = SwitchTrace.failedRestore
-        failed.check(phase: .disconnecting, detail: reason, notes: ["Stopping VPN: MODE_SWITCH_FAILED.", reason])
-        try failed.finishStop(reason: reason, alert: Alert(style: .critical, message: reason))
-
-        for restarting in [false, true] {
-            var teardown = rollback
-            if restarting {
-                try teardown.restart(detail: nil, warnings: ["Mode switch failed: original"])
-                #expect(teardown.run.output.last == .cancelNetwork)
+        for p in [SessionMachine.Enforcement.applying, .rollback, .audit] {
+            var trace = try SessionTrace()
+            try trace.connect()
+            if p == .audit {
+                try trace.audit(2)
             } else {
-                teardown.run.send(.signal(15))
-                teardown.check(phase: .disconnecting, notes: ["Stopping VPN: signal 15."])
+                try trace.applying()
+                if p == .rollback { try trace.rollingBack() }
             }
-            for result in MachineRun.obsoleteResults {
-                var branch = teardown
-                #expect(branch.run.drain(result) == [.withdrawDNS])
-                branch.check(phase: .disconnecting, transport: restarting ? .reconnecting : nil)
-            }
-        }
-
-        var joined = try SwitchTrace()
-        joined.run.send(SwitchTrace.menu)
-        joined.check(pending: .full)
-        joined.run.request(.full, 1)
-        joined.check(pending: .full)
-        joined.run.send(.enforced(transaction: 2, .failed("original")))
-        joined.check(notes: ["Mode switch failed: original"])
-        joined.run.send(.enforced(transaction: 3, .ok(MachineRun.health)))
-        joined.check(detail: "original", warnings: ["Mode switch failed: original"], replies: [SwitchTrace.reply(1, .rolledBack("original"))])
-    }
-
-    @Test func menuSwitchAfterWaitingForConnection() throws {
-        enum Waiting: CaseIterable { case handshake, applyingAtRestart, deferredAtRestart }
-        for waiting in Waiting.allCases {
-            var run = MachineRun()
-            func checkReports(_ batch: [SessionCommand], alerts: [SessionCommand] = []) {
-                #expect(batch.filter { if case .ui(.alert) = $0 { return true }; return false } == alerts)
-                #expect(replies(batch).isEmpty)
-            }
-            @discardableResult func send(_ event: SessionEvent) -> [SessionCommand] {
-                let batch = run.send(event)
-                checkReports(batch)
-                return batch
-            }
-
-            try run.start()
-            if waiting == .handshake {
-                let queued = send(SwitchTrace.menu)
-                try #require(enforcements(queued).isEmpty && run.machine.pending?.menuStarted == true && run.machine.pending?.target == .full)
-            }
-            let firstConfiguration = send(.tunnel(instance: 1, .connected(Fixtures.tunnel)))
-            try #require(enforcements(firstConfiguration) == [.enforce(transaction: 1, .split, Fixtures.tunnel, signInPending: false)])
-            let connected = send(.enforced(transaction: 1, .ok(MachineRun.health)))
-            let dispatched: [SessionCommand], switchID: UInt64, snapshot: TunnelSnapshot
-            if waiting == .handshake {
-                dispatched = connected
-                switchID = 2
-                snapshot = Fixtures.tunnel
-            } else {
-                if waiting == .deferredAtRestart {
-                    let audit = send(.tunnel(instance: 1, MachineRun.reconnecting))
-                    try #require(enforcements(audit) == [.enforce(transaction: 2, .split, Fixtures.tunnel, signInPending: false)])
-                    let queued = send(SwitchTrace.menu)
-                    try #require(enforcements(queued).isEmpty && run.machine.pending?.menuStarted == true && run.machine.pending?.target == .full)
-                    let deferred = send(.enforced(transaction: 2, .ok(MachineRun.health)))
-                    try #require(deferred.contains(.log(.note(SwitchTrace.deferredNote, phase: .connected))))
-                } else {
-                    let applying = send(SwitchTrace.menu)
-                    try #require(enforcements(applying) == [.enforce(transaction: 2, .full, Fixtures.tunnel, signInPending: false)])
+            try trace.reconnect(nil)
+            let target: AppTunnelMode = p == .applying ? .split : .full
+            try trace.queue(target, client: 2, shown: p == .applying ? nil : .full)
+            var h = SessionTrace.health()
+            h.transportAddresses = ["192.0.2.88"]
+            let why: Message =
+                "The switch to \(target.modeDescription) mode is queued because the VPN connection is recovering. It will apply automatically."
+            let mode: AppTunnelMode = p == .applying ? .full : .split
+            let id: UInt64 = p == .rollback ? 3 : 2
+            let reports: [Element] =
+                switch p {
+                case .applying: [.reply(1, .applied(.full)), .note("Mode switched to full-tunnel.")]
+                case .rollback: [.reply(1, .rolledBack("original"))]
+                default: []
                 }
-                for failure in 1...5 {
-                    if failure > 1 { run.elapse(5) }
-                    if failure == 5 && waiting == .deferredAtRestart {
-                        try #require(run.machine.pending?.target == .full && run.machine.pending?.deferral == SwitchTrace.deferred)
-                    }
-                    checkReports(try run.localFailure(failure))
-                }
-                if waiting == .applyingAtRestart {
-                    try #require(run.output.last == .cancelNetwork)
-                    send(.enforced(transaction: 2, .cancelled))
-                }
-                try #require(run.output.last == .withdrawDNS)
-                let handoff = try run.retireWorker(keepingEmpty: true, afterEach: { checkReports($0.output) })
-                try #require(workerStarts(handoff) == [.startTunnel(instance: 2, serverOverride: nil)])
-                snapshot = MachineRun.newer
-                let configuration = send(.tunnel(instance: 2, .connected(snapshot)))
-                try #require(enforcements(configuration) == [.enforce(transaction: 3, .split, snapshot, signInPending: false)])
-                dispatched = send(.enforced(transaction: 3, .ok(MachineRun.inputs(for: snapshot))))
-                switchID = 4
-            }
-            try #require(enforcements(dispatched) == [.enforce(transaction: switchID, .full, snapshot, signInPending: false)])
-            let failed = send(.enforced(transaction: switchID, .failed("d")))
-            try #require(enforcements(failed) == [.enforce(transaction: switchID + 1, .split, snapshot, signInPending: false)])
-            let restored = run.send(.enforced(transaction: switchID + 1, .ok(MachineRun.inputs(for: snapshot))))
-            checkReports(restored, alerts: [.ui(.alert(Alert(style: .warning, message: "Mode switch failed: d")))])
-        }
-    }
-
-    @Test func deferredMenuSwitchOwnership() throws {
-        var menu = try SwitchTrace()
-        try menu.reconnectAndDefer(menu: true, detail: nil, transaction: 2)
-        var cancelled = menu
-        cancelled.run.request(.split, 1)
-        cancelled.check(transport: .reconnecting, replies: [SwitchTrace.reply(1, .pendingCancelled(current: .split, connected: true))])
-        cancelled.run.tunnel(.connected(Fixtures.tunnel))
-        cancelled.check(transport: .stabilizing)
-
-        for replace in [false, true] {
-            var trace = menu
-            if replace {
-                trace.run.request(.full, 1)
-                trace.check(pending: .full, pendingDetail: SwitchTrace.deferred, transport: .reconnecting, notes: [SwitchTrace.deferredNote],
-                            replies: [SwitchTrace.reply(1, .deferred(SwitchTrace.deferred))])
-            }
-            trace.run.tunnel(.connected(Fixtures.tunnel))
-            trace.check(pending: .full, transport: .stabilizing)
-            trace.run.send(.enforced(transaction: 3, .failed("late")))
-            trace.check(transport: .stabilizing, notes: ["Mode switch failed: late"])
-            trace.run.send(.enforced(transaction: 4, .ok(MachineRun.health)))
-            trace.check(transport: .stabilizing, detail: "late", warnings: replace ? [] : ["Mode switch failed: late"])
-        }
-    }
-
-    @Test func watchdogAndSignalReports() throws {
-        for foreground in [false, true] {
-            for watchdog in [true, false] {
-                var trace = try SwitchTrace(foreground: foreground)
-                let reason = watchdog ? SwitchTrace.watchdog : nil
-                trace.run.send(watchdog ? .watchdogLost : .signal(15))
-                trace.check(phase: .disconnecting, detail: reason, notes: watchdog ? ["Stopping VPN: WATCHDOG_LOST.", SwitchTrace.watchdog] : ["Stopping VPN: signal 15."])
-                #expect(trace.run.output.last == .withdrawDNS)
-                let errors = trace.run.output.filter { if case .emit(.error, _) = $0 { return true }; return false }
-                #expect(errors == (foreground && watchdog ? [.emit(.error, SwitchTrace.watchdog)] : []))
-                try trace.finishStop(reason: reason, alert: watchdog && !foreground ? Alert(style: .critical, message: SwitchTrace.watchdog) : nil)
+            try trace.row(
+                .result(id, .ok(h)),
+                reports + [
+                    .note("Deferred mode switch to \(target.modeDescription) because the VPN connection is recovering."), .reply(2, .deferred(why)),
+                    .enforce(.audit, id + 1, mode, s3), .publication
+                ] + (p == .applying ? [.status] : [])
+            ) {
+                $0.mode = mode
+                $0.health = h
+                $0.applying = nil
+                $0.pending?.waiters = []
+                $0.pending?.deferral = why
+                $0.pendingMode = target
+                $0.pendingDetail = why
+                $0.rollback = nil
+                $0.detail = p == .rollback ? "original" : nil
+                $0.auditDue = false
             }
         }
     }
