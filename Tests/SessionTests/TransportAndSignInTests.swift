@@ -715,58 +715,106 @@ extension TransportAndSignInTests {
         enum Slots: CaseIterable { case applying, reverse, deferredFull, deferredSplit }
         for slots in Slots.allCases {
             var run = MachineRun()
-            run.connect()
-            if slots == .deferredFull {
-                run.tunnel(MachineRun.reconnecting)
-                run.request(.full, 1)
-                run.enforce(.ok(MachineRun.health))
-            } else {
-                run.request(.full, 1)
-                if slots != .applying { run.request(.split, 2) }
-                if slots == .deferredSplit {
-                    run.tunnel(MachineRun.reconnecting)
-                    run.enforce(.settling("settling"))
-                }
-            }
-            run.managedRestart()
+            let started = run.wall, session = run.session
             let retained = slots == .applying || slots == .deferredFull
-            let expected: [SessionCommand] = switch slots {
+            let pendingMode: AppTunnelMode? = retained ? .full : nil
+            let queued = pendingMode.map { SessionPresentation.queuedUntilConnectedDetail(for: $0) }
+            let deferredTarget: AppTunnelMode = slots == .deferredSplit ? .split : .full
+            let deferral: Message = "The switch to \(deferredTarget.modeDescription) mode is queued because the VPN connection is recovering. It will apply automatically."
+            let entryReplies: [SessionCommand] = switch slots {
             case .applying: [.control(first, .queuedUntilConnected(.full), close: true)]
             case .reverse: [.control(first, .superseded, close: true), .control(second, .alreadyConnecting(.split), close: true)]
             case .deferredFull, .deferredSplit: []
             }
-            #expect(replies(run.output) == expected)
-            #expect(run.machine.applying == nil && run.machine.pending?.target == (retained ? .full : nil))
+            func projection(_ phase: SessionPhase, _ snapshot: TunnelSnapshot, _ transport: TransportHealth, detail: Message? = nil) -> StatusProjection {
+                StatusProjection(session: session, controller: MachineRun.stamp, phase: phase, mode: .split, pendingMode: pendingMode,
+                                 pendingDetail: detail, transportHealth: transport, startedAt: started, connectedAt: started,
+                                 gatewayHost: snapshot.serverHost, configFilePath: "/café", profilePath: "/profile", health: MachineRun.inputs(for: snapshot))
+            }
+            let entry = projection(.disconnecting, Fixtures.tunnel, .reconnecting, detail: queued)
+            let outstanding: UInt64?
+            run.connect()
+            try #require(run.machine.phase == .connected && run.machine.tunnel == Fixtures.tunnel)
+            if slots == .deferredFull {
+                run.tunnel(MachineRun.reconnecting)
+                let audit = try run.issuedEnforcement(for: .split, on: Fixtures.tunnel)
+                run.request(.full, 1)
+                try #require(run.machine.pending?.waiters == [first] && replies(run.output).isEmpty)
+                run.send(.enforced(transaction: audit, .ok(MachineRun.health)))
+                try #require(replies(run.output) == [.control(first, .deferred(deferral), close: true)] && enforcements(run.output).isEmpty)
+                outstanding = nil
+            } else {
+                run.request(.full, 1)
+                let applying = try run.issuedEnforcement(for: .full, on: Fixtures.tunnel)
+                if slots != .applying {
+                    run.request(.split, 2)
+                    try #require(run.machine.pending?.waiters == [second] && replies(run.output).isEmpty)
+                }
+                if slots == .deferredSplit {
+                    run.tunnel(MachineRun.reconnecting)
+                    try #require(run.machine.transportHealth == .reconnecting && run.machine.work == .enforce(.applying))
+                    run.send(.enforced(transaction: applying, .settling("settling")))
+                    try #require(replies(run.output) == [.control(first, .superseded, close: true), .control(second, .deferred(deferral), close: true)])
+                    outstanding = try run.issuedEnforcement(for: .split, on: Fixtures.tunnel)
+                } else { outstanding = applying }
+            }
+
+            for failure in 1...5 {
+                if failure > 1 { run.elapse(5) }
+                if failure == 5 {
+                    switch slots {
+                    case .deferredFull, .deferredSplit:
+                        let pending = try #require(run.machine.pending)
+                        try #require(pending.target == deferredTarget && !pending.menuStarted && pending.waiters.isEmpty && pending.deferral == deferral)
+                    case .applying, .reverse:
+                        try #require(run.machine.applying?.target == .full && run.machine.applying?.waiters == [first])
+                        if slots == .reverse { try #require(run.machine.pending?.target == .split && run.machine.pending?.waiters == [second]) }
+                        else { try #require(run.machine.pending == nil) }
+                    }
+                }
+                run.tunnel(.localTransportFailure)
+                if failure < 5 { try #require(run.machine.localFailures?.count == failure && replies(run.output).isEmpty) }
+            }
+            try #require(run.machine.restart == .managed && run.machine.phase == .tearingDown(.withdrawingDNS))
+            #expect(replies(run.output) == entryReplies)
+            #expect(run.machine.applying == nil && run.machine.pending?.target == pendingMode)
             #expect(run.machine.pending?.waiters.isEmpty != false && run.machine.pending?.deferral == nil)
-            let detail: Message? = retained ? SessionPresentation.queuedUntilConnectedDetail(for: .full) : nil
-            #expect(run.machine.lastProjection?.pendingDetail == detail)
+            #expect(run.output.filter { if case .publish = $0 { return true }; return false } == [.publish(entry)])
             if retained {
                 var stopped = run
                 stopped.send(.signal(15))
+                #expect(stopped.machine.stop?.origin == .signal(15) && stopped.machine.restart == nil)
                 #expect(stopped.machine.pending == nil && stopped.machine.lastProjection?.pendingMode == nil && stopped.machine.lastView?.pendingMode == nil)
                 #expect(replies(stopped.output).isEmpty && !stopped.output.contains(.cancelNetwork))
             }
-            if slots == .deferredFull { #expect(run.output.contains(.withdrawDNS)) }
-            else { #expect(run.drain(.cancelled) == [.withdrawDNS]) }
-            run.send(.dnsWithdrawn(nil))
-            run.tunnel(.stopped)
-            for restore in [true, false] {
-                var failed = run
-                failed.send(.restored(restore ? "restore failed" : nil))
-                if !restore { failed.send(.retired("retire failed")) }
-                #expect(replies(failed.output).isEmpty && failed.output.last == .exit(1))
-            }
+            let drain = run.output.filter { $0 == .cancelNetwork || $0 == .withdrawDNS }
+            if let outstanding {
+                try #require(drain == [.cancelNetwork] && run.output.last == .cancelNetwork && run.machine.work == .retiredEnforcement)
+                try #require(run.send(.enforced(transaction: outstanding, .cancelled)) == [.withdrawDNS])
+                #expect(run.machine.health == MachineRun.health && run.machine.lastProjection?.health == MachineRun.health)
+            } else { try #require(drain == [.withdrawDNS] && run.output.last == .withdrawDNS && run.machine.work == .withdraw) }
+            try run.stopWorkerAfterWithdrawal(1)
+            try #require(run.send(.tunnel(instance: 1, .stopped)) == [.cancel(.workerStop), .restore])
+            var failedRestore = run
+            failedRestore.send(.restored("restore failed"))
+            #expect(replies(failedRestore.output).isEmpty && failedRestore.output.last == .exit(1))
             try #require(run.send(.restored(nil)) == [.retire(keepEmpty: true)])
+            var failedRetirement = run
+            failedRetirement.send(.retired("retire failed"))
+            #expect(replies(failedRetirement.output).isEmpty && failedRetirement.output.last == .exit(1))
+
             let resumed = run.send(.retired(nil))
             try #require(workerStarts(resumed) == [.startTunnel(instance: 2, serverOverride: nil)])
-            let configuration = enforcements(run.send(.tunnel(instance: 2, .connected(MachineRun.newer))))
-            guard configuration.count == 1, case .enforce(let id, .split, MachineRun.newer, false) = configuration[0] else {
-                Issue.record("Expected one split configuration for worker 2, got \(configuration)")
-                continue
-            }
+            run.send(.tunnel(instance: 2, .connected(MachineRun.newer)))
+            let id = try run.issuedEnforcement(for: .split, on: MachineRun.newer)
+            let connected = projection(.connected, MachineRun.newer, .stabilizing)
+            let switches: [SessionCommand] = retained ? [.enforce(transaction: id + 1, .full, MachineRun.newer, signInPending: false)] : []
+            let expectedCommit = [.publish(connected)] + switches
             let committed = run.send(.enforced(transaction: id, .ok(MachineRun.inputs(for: MachineRun.newer))))
-            #expect(enforcements(committed) == (retained ? [.enforce(transaction: id + 1, .full, MachineRun.newer, signInPending: false)] : []))
-            #expect(run.machine.applying?.target == (retained ? .full : nil))
+            let effects = committed.filter { switch $0 { case .publish, .enforce: true; default: false } }
+            try #require(effects == expectedCommit)
+            try #require(run.machine.phase == .connected && run.machine.tunnel == MachineRun.newer)
+            #expect(run.machine.applying?.target == pendingMode)
         }
     }
 

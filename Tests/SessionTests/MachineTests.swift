@@ -75,6 +75,13 @@ struct MachineRun {
         send(.enforced(transaction: machine.transaction, result))
     }
 
+    func issuedEnforcement(for mode: AppTunnelMode, on snapshot: TunnelSnapshot) throws -> UInt64 {
+        let commands = output.filter { if case .enforce = $0 { return true }; return false }
+        try #require(commands.count == 1)
+        let id: UInt64? = if case .enforce(let id, mode, snapshot, false) = commands[0] { id } else { nil }
+        return try #require(id)
+    }
+
     @discardableResult mutating func drain(_ result: EnforceResult) -> [SessionCommand] {
         let prior = machine.health, published = machine.lastProjection?.health
         enforce(result)
@@ -97,19 +104,33 @@ struct MachineRun {
         return send(.timer(timer, token: token))
     }
 
-    @discardableResult mutating func retireWorker(keepingEmpty: Bool) throws -> [SessionCommand] {
+    @discardableResult mutating func stopWorkerAfterWithdrawal(_ worker: UInt64) throws -> [SessionCommand] {
+        let deadline = now + .seconds(5)
+        let commands = send(.dnsWithdrawn(nil))
+        let token = try #require(commands.compactMap { command -> UInt64? in
+            guard case .arm(.workerStop, let token, _) = command else { return nil }
+            return token
+        }.first)
+        try #require(commands == [.stopTunnel(instance: worker), .arm(.workerStop, token: token, deadline)])
+        try #require(machine.timers[.workerStop] == token)
+        return commands
+    }
+
+    @discardableResult mutating func retireWorker(keepingEmpty: Bool, afterEach: (MachineRun) throws -> Void = { _ in }) throws -> [SessionCommand] {
         let worker = machine.instance
-        var cleanup = send(.dnsWithdrawn(nil))
-        let token = try #require(machine.timers[.workerStop])
-        try #require(cleanup == [.stopTunnel(instance: worker), .arm(.workerStop, token: token, now + .seconds(5))])
+        var cleanup = try stopWorkerAfterWithdrawal(worker)
+        try afterEach(self)
         let stopped = send(.tunnel(instance: worker, .stopped))
         try #require(stopped == [.cancel(.workerStop), .restore])
+        try afterEach(self)
         cleanup += stopped
         let retirement = send(.restored(nil))
         let expected: [SessionCommand] = keepingEmpty ? [.retire(keepEmpty: true)] : [.publish(nil), .retire(keepEmpty: false)]
         try #require(retirement == expected)
+        try afterEach(self)
         cleanup += retirement
         cleanup += send(.retired(nil))
+        try afterEach(self)
         return cleanup
     }
 
@@ -327,7 +348,7 @@ private struct Permutations {
                 effect = .start(id)
             case .stopTunnel(let id):
                 guard worker == id else { throw Violation("Stopped the wrong worker") }
-                guard unanswered == nil else { throw Violation("Stopped the worker before answering its endpoint") }
+                guard endpoint == nil, unanswered == nil else { throw Violation("Stopped the worker before answering its endpoint") }
                 continue
             case .resolveEndpoint(_, _, let allow):
                 guard command == unanswered else { throw Violation("Unexpected endpoint answer") }
@@ -987,42 +1008,97 @@ extension MachineTests {
         #expect(run.machine.stop?.failure == "The sign-in request expired before the VPN connection completed. Reconnect to start a new request.")
     }
 
+    private func recoveryTimers(in commands: [SessionCommand]) -> [SessionCommand] {
+        commands.filter {
+            switch $0 {
+            case .arm(.outage, _, _), .arm(.stable, _, _), .cancel(.outage), .cancel(.stable): true
+            default: false
+            }
+        }
+    }
+
+    private func recoveryArm(_ timer: TimerID, until deadline: ContinuousClock.Instant, in run: MachineRun) throws -> UInt64 {
+        let changes = recoveryTimers(in: run.output)
+        try #require(changes.count == 1)
+        let issued: UInt64? = if case .arm(timer, let token, deadline) = changes[0] { token } else { nil }
+        let token = try #require(issued)
+        try #require(run.machine.timers[timer] == token)
+        return token
+    }
+
     @Test func nativeEvidenceEndsRecovery() throws {
         for restart in [false, true] {
             var run = MachineRun()
             run.connect()
+            try #require(run.machine.phase == .connected && run.machine.transportHealth == nil)
             if restart {
-                run.managedRestart()
-                try run.retireWorker(keepingEmpty: true)
-                run.tunnel(.connected(Fixtures.tunnel))
+                try #require(run.tunnel(.localTransportFailure).isEmpty && run.machine.localFailures?.count == 1)
+                run.elapse(5)
             }
-            run.tunnel(MachineRun.reconnecting)
-            let outage = try #require(run.machine.timers[.outage])
-            if !restart {
-                #expect(run.output.contains(.arm(.outage, token: outage, run.now + .seconds(600))))
+            let degradedAt = run.now, outageDeadline = degradedAt + .seconds(600)
+            run.tunnel(restart ? .localTransportFailure : MachineRun.reconnecting)
+            let outage = try recoveryArm(.outage, until: outageDeadline, in: run)
+            try #require(run.machine.degradedSince == degradedAt && run.machine.transportHealth == .reconnecting)
+
+            func preserveOutage(_ state: MachineRun) throws {
+                try #require(recoveryTimers(in: state.output).isEmpty)
+                try #require(state.machine.timers[.outage] == outage && state.machine.degradedSince == degradedAt)
+                try #require(state.machine.timers[.stable] == nil)
             }
-            if restart { run.drain(.ok(MachineRun.retiredHealth)) }
-            else { run.enforce(.ok(MachineRun.health)) }
-            #expect(run.machine.transportHealth == .reconnecting && run.machine.timers[.stable] == nil)
-            run.tunnel(.connected(Fixtures.tunnel))
-            if restart { run.enforce(.ok(MachineRun.health)) }
-            let stable = try #require(run.machine.timers[.stable])
-            #expect(run.machine.lastProjection?.detail == nil && run.machine.lastProjection?.transportHealth == .stabilizing)
-            let deadline = run.now + .seconds(60)
-            try #require(run.output.contains(.arm(.stable, token: stable, deadline)))
-            run.elapse(30)
-            let repeated = run.tunnel(.connected(Fixtures.tunnel))
-            try #require(run.machine.timers[.stable] == stable && run.machine.timers[.outage] == outage)
-            try #require(!repeated.contains {
-                switch $0 {
-                case .arm(.stable, _, _), .arm(.outage, _, _), .cancel(.stable), .cancel(.outage): true
-                default: false
+
+            let snapshot = Fixtures.tunnel
+            if restart {
+                for failure in 3...5 {
+                    run.elapse(5)
+                    run.tunnel(.localTransportFailure)
+                    try preserveOutage(run)
+                    if failure < 5 { try #require(run.machine.localFailures?.count == failure) }
                 }
-            })
+                try #require(run.machine.restart == .managed && run.output.last == .withdrawDNS)
+                try run.retireWorker(keepingEmpty: true, afterEach: preserveOutage)
+                let starts = run.output.filter { if case .startTunnel = $0 { return true }; return false }
+                try #require(starts == [.startTunnel(instance: 2, serverOverride: nil)])
+                run.send(.tunnel(instance: 2, .connected(snapshot)))
+                try preserveOutage(run)
+                let obsolete = try run.issuedEnforcement(for: .split, on: snapshot)
+                run.send(.tunnel(instance: 2, MachineRun.reconnecting))
+                try preserveOutage(run)
+                try #require(run.output.filter { $0 == .cancelNetwork } == [.cancelNetwork])
+                try #require(run.machine.work == .retiredEnforcement && run.machine.tunnel == nil)
+                let drained = run.send(.enforced(transaction: obsolete, .ok(MachineRun.retiredHealth)))
+                try #require(drained.isEmpty && run.machine.work == nil && run.machine.health == nil && run.machine.lastProjection?.health == nil)
+            } else {
+                let audit = try run.issuedEnforcement(for: .split, on: snapshot)
+                run.send(.enforced(transaction: audit, .ok(MachineRun.health)))
+                try #require(run.machine.work == nil)
+            }
+            try preserveOutage(run)
+            try #require(run.machine.transportHealth == .reconnecting)
+
+            let stableDeadline = run.now + .seconds(60)
+            let worker: UInt64 = restart ? 2 : 1
+            run.send(.tunnel(instance: worker, .connected(snapshot)))
+            if restart {
+                try preserveOutage(run)
+                let configuration = try run.issuedEnforcement(for: .split, on: snapshot)
+                run.send(.enforced(transaction: configuration, .ok(MachineRun.health)))
+            } else {
+                _ = try run.issuedEnforcement(for: .split, on: snapshot)
+            }
+            let stable = try recoveryArm(.stable, until: stableDeadline, in: run)
+            try #require(run.machine.phase == .connected && run.machine.lastProjection?.detail == nil && run.machine.lastProjection?.transportHealth == .stabilizing)
+            try #require(run.machine.timers[.outage] == outage && run.machine.degradedSince == degradedAt)
             run.elapse(30)
+            let repeated = run.send(.tunnel(instance: worker, .connected(snapshot)))
+            try #require(recoveryTimers(in: repeated).isEmpty)
+            try #require(run.machine.timers[.stable] == stable && run.machine.timers[.outage] == outage && run.machine.degradedSince == degradedAt)
+            if restart { _ = try run.issuedEnforcement(for: .split, on: snapshot) }
+            else { try #require(repeated.filter { $0 == .cancelNetwork } == [.cancelNetwork] && run.machine.work == .retiredEnforcement) }
+            run.elapse(30)
+            try #require(run.now == stableDeadline)
             let expiry = run.send(.timer(.stable, token: stable))
-            #expect(expiry.filter { $0 == .cancel(.outage) }.count == 1)
-            #expect(run.machine.transportHealth == nil && run.machine.timers[.outage] == nil)
+            #expect(recoveryTimers(in: expiry) == [.cancel(.outage)])
+            #expect(run.machine.transportHealth == nil && run.machine.degradedSince == nil && run.machine.timers[.outage] == nil && run.machine.timers[.stable] == nil)
         }
     }
 
