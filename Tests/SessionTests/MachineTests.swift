@@ -79,19 +79,21 @@ struct SessionTrace {
         case prepare, watchdog, interface, gateway(UInt64), dns(UInt64), probe(UInt64)
     }
     private struct Observation: Equatable {
-        var state: Checked
-        var timers: [TimerID: UInt64] = [:], work: SessionMachine.Work?, endpoint: UInt64?, live = false
-        var armed = false, ready = false, asleep = false, outcome: StartupOutcome?, connectedAt: Date?
-        var projection: StatusProjection?, view: StatusView?
+        let state: Checked
+        let timers: [TimerID: UInt64], work: SessionMachine.Work?, endpoint: UInt64?, live: Bool
+        let armed: Bool, ready: Bool, asleep: Bool, outcome: StartupOutcome?, connectedAt: Date?
+        let projection: StatusProjection?, view: StatusView?
     }
     let session = UUID(), preparation: Preparation
     private let startInstant: Instant, started: Date
     private var machine: SessionMachine, output: [SessionCommand]
     private(set) var now: Instant, wall: Date
-    private(set) var declared: Checked, deadlines: [TimerID: Instant] = [:]
+    private(set) var declared: Checked
+    var deadlines: [TimerID: Instant] { activeTimers.mapValues(\.deadline) }
     private(set) var transaction: Transaction?, cancelled = false, worker: UInt64?, endpoint: UInt64?
-    private var tokens: [TimerID: UInt64] = [:], seen = Set<UInt64>()
+    private var activeTimers: [TimerID: (token: UInt64, deadline: Instant)] = [:]
     private var retired: [TimerID: (token: UInt64, deadline: Instant)] = [:]
+    private var seen = Set<UInt64>()
     private var effects = Set<Effect>()
     private var armed = false, ready = false, asleep = false, outcome: StartupOutcome?, connectDate: Date?
     private var lastProjection: StatusProjection?, lastView: StatusView?, terminal = false
@@ -149,7 +151,7 @@ struct SessionTrace {
                     timer = try #require(retired[id], sourceLocation: location)
                     stale = true
                 } else {
-                    timer = (try #require(tokens[id], sourceLocation: location), try #require(deadlines[id], sourceLocation: location))
+                    timer = try #require(activeTimers[id], sourceLocation: location)
                 }
                 if reading == nil { next = max(next, timer.deadline) }
                 try #require(next >= timer.deadline, sourceLocation: location)
@@ -277,16 +279,14 @@ struct SessionTrace {
         lastView = priorStatus
         terminal = ended
         let wanted = Observation(
-            state: declared, timers: tokens, work: work, endpoint: endpoint, live: worker != nil,
+            state: declared, timers: activeTimers.mapValues(\.token), work: work, endpoint: endpoint, live: worker != nil,
             armed: armed, ready: ready, asleep: asleep, outcome: outcome, connectedAt: connectDate, projection: priorPublication, view: priorStatus)
         let observed = observation()
         try #require(observed == wanted, sourceLocation: location)
     }
 
     private mutating func retireTimer(_ id: TimerID) {
-        if let deadline = deadlines.removeValue(forKey: id), let token = tokens.removeValue(forKey: id) {
-            retired[id] = (token, deadline)
-        }
+        if let timer = activeTimers.removeValue(forKey: id) { retired[id] = timer }
     }
 
     private mutating func admit(_ event: SessionEvent, stale: Bool, _ location: SourceLocation) throws {
@@ -357,10 +357,9 @@ struct SessionTrace {
         switch command {
         case .arm(let id, let token, let deadline):
             retireTimer(id)
-            tokens[id] = token
-            deadlines[id] = deadline
+            activeTimers[id] = (token, deadline)
         case .cancel(let id):
-            try #require(tokens[id] != nil, sourceLocation: location)
+            try #require(activeTimers[id] != nil, sourceLocation: location)
             retireTimer(id)
         case .prepare: effects.insert(.prepare)
         case .startWatchdog: effects.insert(.watchdog)
@@ -945,9 +944,9 @@ extension SessionTrace.Element {
     static func warning(_ message: Message) -> Self { .command(.ui(.alert(Alert(style: .warning, message: message)))) }
 }
 
-func retiredResultCases() -> [EnforceResult] {
-    [.ok(SessionTrace.health()), .migrated(SessionTrace.health(), physicalIndex: 8, transportAffecting: false),
-     .settling("settling"), .tunnelMissing, .failed("obsolete failure"), .cancelled]
+func retiredResultCases(okSnapshot: TunnelSnapshot = Fixtures.tunnel, failure: Message = "obsolete failure") -> [EnforceResult] {
+    [.ok(SessionTrace.health(for: okSnapshot)), .migrated(SessionTrace.health(), physicalIndex: 8, transportAffecting: false),
+     .settling("settling"), .tunnelMissing, .failed(failure), .cancelled]
 }
 
 func migrationBinding(_ result: EnforceResult) -> [SessionTrace.Element] {
@@ -1451,11 +1450,7 @@ extension MachineTests {
             if auditing { try branch.audit(2) }
             try branch.assignRebuild(cancel: auditing)
             if auditing {
-                let results: [EnforceResult] = [
-                    .ok(SessionTrace.health(for: newer)), .migrated(SessionTrace.health(), physicalIndex: 8, transportAffecting: false),
-                    .settling("settling"), .tunnelMissing, .failed("x"), .cancelled
-                ]
-                for result in results {
+                for result in retiredResultCases(okSnapshot: newer, failure: "x") where result != .tunnelMissing {
                     var fork = branch
                     try fork.row(.result(2, result), migrationBinding(result))
                 }

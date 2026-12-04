@@ -239,8 +239,7 @@ extension SessionTrace {
     }
 
     mutating func audit(_ id: UInt64, mode: AppTunnelMode = .split, signIn: Bool = false) throws {
-        let cancels: [Element] = deadlines[.audit] == nil ? [] : [.command(.cancel(.audit))]
-        try row(.event(.networkChanged(.configuration)), cancels + [.enforce(.audit, id, mode, s3, signInPending: signIn)])
+        try row(.event(.networkChanged(.configuration)), [.command(.cancel(.audit)), .enforce(.audit, id, mode, s3, signInPending: signIn)])
     }
 
     mutating func audited(
@@ -752,18 +751,13 @@ private func bootstrapConfig(systemAuth: Bool = false) throws -> AppConfig {
 }
 
 extension SessionTrace {
-    mutating func resolveFirst(sinkholed: Bool = false, override: String? = nil) throws {
+    mutating func resolveFirst(override: String? = nil) throws {
         var commands: [Element] = []
-        if sinkholed {
-            commands.append(
-                .note(
-                    override == nil
-                        ? "This network blocks DNS for the VPN gateway, and the configured DNS bootstrap servers did not respond. Continuing with the system resolver."
-                        : "This network blocks DNS for the VPN gateway. Connecting with the address from the configured DNS bootstrap servers.",
-                    .connecting))
+        if override != nil {
+            commands.append(.note("This network blocks DNS for the VPN gateway. Connecting with the address from the configured DNS bootstrap servers.", .connecting))
         }
         try row(
-            .event(.gatewayResolved(attempt: 1, sinkholed: sinkholed, address: override)),
+            .event(.gatewayResolved(attempt: 1, sinkholed: override != nil, address: override)),
             commands + [.command(.startTunnel(instance: 1, serverOverride: override)), .arm(.connecting, after: 60), .arm(.bootstrapRetry, after: 3)]
         ) { $0.serverOverride = override }
     }
@@ -923,7 +917,7 @@ extension TransportAndSignInTests {
         var trace = try SessionTrace(config: config)
         try trace.start(lookup: true)
         try trace.row(.stale(.gatewayResolved(attempt: 8, sinkholed: true, address: "192.0.2.7")), [])
-        try trace.resolveFirst(sinkholed: true, override: "192.0.2.7")
+        try trace.resolveFirst(override: "192.0.2.7")
         var retry = trace
         try retry.row(.timer(.bootstrapRetry), [.command(.resolveGateway(attempt: 1, host: "vpn.case.edu", checkSinkhole: false))]) {
             $0.bootstrapRetryUsed = true
@@ -1747,10 +1741,7 @@ extension TransportAndSignInTests {
             if applying { try base.applying() } else { try base.audit(2) }
             try base.managedRestart(
                 reports: applying ? [.reply(1, .queuedUntilConnected(.full))] : [], pending: applying ? .init(target: .full) : nil)
-            let results: [EnforceResult] = applying ? retiredResultCases() : [
-                .ok(SessionTrace.health(for: s3)), .migrated(SessionTrace.health(), physicalIndex: 8, transportAffecting: false),
-                .settling("settling"), .tunnelMissing, .failed("x"), .cancelled
-            ]
+            let results = applying ? retiredResultCases() : retiredResultCases(failure: "x")
             for result in results {
                 var trace = base
                 try trace.row(.result(2, result), [.command(.withdrawDNS)])
