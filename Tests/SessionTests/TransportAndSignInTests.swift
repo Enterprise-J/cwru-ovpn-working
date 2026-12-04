@@ -260,9 +260,10 @@ struct TransportAndSignInTests {
                 branch.enforce(result)
                 let notes = branch.output.filter { if case .log(.note) = $0 { return true }; return false }
                 #expect(notes == [.log(.note("Deferred mode switch to \(mode.opposite.modeDescription) because \(reason).", phase: .connected))])
+                let expected: Message = "The switch to \(mode.opposite.modeDescription) mode is queued because \(reason). It will apply automatically."
                 #expect(branch.machine.lastProjection?.pendingMode == mode.opposite && branch.machine.lastView?.pendingMode == mode.opposite)
-                #expect(branch.machine.pending?.deferral != nil && branch.machine.pending?.waiters == [])
-                #expect(branch.output.contains { if case .control(id, .deferred, close: true) = $0 { return true }; return false })
+                #expect(branch.machine.lastProjection?.pendingDetail == expected && branch.machine.pending?.waiters == [])
+                #expect(replies(branch.output) == [.control(id, .deferred(expected), close: true)])
             }
             deferred.request(mode, 2)
             #expect(deferred.enforce(.tunnelMissing).contains(.control(id, .superseded, close: true)))
@@ -758,10 +759,13 @@ extension TransportAndSignInTests {
             try #require(run.send(.restored(nil)) == [.retire(keepEmpty: true)])
             let resumed = run.send(.retired(nil))
             try #require(workerStarts(resumed) == [.startTunnel(instance: 2, serverOverride: nil)])
-            run.send(.tunnel(instance: 2, .connected(MachineRun.newer)))
-            let commit = run.machine.transaction
-            run.enforce(.ok(MachineRun.inputs(for: MachineRun.newer)))
-            #expect(enforcements(run.output) == (retained ? [.enforce(transaction: commit + 1, .full, MachineRun.newer, signInPending: false)] : []))
+            let configuration = enforcements(run.send(.tunnel(instance: 2, .connected(MachineRun.newer))))
+            guard configuration.count == 1, case .enforce(let id, .split, MachineRun.newer, false) = configuration[0] else {
+                Issue.record("Expected one split configuration for worker 2, got \(configuration)")
+                continue
+            }
+            let committed = run.send(.enforced(transaction: id, .ok(MachineRun.inputs(for: MachineRun.newer))))
+            #expect(enforcements(committed) == (retained ? [.enforce(transaction: id + 1, .full, MachineRun.newer, signInPending: false)] : []))
             #expect(run.machine.applying?.target == (retained ? .full : nil))
         }
     }
@@ -1538,6 +1542,9 @@ extension TransportAndSignInTests {
                 }
                 for failure in 1...5 {
                     if failure > 1 { run.elapse(5) }
+                    if failure == 5 && waiting == .deferredAtRestart {
+                        try #require(run.machine.pending?.target == .full && run.machine.pending?.deferral == SwitchTrace.deferred)
+                    }
                     send(.tunnel(instance: 1, .localTransportFailure))
                 }
                 if waiting == .applyingAtRestart {

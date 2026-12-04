@@ -327,14 +327,11 @@ private struct Permutations {
                 effect = .start(id)
             case .stopTunnel(let id):
                 guard worker == id else { throw Violation("Stopped the wrong worker") }
+                guard unanswered == nil else { throw Violation("Stopped the worker before answering its endpoint") }
                 continue
-            case .resolveEndpoint(let id, _, let allow):
+            case .resolveEndpoint(_, _, let allow):
                 guard command == unanswered else { throw Violation("Unexpected endpoint answer") }
-                if allow {
-                    guard let readyIndex, bound == readyIndex, !stopped, worker == id else {
-                        throw Violation("Allowed an endpoint without its current ready result and bind")
-                    }
-                }
+                if allow && bound != readyIndex { throw Violation("Allowed an endpoint without its matching bind") }
                 unanswered = nil
                 continue
             case .setTransportInterface(let index): bound = index; continue
@@ -362,7 +359,7 @@ private struct Permutations {
                 publicationEnded = projection == nil || projection?.phase == .recoveryRequired
                 continue
             case .exit:
-                guard endpoint == nil else { throw Violation("Exited with an unanswered endpoint") }
+                guard endpoint == nil, unanswered == nil else { throw Violation("Exited with an unanswered endpoint") }
                 finished = true
                 continue
             default: continue
@@ -1000,8 +997,8 @@ extension MachineTests {
                 run.tunnel(.connected(Fixtures.tunnel))
             }
             run.tunnel(MachineRun.reconnecting)
+            let outage = try #require(run.machine.timers[.outage])
             if !restart {
-                let outage = try #require(run.machine.timers[.outage])
                 #expect(run.output.contains(.arm(.outage, token: outage, run.now + .seconds(600))))
             }
             if restart { run.drain(.ok(MachineRun.retiredHealth)) }
@@ -1014,11 +1011,17 @@ extension MachineTests {
             let deadline = run.now + .seconds(60)
             try #require(run.output.contains(.arm(.stable, token: stable, deadline)))
             run.elapse(30)
-            run.tunnel(.connected(Fixtures.tunnel))
-            #expect(run.machine.timers[.stable] == stable)
-            #expect(!run.output.contains { if case .arm(.stable, _, _) = $0 { return true }; return false })
+            let repeated = run.tunnel(.connected(Fixtures.tunnel))
+            try #require(run.machine.timers[.stable] == stable && run.machine.timers[.outage] == outage)
+            try #require(!repeated.contains {
+                switch $0 {
+                case .arm(.stable, _, _), .arm(.outage, _, _), .cancel(.stable), .cancel(.outage): true
+                default: false
+                }
+            })
             run.elapse(30)
-            run.send(.timer(.stable, token: stable))
+            let expiry = run.send(.timer(.stable, token: stable))
+            #expect(expiry.filter { $0 == .cancel(.outage) }.count == 1)
             #expect(run.machine.transportHealth == nil && run.machine.timers[.outage] == nil)
         }
     }
