@@ -68,6 +68,16 @@ private struct Harness: Sendable {
     }
     func run(_ role: String, _ args: [String] = []) async throws -> RunResult { try await child(role, args).result() }
 
+    func controlReply(to request: ControlRequest) async throws -> ControlReply? {
+        let fd = try LocalSocket.connect(name: StateRoot.controlSocketName, in: root)
+        let channel = try MessageChannel<ControlReply, ControlRequest>(owning: fd, maximumFrameBytes: 4096, queue: .main)
+        defer { channel.close() }
+        channel.send(request)
+        let first = try await readFrame(channel)?.message
+        if case .stop = request, first == .stopping { return try await readFrame(channel)?.message }
+        return first
+    }
+
     func connected(_ args: [String] = []) async throws {
         let result = try await run("connect", args)
         try #require(result.status == 0 && result.output.contains("Connected."), "\(result.output)")
@@ -145,12 +155,12 @@ private struct Harness: Sendable {
 
 @Suite(.serialized) struct SessionProcessTests {
     @Test func operationBoundaries() async throws {
-        for first in ["split", "full"] {
-            let second = first == "split" ? "full" : "split"
+        for first in [AppTunnelMode.split, .full] {
+            let second = first.opposite
             let limits = try await Harness.fixture { h in
-                try await h.connected(["--mode", first])
+                try await h.connected(["--mode", first.rawValue])
                 let connected = try h.snapshot().count
-                let switched = try await h.run("connect", ["--mode", second])
+                let switched = try await h.run("connect", ["--mode", second.rawValue])
                 try #require(switched.status == 0)
                 let applied = try h.snapshot().count
                 try await h.stop()
@@ -158,14 +168,14 @@ private struct Harness: Sendable {
             }
             for point in 1...limits.2 {
                 try await Harness.fixture { h in
-                    let start = try await h.run("connect", ["--mode", first, "--kill-at", String(point)])
+                    let start = try await h.run("connect", ["--mode", first.rawValue, "--kill-at", String(point)])
                     if point > limits.0 {
                         try #require(start.status == 0)
-                        let change = try await h.run("connect", ["--mode", second])
+                        let change = try await h.controlReply(to: .connect(mode: second, configPath: nil))
                         if point > limits.1 {
-                            try #require(change.status == 0)
-                            _ = try await h.run("disconnect")
-                        }
+                            try #require(change == .applied(second))
+                            try #require(try await h.controlReply(to: .stop) == nil)
+                        } else { try #require(change == nil) }
                     }
                     try await h.baseline()
                     #expect(try h.snapshot().count == point)

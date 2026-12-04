@@ -367,6 +367,7 @@ extension LauncherTests {
             if variant == "wrong" {
                 let peer = try await f.handoff()
                 peer.send(.adopted(token: UUID()))
+                await flush(peer)
             }
             if variant == "late" {
                 let peer = try await f.handoff()
