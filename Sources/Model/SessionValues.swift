@@ -156,14 +156,13 @@ package struct StatusProjection: Codable, Equatable, Sendable {
 }
 
 package struct StatusView: Codable, Equatable, Sendable {
-    package let phase: SessionPhase, mode: AppTunnelMode, pendingMode: AppTunnelMode?, detail: Message?, transportHealth: TransportHealth?
+    package let phase: SessionPhase, mode: AppTunnelMode, pendingMode: AppTunnelMode?, transportHealth: TransportHealth?
     package let connectedAt: Date?, gatewayHost: String?, canRetrySignIn: Bool
-    package init(phase: SessionPhase, mode: AppTunnelMode, pendingMode: AppTunnelMode?, detail: Message?, transportHealth: TransportHealth?,
+    package init(phase: SessionPhase, mode: AppTunnelMode, pendingMode: AppTunnelMode?, transportHealth: TransportHealth?,
                  connectedAt: Date?, gatewayHost: String?, canRetrySignIn: Bool) {
         self.phase = phase
         self.mode = mode
         self.pendingMode = pendingMode
-        self.detail = detail
         self.transportHealth = transportHealth
         self.connectedAt = connectedAt
         self.gatewayHost = gatewayHost

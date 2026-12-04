@@ -4,6 +4,7 @@ import Networking
 extension SessionMachine {
     struct Request: Sendable {
         let target: AppTunnelMode
+        let menuStarted: Bool
         var waiters: [ClientID]
         var deferral: Message?
     }
@@ -42,7 +43,7 @@ extension SessionMachine {
     }
 
     var view: StatusView {
-        StatusView(phase: displayedPhase, mode: mode, pendingMode: pendingMode, detail: pendingDetail ?? detail,
+        StatusView(phase: displayedPhase, mode: mode, pendingMode: pendingMode,
                    transportHealth: transportHealth, connectedAt: connectedAt, gatewayHost: tunnel?.serverHost,
                    canRetrySignIn: canRetrySignIn)
     }
@@ -97,7 +98,7 @@ extension SessionMachine {
                 pending = nil
                 reply(waiters, .pendingCancelled(current: mode, connected: connected))
             } else {
-                pending = Request(target: target, waiters: connected ? waiters : [])
+                pending = Request(target: target, menuStarted: id == nil, waiters: connected ? waiters : [])
                 if !connected { reply(waiters, .queuedUntilConnected(target)) }
             }
         }
@@ -126,8 +127,16 @@ extension SessionMachine {
 
     private mutating func deferRequest(_ request: Request, because reason: Message) {
         let text: Message = "The switch to \(request.target.modeDescription) mode is queued because \(reason). It will apply automatically."
+        note("Deferred mode switch to \(request.target.modeDescription) because \(reason).")
         reply(request.waiters, .deferred(text))
-        pending = Request(target: request.target, waiters: [], deferral: text)
+        pending = Request(target: request.target, menuStarted: request.menuStarted, waiters: [], deferral: text)
+    }
+
+    private static func switchFailureMessage(_ reason: Message) -> Message { "Mode switch failed: \(reason)" }
+
+    private mutating func reportRollback(_ request: Request, reason: Message) {
+        reply(request.waiters, .rolledBack(reason))
+        if request.menuStarted { commands.append(.ui(.alert(Alert(style: .warning, message: Self.switchFailureMessage(reason))))) }
     }
 
     mutating func switchSucceeded(at now: Instant) {
@@ -135,15 +144,15 @@ extension SessionMachine {
         applying = nil
         if let rollback {
             self.rollback = nil
-            reply(request.waiters, .rolledBack(rollback))
+            reportRollback(request, reason: rollback)
             if let reverse = pending, reverse.target == mode {
                 reply(reverse.waiters, .applied(mode))
                 pending = nil
             }
-            sessionDetail = rollback
+            detail = rollback
         } else {
             mode = request.target
-            sessionDetail = nil
+            detail = nil
             reply(request.waiters, .applied(mode))
             note("Mode switched to \(mode.modeDescription).")
             resetProbe()
@@ -161,6 +170,7 @@ extension SessionMachine {
             reply(request.waiters, .failed(text))
             fail("MODE_SWITCH_FAILED", text)
         } else if case .failed = result {
+            note(Self.switchFailureMessage(reason))
             rollback = reason
         } else {
             applying = nil
@@ -176,7 +186,7 @@ extension SessionMachine {
     mutating func prepareRequestsForRestart() {
         if let request = applying {
             if let rollback {
-                reply(request.waiters, .rolledBack(rollback))
+                reportRollback(request, reason: rollback)
                 self.rollback = nil
             } else if pending == nil { pending = request }
             else { reply(request.waiters, .superseded) }
@@ -188,7 +198,7 @@ extension SessionMachine {
                 pending = nil
             } else {
                 reply(request.waiters, .queuedUntilConnected(request.target))
-                pending = Request(target: request.target, waiters: [])
+                pending = Request(target: request.target, menuStarted: request.menuStarted, waiters: [])
             }
         }
     }

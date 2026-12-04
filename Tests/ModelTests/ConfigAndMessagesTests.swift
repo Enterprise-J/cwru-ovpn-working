@@ -126,7 +126,7 @@ struct ConfigAndMessagesTests {
         try roundTrip([ControlReply.stopping, .stopped(recovery: nil), .stopped(recovery: "reason"), .alreadyConnected(.full),
                        .alreadyConnecting(.split), .queuedUntilConnected(.full), .pendingCancelled(current: .split, connected: false),
                        .configMismatch, .applied(.full), .deferred("wait"), .rolledBack("detail"), .superseded, .failed("detail"), .armed, .retired])
-        let view = StatusView(phase: .connected, mode: .split, pendingMode: .full, detail: nil, transportHealth: .networkSettling,
+        let view = StatusView(phase: .connected, mode: .split, pendingMode: .full, transportHealth: .networkSettling,
                               connectedAt: Date(timeIntervalSince1970: 300), gatewayHost: "gateway", canRetrySignIn: false)
         let alert = Alert(style: .critical, message: "detail")
         let url = try #require(URL(string: "https://cwru.openvpn.com/"))

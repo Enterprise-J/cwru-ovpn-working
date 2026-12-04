@@ -44,7 +44,7 @@ package enum SessionPresentation {
     }
 
     package struct Menu {
-        package let status: Message, mode: Message?, detail: Message?, gateway: Message?, estimatedSession: Message?
+        package let status: Message, mode: Message?, gateway: Message?, estimatedSession: Message?
         package let switchTitle: Message?, selectableMode: AppTunnelMode?, canRetrySignIn: Bool, disconnectTitle: Message?
         package let symbolName: Message, toolTip: Message
     }
@@ -58,16 +58,16 @@ package enum SessionPresentation {
         let selection = view.pendingMode == nil ? view.mode.opposite : view.mode
         let switchTitle: Message = view.pendingMode.map { "Cancel Switch to \($0.displayName)" } ?? "Switch to \(selection.displayName)"
         let symbol: Message = connected && view.transportHealth == nil ? (view.mode == .full ? "circle.fill" : "circle.lefthalf.filled") : "circle"
-        var tip = Message.Interpolation(literalCapacity: 0, interpolationCount: 5)
+        var tip = Message.Interpolation(literalCapacity: 0, interpolationCount: 4)
         tip.appendInterpolation(AppIdentity.bundleName)
         tip.appendLiteral(": ")
         tip.appendInterpolation(title)
-        for case let part? in [view.detail, gateway, estimated] where !part.text.isEmpty {
+        for case let part? in [gateway, estimated] {
             tip.appendLiteral(" - ")
             tip.appendInterpolation(part)
         }
         return Menu(status: "Status: \(title)", mode: connected ? "Mode: \(view.mode.displayName)" : nil,
-                    detail: view.detail, gateway: gateway, estimatedSession: estimated, switchTitle: actionable ? switchTitle : nil,
+                    gateway: gateway, estimatedSession: estimated, switchTitle: actionable ? switchTitle : nil,
                     selectableMode: actionable ? selection : nil, canRetrySignIn: view.canRetrySignIn,
                     disconnectTitle: actionable ? (connected ? "Disconnect" : "Cancel") : nil, symbolName: symbol, toolTip: Message(stringInterpolation: tip))
     }

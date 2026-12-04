@@ -55,19 +55,14 @@ extension SessionMachine {
         }
         if transportHealth == nil || transportHealth!.precedence < health.precedence {
             transportHealth = health
-            transportDetail = health == .hostPathDegraded ? "The CWRU split-tunnel data path remains unavailable after route and DNS checks." : nil
         }
         cancel(.stable)
     }
 
-    static let nativeRecovery: Message = "OpenVPN reconnected. Verifying that the transport path remains stable."
-    static let verifiedRecovery: Message = "The VPN path was verified again. Checking that it remains stable."
-
-    mutating func stabilize(_ message: Message, at now: Instant) {
+    mutating func stabilize(at now: Instant) {
         pending?.deferral = nil
         guard let previous = transportHealth else { return }
         transportHealth = .stabilizing
-        transportDetail = message
         if previous != .stabilizing { arm(.stable, at: now + .seconds(60)) }
     }
 
@@ -123,7 +118,7 @@ extension SessionMachine {
             if !lastProbeHealthy { note("CWRU data-path check recovered via \(address: host).") }
             lastProbeHealthy = true
             probeConfirming = false
-            if transportHealth == .hostPathDegraded || transportHealth == .networkSettling { stabilize(Self.verifiedRecovery, at: now) }
+            if transportHealth == .hostPathDegraded || transportHealth == .networkSettling { stabilize(at: now) }
             else { reconsiderDeferral() }
             advance()
         } else if probeConfirming {

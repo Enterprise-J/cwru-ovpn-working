@@ -128,7 +128,7 @@ struct MessageAndPresentationTests {
 
     @Test func menu() throws {
         let now = Date(timeIntervalSince1970: 0)
-        let invalidHost = StatusView(phase: .connected, mode: .full, pendingMode: nil, detail: nil, transportHealth: nil,
+        let invalidHost = StatusView(phase: .connected, mode: .full, pendingMode: nil, transportHealth: nil,
                                      connectedAt: nil, gatewayHost: "vpn\u{1b}[0m", canRetrySignIn: false)
         let gateway = try #require(SessionPresentation.menu(for: invalidHost, now: now).gateway)
         #expect(try roundTripped(gateway) == "Gateway: ?")
@@ -155,10 +155,10 @@ struct MessageAndPresentationTests {
             (.recoveryRequired, .full, .split, nil, nil),
         ]
         for (phase, mode, pending, title, selection) in rows {
-            let status = StatusView(phase: phase, mode: mode, pendingMode: pending, detail: "detail", transportHealth: nil,
+            let status = StatusView(phase: phase, mode: mode, pendingMode: pending, transportHealth: nil,
                                     connectedAt: now, gatewayHost: "gateway", canRetrySignIn: phase == .authPending)
             let menu = SessionPresentation.menu(for: status, now: now)
-            for case let message? in [menu.status, menu.mode, menu.detail, menu.gateway, menu.estimatedSession,
+            for case let message? in [menu.status, menu.mode, menu.gateway, menu.estimatedSession,
                                       menu.switchTitle, menu.disconnectTitle, menu.symbolName, menu.toolTip] {
                 try roundTripped(message)
             }
@@ -170,10 +170,12 @@ struct MessageAndPresentationTests {
                 #expect(menu.mode == (mode == .split ? "Mode: Split Tunnel" : "Mode: Full Tunnel"))
                 #expect(menu.disconnectTitle == "Disconnect")
                 #expect(menu.symbolName == (mode == .split ? "circle.lefthalf.filled" : "circle.fill"))
-                #expect(menu.toolTip == "CWRU OpenVPN: Connected - detail - Gateway: gateway - Estimated session: 11h59m left")
+                #expect(menu.toolTip == "CWRU OpenVPN: Connected - Gateway: gateway - Estimated session: 11h59m left")
             case .authPending, .connecting:
+                #expect(menu.toolTip == (phase == .authPending ? "CWRU OpenVPN: Sign-In Required" : "CWRU OpenVPN: Connecting"))
                 #expect(menu.symbolName == "circle" && menu.mode == nil && menu.disconnectTitle == "Cancel")
             case .disconnecting, .recoveryRequired:
+                #expect(menu.toolTip == (phase == .disconnecting ? "CWRU OpenVPN: Disconnecting" : "CWRU OpenVPN: Recovery Needed"))
                 #expect(menu.symbolName == "circle" && menu.mode == nil && menu.disconnectTitle == nil)
             }
         }

@@ -26,8 +26,7 @@ package struct SessionMachine: Sendable {
     var instance: UInt64 = 0, transaction: UInt64 = 0
     var work: Work?
     var tunnel: TunnelSnapshot?, health: HealthInputs?
-    var sessionDetail: Message?, transportDetail: Message?
-    var detail: Message? { sessionDetail ?? transportDetail }
+    var detail: Message?
     var pending: Request?, applying: Request?, rollback: Message?
     var stopWaiters: [ClientID] = []
     var pendingEndpoint: (request: UInt64, address: String)?
@@ -285,7 +284,7 @@ package struct SessionMachine: Sendable {
             cancel(.signIn)
             if phase == .connected {
                 retireEnforcement()
-                stabilize(Self.nativeRecovery, at: now)
+                stabilize(at: now)
                 scheduleAudit(at: now, now: now)
                 advance()
             } else {
@@ -313,6 +312,7 @@ package struct SessionMachine: Sendable {
     mutating func latch(_ origin: StopOrigin, failure: Message? = nil) {
         guard stop == nil else { return }
         stop = (origin, failure)
+        detail = failure
         let reason: Message = switch origin {
         case .user: "user request"
         case .wake: "system wake"
@@ -322,7 +322,7 @@ package struct SessionMachine: Sendable {
         }
         note("Stopping VPN: \(reason).")
         if let failure {
-            sessionDetail = failure
+            note(failure)
             if foreground { commands.append(.emit(.error, failure)) }
             else if startupOutcome != nil { pendingAlert = Alert(style: .critical, message: failure) }
         }
@@ -339,8 +339,7 @@ package struct SessionMachine: Sendable {
         }
         if reason != nil {
             prepareRequestsForRestart()
-            sessionDetail = nil
-            transportDetail = nil
+            detail = nil
         }
         let wasPreparing = phase == .preparing && stop?.failure != nil
         phase = .tearingDown(armed ? (wasPreparing ? .restoring : .withdrawingDNS) : .retiring)
@@ -438,7 +437,7 @@ package struct SessionMachine: Sendable {
                     connectedAt = wallNow
                     countdownDeadline = now + .seconds(SessionPresentation.estimatedSessionCountdownInterval)
                 }
-                stabilize(Self.nativeRecovery, at: now)
+                stabilize(at: now)
                 publish(projection)
                 if startupOutcome == nil {
                     startupOutcome = .connected
@@ -452,7 +451,7 @@ package struct SessionMachine: Sendable {
                 commands.append(.emit(.info, "Connected."))
             case .applying, .rollback: switchSucceeded(at: now)
             case .audit:
-                if transportHealth == .networkSettling { stabilize(Self.verifiedRecovery, at: now) }
+                if transportHealth == .networkSettling { stabilize(at: now) }
                 else { reconsiderDeferral() }
                 scheduleAudit(at: now + .seconds(60), now: now)
                 startProbe()
@@ -526,7 +525,6 @@ package struct SessionMachine: Sendable {
             fail("TRANSPORT_OUTAGE", "VPN recovery did not complete within 10 minutes. Disconnecting to restore normal network settings. Reconnect when the network is stable.")
         case .stable:
             transportHealth = nil
-            transportDetail = nil
             degradedSince = nil
             cancel(.outage)
             budget = nil

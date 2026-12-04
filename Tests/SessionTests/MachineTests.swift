@@ -23,10 +23,13 @@ struct MachineRun {
     static let assignIP = TunnelEvent.state(.assignIP, name: "ASSIGN_IP", info: "", isError: false, isFatal: false)
     static let newer = TunnelSnapshot(name: "utun5", index: 11, vpnIPv4: nil, vpnIPv6: nil,
                                               serverHost: "new.case.edu", serverIP: "192.0.2.8", dns: Fixtures.tunnel.dns)
-    static var obsoleteResults: [EnforceResult] {
+    static let retiredHealth: HealthInputs = {
         var stale = MachineRun.health
         stale.transportAddresses = ["192.0.2.77"]
-        return [.ok(stale), .migrated(health, physicalIndex: 8, transportAffecting: false), .settling("settling"),
+        return stale
+    }()
+    static var obsoleteResults: [EnforceResult] {
+        [.ok(retiredHealth), .migrated(retiredHealth, physicalIndex: 8, transportAffecting: false), .settling("settling"),
                 .tunnelMissing, .failed("obsolete failure"), .cancelled]
     }
 
@@ -70,6 +73,13 @@ struct MachineRun {
         send(.enforced(transaction: machine.transaction, result))
     }
 
+    @discardableResult mutating func drain(_ result: EnforceResult) -> [SessionCommand] {
+        let prior = machine.health, published = machine.lastProjection?.health
+        enforce(result)
+        #expect(machine.health == prior && machine.lastProjection?.health == published)
+        return output
+    }
+
     mutating func connect() {
         start()
         tunnel(.connected(Fixtures.tunnel))
@@ -85,7 +95,7 @@ struct MachineRun {
         return send(.timer(timer, token: token))
     }
 
-    @discardableResult mutating func retireWorker() throws -> [SessionCommand] {
+    @discardableResult mutating func retireWorker(keepingEmpty: Bool) throws -> [SessionCommand] {
         let worker = machine.instance
         var cleanup = send(.dnsWithdrawn(nil))
         let token = try #require(machine.timers[.workerStop])
@@ -93,7 +103,10 @@ struct MachineRun {
         let stopped = send(.tunnel(instance: worker, .stopped))
         try #require(stopped == [.cancel(.workerStop), .restore])
         cleanup += stopped
-        cleanup += send(.restored(nil))
+        let retirement = send(.restored(nil))
+        let expected: [SessionCommand] = keepingEmpty ? [.retire(keepEmpty: true)] : [.publish(nil), .retire(keepEmpty: false)]
+        try #require(retirement == expected)
+        cleanup += retirement
         cleanup += send(.retired(nil))
         return cleanup
     }
@@ -117,7 +130,7 @@ struct MachineTests {
                                        startedAt: run.wall, configFilePath: "/café", profilePath: "/profile")
         #expect(run.output == [.prepare, .publish(initial), .emit(.info, "Starting VPN in split-tunnel mode.")])
         #expect(run.send(.prepared(run.preparation)) == [.startWatchdog, .startInterface])
-        let view = StatusView(phase: .connecting, mode: .split, pendingMode: nil, detail: nil, transportHealth: nil,
+        let view = StatusView(phase: .connecting, mode: .split, pendingMode: nil, transportHealth: nil,
                               connectedAt: nil, gatewayHost: nil, canRetrySignIn: false)
         #expect(run.send(.interfaceReady(nil)) == [.ui(.status(view))])
         run.send(.watchdogArmed)
@@ -128,7 +141,7 @@ struct MachineTests {
         run.send(.control(a, .stop))
         #expect(run.output.contains(.cancelNetwork))
         #expect(run.send(.control(b, .stop)) == [.control(b, .stopping, close: false)])
-        #expect(run.enforce(.ok(MachineRun.health)) == [.withdrawDNS])
+        #expect(run.drain(.ok(MachineRun.retiredHealth)) == [.withdrawDNS])
         run.send(.dnsWithdrawn("withdrawal failed"))
         #expect(run.output.contains(.stopTunnel(instance: 1)))
         run.tunnel(.stopped)
@@ -173,10 +186,10 @@ struct MachineTests {
         let newer = TunnelSnapshot(name: "utun5", index: 11, vpnIPv4: nil, vpnIPv6: nil, serverHost: "vpn.case.edu",
                                    serverIP: "192.0.2.8", dns: Fixtures.tunnel.dns)
         #expect(run.tunnel(.connected(newer)) == [.cancelNetwork])
-        #expect(run.enforce(.cancelled) == [.enforce(transaction: 2, .split, newer, signInPending: false)])
+        #expect(run.drain(.cancelled) == [.enforce(transaction: 2, .split, newer, signInPending: false)])
         run.send(.launcherCancel)
-        run.enforce(.ok(MachineRun.inputs(for: newer)))
-        try run.retireWorker()
+        run.drain(.ok(MachineRun.retiredHealth))
+        try run.retireWorker(keepingEmpty: false)
         #expect(run.output.contains(.launch(.outcome(.cancelled))))
         #expect(run.output.last == .exit(1))
     }
@@ -198,7 +211,7 @@ struct MachineTests {
         let projection = StatusProjection(session: run.session, controller: MachineRun.stamp, phase: .connected, mode: .split,
                                           startedAt: started, connectedAt: run.wall, gatewayHost: Fixtures.tunnel.serverHost,
                                           configFilePath: "/café", profilePath: "/profile", health: MachineRun.health)
-        let view = StatusView(phase: .connected, mode: .split, pendingMode: nil, detail: nil, transportHealth: nil,
+        let view = StatusView(phase: .connected, mode: .split, pendingMode: nil, transportHealth: nil,
                               connectedAt: run.wall, gatewayHost: Fixtures.tunnel.serverHost, canRetrySignIn: false)
         #expect(run.output.starts(with: [.publish(projection), .launch(.outcome(.connected)), .ui(.status(view)), .sleepAssertion(true)]))
         #expect(run.output.last == .emit(.info, "Connected."))
@@ -247,10 +260,10 @@ struct MachineTests {
 private struct Permutations {
     enum Effect: Hashable {
         case prepare, watchdog, interface, start(UInt64), enforcement(UInt64)
-        case protection(UInt64), probe(UInt64), withdraw, restore, retire
-        var mutatesNetwork: Bool {
+        case protection(UInt64), probe(UInt64), withdraw, restore, retire(keepEmpty: Bool)
+        var isTransaction: Bool {
             switch self {
-            case .enforcement, .protection, .withdraw, .restore: true
+            case .enforcement, .protection, .withdraw, .restore, .retire: true
             default: false
             }
         }
@@ -273,7 +286,9 @@ private struct Permutations {
     var endpoint: UInt64?, nextRequest: UInt64 = 1, nextClient: UInt64 = 1
     var currentSnapshot: TunnelSnapshot?
     var staleEnforcements = Set<UInt64>()
-    var mode = AppTunnelMode.split
+    var restart: RestartKind?
+    var highestEnforcement: UInt64 = 0
+    var network: Effect? { outstanding.first(where: \.isTransaction) }
 
     init() throws {
         try observe(run.output, ready: nil)
@@ -289,20 +304,22 @@ private struct Permutations {
             case .startInterface: effect = .interface
             case .installBootstrap: throw Violation("Unexpected bootstrap mutation in a seed without bootstrap servers")
             case .enforce(let id, _, let snapshot, _):
-                guard !tearingDown, !stopped, snapshot == currentSnapshot, snapshot == run.machine.tunnel else {
+                guard !tearingDown, !stopped, snapshot == currentSnapshot, !staleEnforcements.contains(id) else {
                     throw Violation("Enforced outside a live session with a current snapshot")
                 }
+                highestEnforcement = max(highestEnforcement, id)
                 effect = .enforcement(id)
             case .protectTransport(let id, _):
                 guard id == endpoint else { throw Violation("Protected a different endpoint") }
                 effect = .protection(id)
             case .withdrawDNS: effect = .withdraw
             case .restore: effect = .restore
-            case .retire: effect = .retire
+            case .retire(let keepEmpty):
+                guard keepEmpty == (restart != nil) else { throw Violation("Wrong retirement disposition") }
+                effect = .retire(keepEmpty: keepEmpty)
             case .probe(let id, _): effect = .probe(id)
             case .startTunnel(let id, _):
                 guard worker == nil && !stopped else { throw Violation("Started a second worker or started after stop") }
-                currentSnapshot = nil
                 lastInstance = id
                 worker = id
                 effect = .start(id)
@@ -328,13 +345,6 @@ private struct Permutations {
                 staleTimers[id] = timers.removeValue(forKey: id)?.token
                 continue
             case .cancelNetwork:
-                guard !cancelled, outstanding.contains(where: {
-                    switch $0 {
-                    case .enforcement(let id): staleEnforcements.contains(id)
-                    case .protection: true
-                    default: false
-                    }
-                }) else { throw Violation("Duplicate or unrequested network cancellation") }
                 cancelled = true
                 continue
             case .launch(.outcome(let value)):
@@ -347,12 +357,8 @@ private struct Permutations {
                 continue
             case .publish(let projection):
                 guard !publicationEnded, self.projection != projection else { throw Violation("Repeated or post-terminal projection") }
-                if !tearingDown && projection?.phase == .disconnecting { markEnforcementStale() }
                 self.projection = projection
                 publicationEnded = projection == nil || projection?.phase == .recoveryRequired
-                tearingDown = projection == nil || projection?.phase == .disconnecting || projection?.phase == .recoveryRequired
-                connected = projection?.phase == .connected
-                if let published = projection?.mode { mode = published }
                 continue
             case .exit:
                 guard endpoint == nil else { throw Violation("Exited with an unanswered endpoint") }
@@ -360,60 +366,72 @@ private struct Permutations {
                 continue
             default: continue
             }
-            if effect.mutatesNetwork && (!armed || outstanding.contains(where: \.mutatesNetwork)) {
-                throw Violation("Network command before arming or before completion: \(effect)")
+            if effect.isTransaction {
+                guard network == nil else { throw Violation("Overlapping transactions: \(effect)") }
+                if !armed, effect != .retire(keepEmpty: false) { throw Violation("Network command before arming: \(effect)") }
             }
             outstanding.insert(effect)
         }
-        if let endpoint, !outstanding.contains(where: \.mutatesNetwork) && worker != nil {
+        if let endpoint, !outstanding.contains(where: \.isTransaction) && worker != nil {
             throw Violation("Endpoint \(endpoint) stranded without work")
         }
     }
 
-    mutating func step(_ event: SessionEvent) throws {
-        var completed: Effect?, ready: (request: UInt64, index: UInt32)?
+    private func requiresStop(_ event: SessionEvent) -> Bool {
+        switch event {
+        case .preparationFailed, .interfaceReady(.some), .watchdogLost, .interfaceLost, .signal, .interface(.disconnect), .control(_, .stop): true
+        case .launcherCancel: !outcome
+        case .power(.didWake): connected
+        case .tunnel(let id, .stopped): worker == id && !tearingDown
+        case .tunnel(let id, .state(_, _, _, _, true)), .tunnelStartFailed(let id, _): worker == id
+        case .timer(let id, let token):
+            timers[id]?.token == token && (id == .connecting || id == .signIn || id == .outage || (id == .workerStop && restart != nil))
+        case .enforced(let id, let result):
+            if staleEnforcements.contains(id) { false }
+            else {
+                switch result {
+                case .ok, .migrated: false
+                case .settling: !connected || run.machine.work == .enforce(.rollback)
+                case .cancelled, .failed, .tunnelMissing:
+                    !connected || run.machine.work == .enforce(.audit) || run.machine.work == .enforce(.rollback)
+                }
+            }
+        default: false
+        }
+    }
+
+    mutating func step(_ event: SessionEvent, beginsRestart: Bool = false) throws {
         let prior = run.machine
-        let previouslyStale = staleEnforcements
-        if case .tunnel(let id, let input) = event {
-            outstanding.remove(.start(id))
-            if id == worker && !tearingDown && !stopped {
+        let mandatoryStop = requiresStop(event)
+        let entering = !tearingDown && (mandatoryStop || beginsRestart)
+        let nextInstance = lastInstance + 1
+        var retiresSnapshot = false, replacement: TunnelSnapshot?
+        var resumes = false, stale = false, commits = false
+        var completed: Effect?, ready: (request: UInt64, index: UInt32)?
+        var fired: TimerID?
+        switch event {
+        case .tunnel(let id, let input):
+            completed = .start(id)
+            if worker == id && !tearingDown {
                 switch input {
-                case .connected(let snapshot): replaceSnapshot(with: snapshot)
+                case .connected(let snapshot):
+                    replacement = snapshot
+                    retiresSnapshot = true
                 case .state(let state, _, _, _, false) where currentSnapshot != nil:
-                    if state == .assignIP || (!connected && (state == .reconnecting || state == .authPending)) { replaceSnapshot(with: nil) }
+                    retiresSnapshot = state == .assignIP || (!connected && (state == .reconnecting || state == .authPending))
                 default: break
                 }
             }
-        }
-        var stale = false
-        switch event {
-        case .tunnelStartFailed(let id, _):
-            completed = .start(id)
-            if id == worker { worker = nil; stopped = true }
-        case .prepared: completed = .prepare
-        case .preparationFailed: completed = .prepare; stopped = true
-        case .watchdogArmed: completed = .watchdog; armed = true
-        case .interfaceReady(let error): completed = .interface; if error != nil { stopped = true }
-        case .watchdogLost: completed = .watchdog; stopped = true
-        case .interfaceLost, .signal, .interface(.disconnect): stopped = true
-        case .control(_, .stop): stopped = true; nextClient += 1
-        case .control: nextClient += 1
-        case .power(.didWake) where connected: stopped = true
-        case .launcherCancel where !outcome: stopped = true
-        case .tunnel(_, .endpoint(let request, _)): endpoint = request; nextRequest += 1
-        case .tunnel(_, .stopped): worker = nil; if !tearingDown { stopped = true }
-        case .tunnel(_, .state(_, _, _, _, true)): stopped = true
+        case .tunnelStartFailed(let id, _): completed = .start(id)
+        case .prepared, .preparationFailed: completed = .prepare
+        case .watchdogArmed, .watchdogLost: completed = .watchdog
+        case .interfaceReady: completed = .interface
         case .probed(let id, _): completed = .probe(id)
         case .enforced(let id, let result):
             completed = .enforcement(id)
-            stale = staleEnforcements.remove(id) != nil
-            if stale { break }
-            switch (prior.work, result) {
-            case (.enforce(.configuration), .failed), (.enforce(.configuration), .tunnelMissing),
-                 (.enforce(.configuration), .settling), (.enforce(.configuration), .cancelled),
-                 (.enforce(.audit), .failed), (.enforce(.audit), .tunnelMissing), (.enforce(.audit), .cancelled),
-                 (.enforce(.rollback), .failed), (.enforce(.rollback), .settling),
-                 (.enforce(.rollback), .tunnelMissing), (.enforce(.rollback), .cancelled): stopped = true
+            stale = staleEnforcements.contains(id)
+            switch result {
+            case .ok, .migrated: commits = !stale && !tearingDown && !connected
             default: break
             }
         case .transportProtected(let id, let result):
@@ -421,46 +439,86 @@ private struct Permutations {
             if case .ready(let physical, _, _) = result { ready = (id, physical.index) }
         case .dnsWithdrawn: completed = .withdraw
         case .restored: completed = .restore
-        case .retired: completed = .retire
-        case .timer(let id, let token) where token == timers[id]?.token:
-            if id == .connecting || id == .signIn || id == .outage || (id == .workerStop && prior.restart != nil) { stopped = true }
-            if let due = timers.removeValue(forKey: id) {
-                staleTimers[id] = due.token
-                if due.deadline > run.now { run.now = due.deadline }
-            }
+        case .retired(let error):
+            completed = network
+            resumes = restart != nil && error == nil
+        case .timer(let id, let token) where token == timers[id]?.token: fired = id
         default: break
         }
+        let transaction = network
+        let remainingWork = transaction == completed ? nil : transaction
+        let cancellations: Int
+        switch remainingWork {
+        case .enforcement(let id) where entering || retiresSnapshot: cancellations = staleEnforcements.contains(id) ? 0 : 1
+        case .protection where entering && !cancelled: cancellations = 1
+        default: cancellations = 0
+        }
+        let expectLaunch = commits && !outcome
+        var expectedDrain: [SessionCommand]?
+        if stale && tearingDown {
+            var drain: [SessionCommand] = []
+            if let endpoint { drain.append(.resolveEndpoint(instance: lastInstance, request: endpoint, allowed: false)) }
+            drain.append(.withdrawDNS)
+            expectedDrain = drain
+        }
+
         if let completed {
             outstanding.remove(completed)
-            if completed.mutatesNetwork { cancelled = false }
+            if completed.isTransaction { cancelled = false }
+            if case .enforcement(let id) = completed { staleEnforcements.remove(id) }
         }
+        if let fired {
+            let due = timers.removeValue(forKey: fired)!
+            staleTimers[fired] = due.token
+            if due.deadline > run.now { run.now = due.deadline }
+        }
+        switch event {
+        case .watchdogArmed: armed = true
+        case .control: nextClient += 1
+        case .tunnel(let id, .endpoint(let request, _)) where worker == id: endpoint = request; nextRequest += 1
+        case .tunnel(let id, .stopped) where worker == id: worker = nil
+        case .tunnelStartFailed: worker = nil
+        default: break
+        }
+        if retiresSnapshot { currentSnapshot = replacement }
+        if case .enforcement(let id) = remainingWork, entering || retiresSnapshot { staleEnforcements.insert(id) }
+        if commits { connected = true }
+        if beginsRestart { restart = .managed }
+        if mandatoryStop { stopped = true; restart = nil }
+        if entering { tearingDown = true; connected = false }
+        if resumes { restart = nil; tearingDown = false; currentSnapshot = nil }
         let commands = run.send(event)
-        guard stopped == (run.machine.stop != nil) else { throw Violation("Wrong stop latch for \(event)") }
-        if stale {
-            guard run.machine.mode == prior.mode, run.machine.health == prior.health, run.machine.lastProjection?.health == projection?.health else {
-                throw Violation("Retired enforcement changed mode or health")
+        guard commands.filter({ $0 == .cancelNetwork }).count == cancellations else { throw Violation("Wrong retirement cancellation count") }
+        if entering {
+            let frames = commands.filter { if case .publish(let p?) = $0 { return p.phase == .disconnecting }; return false }
+            guard frames.count == 1, cancellations == 0 || commands.last == .cancelNetwork else { throw Violation("Missing or misordered teardown entry") }
+            if remainingWork != nil && commands.contains(where: { if case .resolveEndpoint = $0 { return true }; return false }) {
+                throw Violation("Answered endpoint before drain")
             }
-            if tearingDown {
-                var expected: [SessionCommand] = []
-                if let endpoint { expected.append(.resolveEndpoint(instance: lastInstance, request: endpoint, allowed: false)) }
-                expected.append(.withdrawDNS)
-                guard commands == expected else { throw Violation("Retired teardown enforcement emitted \(commands), expected \(expected)") }
-            } else if commands.contains(where: {
-                switch $0 {
-                case .launch(.outcome(.connected)), .control(_, .applied, _), .control(_, .rolledBack, _), .control(_, .failed, _): true
-                default: false
-                }
-            }) { throw Violation("Retired enforcement answered a waiter or committed startup") }
+        }
+        if case .enforcement = remainingWork, tearingDown || retiresSnapshot {
+            let after = run.machine
+            guard after.mode == prior.mode && after.health == prior.health else { throw Violation("Retirement changed mode or health") }
+            if !tearingDown {
+                guard after.applying?.target == prior.applying?.target, after.applying?.waiters == prior.applying?.waiters,
+                      after.applying?.menuStarted == prior.applying?.menuStarted, after.applying?.deferral == prior.applying?.deferral,
+                      after.rollback == prior.rollback, after.pending?.target == prior.pending?.target, after.pending?.waiters == prior.pending?.waiters
+                else { throw Violation("Snapshot retirement changed the slot or pending waiters") }
+            }
+        }
+        if case .enforced(_, let result) = event {
+            try checkResult(result, stale: stale, before: prior, expectLaunch: expectLaunch, expectedDrain: expectedDrain, commands: commands)
+        }
+        if resumes {
+            let starts = commands.filter { if case .startTunnel = $0 { return true }; return false }
+            guard starts == [.startTunnel(instance: nextInstance, serverOverride: nil)] else { throw Violation("Missing new worker on restart") }
         }
         try observe(commands, ready: ready)
-        if !staleEnforcements.isSubset(of: previouslyStale) {
-            guard commands.contains(.cancelNetwork) else { throw Violation("First retirement did not cancel the outstanding enforcement") }
-            if tearingDown && commands.last != .cancelNetwork { throw Violation("Teardown cancellation was not its last command") }
-        }
-        if case .timer(let id, let token) = event, prior.timers[id] == token {
-            try checkTimer(id, commands: commands, wasAsleep: prior.asleep)
-        }
+        if let fired { try checkTimer(fired, commands: commands) }
         let machine = run.machine
+        guard (machine.stop != nil) == stopped, machine.restart == restart, machine.tunnel == currentSnapshot else {
+            throw Violation("Stop, restart or snapshot differs from the delivered events")
+        }
         if !connected {
             guard machine.applying == nil, machine.rollback == nil, machine.pending?.waiters.isEmpty != false else {
                 throw Violation("Held a switch, rollback error or mode waiter outside a connected session")
@@ -470,24 +528,59 @@ private struct Permutations {
             guard projection == StatusProjection(session: run.session, phase: .recoveryRequired, recoveryMessage: failure) else {
                 throw Violation("Missing recovery projection")
             }
-        } else if machine.work == .retire(keepEmpty: false) {
-            guard projection == nil else { throw Violation("Terminal projection still present") }
-        } else if !finished && projection != machine.projection {
-            throw Violation("Last published projection differs from current state")
         }
-        guard view == (machine.interfaceReady ? machine.view : nil) else { throw Violation("Last helper view differs from current state") }
+        if finished { return }
+        if tearingDown {
+            guard projection == nil || projection?.phase == .disconnecting || projection?.phase == .recoveryRequired,
+                  network != nil || outstanding.contains(.prepare) || timers[.workerStop] != nil else { throw Violation("No teardown status or progress") }
+        } else if connected {
+            guard projection?.phase == .connected else { throw Violation("Missing connected status") }
+        } else {
+            guard projection?.phase == .connecting || projection?.phase == .authPending else { throw Violation("Missing startup status") }
+            if currentSnapshot != nil && endpoint == nil {
+                guard case .enforcement = network else { throw Violation("No configuration outstanding") }
+            }
+        }
+        if outstanding.contains(.retire(keepEmpty: false)) {
+            guard projection == nil else { throw Violation("Terminal projection still present") }
+        } else if projection != machine.projection { throw Violation("Wrong last published projection") }
+        guard view == (machine.interfaceReady ? machine.view : nil) else { throw Violation("Wrong last helper view") }
     }
 
-    private mutating func replaceSnapshot(with snapshot: TunnelSnapshot?) {
-        markEnforcementStale()
-        currentSnapshot = snapshot
+    private func checkResult(_ result: EnforceResult, stale: Bool, before: SessionMachine, expectLaunch: Bool,
+                             expectedDrain: [SessionCommand]?, commands: [SessionCommand]) throws {
+        let machine = run.machine
+        if stale {
+            guard machine.mode == before.mode, machine.health == before.health, machine.lastProjection?.health == projection?.health else {
+                throw Violation("Retired enforcement changed mode or health")
+            }
+            if let expectedDrain {
+                guard commands == expectedDrain else { throw Violation("Wrong retired teardown completion batch") }
+                return
+            }
+            if commands.contains(where: {
+                switch $0 { case .control(_, .applied, _), .control(_, .rolledBack, _), .control(_, .failed, _): true; default: false }
+            }) { throw Violation("Retired enforcement answered a waiter") }
+        } else {
+            let expectedHealth: HealthInputs? = switch result {
+            case .ok(let h), .migrated(let h, _, _): h
+            default: before.health
+            }
+            guard machine.health == expectedHealth else { throw Violation("Current enforcement recorded wrong health") }
+        }
+        let launches = commands.filter { $0 == .launch(.outcome(.connected)) }
+        guard launches.count == (expectLaunch ? 1 : 0) else { throw Violation("Wrong connected launch outcome") }
+        let transport = commands.filter { switch $0 { case .setTransportInterface, .reconnectTunnel: true; default: false } }
+        if case .migrated(_, let index, let affects) = result {
+            let bind = SessionCommand.setTransportInterface(index)
+            guard commands.first == bind, transport == [bind] ||
+                    (affects && transport == [bind, .reconnectTunnel(instance: lastInstance)] && commands.starts(with: transport)) else {
+                throw Violation("Wrong migration commands")
+            }
+        } else if !transport.isEmpty { throw Violation("Transport command without a migration") }
     }
 
-    private mutating func markEnforcementStale() {
-        for case .enforcement(let id) in outstanding { staleEnforcements.insert(id) }
-    }
-
-    private func checkTimer(_ id: TimerID, commands: [SessionCommand], wasAsleep: Bool) throws {
+    private func checkTimer(_ id: TimerID, commands: [SessionCommand]) throws {
         let machine = run.machine
         let acted: Bool
         switch id {
@@ -499,13 +592,14 @@ private struct Permutations {
         case .probeRetry: acted = commands.contains { if case .probe = $0 { return true }; return false }
         case .countdown:
             let alert = commands.contains { if case .ui(.alert) = $0 { return true }; return false }
-            acted = alert == !wasAsleep && machine.countdownShown == !wasAsleep
+            acted = alert && machine.countdownShown
         case .bootstrapRetry: throw Violation("Unexpected bootstrap timer without bootstrap servers")
         }
         if !acted { throw Violation("Current timer did not perform its transition: \(id)") }
     }
 
     func possible() -> [SessionEvent] {
+        let mode = projection?.mode ?? .split
         let id = ClientID(raw: nextClient)
         var events: [SessionEvent] = [.control(id, .stop), .control(id, .connect(mode: mode.opposite, configPath: nil)), .launcherCancel,
                                       .signal(15), .interface(.disconnect), .interface(.selectMode(mode.opposite)), .watchdogLost,
@@ -523,9 +617,8 @@ private struct Permutations {
             case .interface: events += [.interfaceReady(nil), .interfaceReady("interface failed")]
             case .start(let id): events.append(.tunnelStartFailed(instance: id, "The OpenVPN client could not start."))
             case .enforcement(let id):
-                var migrated = MachineRun.health
-                if migrated == projection?.health { migrated.transportAddresses = ["192.0.2.77"] }
-                let results: [EnforceResult] = [.ok(MachineRun.health), .migrated(migrated, physicalIndex: 5, transportAffecting: true),
+                let health = freshHealth()
+                let results: [EnforceResult] = [.ok(health), .migrated(health, physicalIndex: 5, transportAffecting: true),
                                                 .settling("settling"), .tunnelMissing, .failed("apply failed")]
                 events += (results + (cancelled ? [.cancelled] : [])).map { .enforced(transaction: id, $0) }
             case .protection(let id):
@@ -545,12 +638,25 @@ private struct Permutations {
     mutating func managedRestart() throws {
         for n in 0..<5 {
             if n > 0 { run.elapse(5) }
-            try step(.tunnel(instance: 1, .localTransportFailure))
+            try step(.tunnel(instance: 1, .localTransportFailure), beginsRestart: n == 4)
         }
+    }
+
+    private func freshHealth() -> HealthInputs {
+        var health = run.machine.health ?? MachineRun.health
+        var suffix = 1
+        while health.transportAddresses.contains("192.0.2.\(suffix)") { suffix += 1 }
+        health.transportAddresses.append("192.0.2.\(suffix)")
+        return health
     }
 
     func search(_ depth: Int) throws {
         guard !finished else { return }
+        var invalid = run
+        let id = outstanding.contains(.enforcement(highestEnforcement)) ? highestEnforcement + 1 : highestEnforcement
+        guard invalid.send(.enforced(transaction: id, .ok(freshHealth()))).isEmpty, invalid.machine.health == run.machine.health else {
+            throw Violation("Acted on an enforcement that was not outstanding")
+        }
         if lastInstance > 1 {
             var copy = run
             for input in [TunnelEvent.stopped, .connected(Fixtures.tunnel), .endpoint(request: nextRequest, address: "192.0.2.2")] {
@@ -632,7 +738,7 @@ extension MachineTests {
             #expect(teardown.outstanding.contains(.restore))
             seeds.append(teardown)
             try teardown.step(.restored(nil))
-            #expect(teardown.outstanding.contains(.retire))
+            #expect(teardown.outstanding.contains(.retire(keepEmpty: restart)))
             seeds.append(teardown)
         }
         for seed in seeds { try seed.search(3) }
@@ -663,7 +769,7 @@ extension MachineTests {
                     #expect(run.output.contains(.log(.event(name: name, isError: isError, isFatal: fatal, phase: .connected))))
                 }
                 if let message { #expect(run.output.contains(.emit(.error, message)) == foreground) }
-                try run.retireWorker()
+                try run.retireWorker(keepingEmpty: false)
                 let alert = foreground ? nil : message.map { Alert(style: .critical, message: $0) }
                 #expect(run.output.contains(.finishInterface(alert)) && run.output.last == .exit(message == nil ? 0 : 1))
             }
@@ -699,7 +805,7 @@ extension MachineTests {
         #expect(run.output == [.ui(.alert(Alert(style: .informational, message: "The estimated session time has elapsed. The server may end the connection soon.")))])
         run.send(.power(.willSleep))
         run.send(.power(.didWake))
-        try run.retireWorker()
+        try run.retireWorker(keepingEmpty: false)
         #expect(run.output.contains(.finishInterface(Alert(style: .critical, message: "VPN disconnected because your Mac slept. Reconnect when you are back online."))))
     }
 }
@@ -727,15 +833,15 @@ extension MachineTests {
                 #expect(!twice.output.contains { switch $0 { case .arm, .cancelNetwork: true; default: false } })
                 var fatal = run
                 fatal.tunnel(.state(.other, name: "TUN_SETUP_FAILED", info: "", isError: true, isFatal: true))
-                #expect(fatal.machine.stop?.origin == .failure(event: "TUN_SETUP_FAILED") && fatal.enforce(.cancelled) == [.withdrawDNS])
+                #expect(fatal.machine.stop?.origin == .failure(event: "TUN_SETUP_FAILED") && fatal.drain(.cancelled) == [.withdrawDNS])
                 var early = run
                 early.tunnel(.connected(MachineRun.newer))
                 #expect(!early.output.contains { switch $0 { case .enforce, .cancelNetwork: true; default: false } })
-                #expect(early.enforce(.ok(MachineRun.health)) == [.enforce(transaction: 2, .split, MachineRun.newer, signInPending: false)])
+                #expect(early.drain(.ok(MachineRun.retiredHealth)) == [.enforce(transaction: 2, .split, MachineRun.newer, signInPending: false)])
             }
             for result in MachineRun.obsoleteResults {
                 var branch = run
-                branch.enforce(result)
+                branch.drain(result)
                 let expected: [SessionCommand] = if case .migrated = result { [.setTransportInterface(8)] } else { [] }
                 #expect(branch.output == expected && branch.machine.stop == nil && branch.machine.health == nil)
                 #expect(branch.machine.timers[.stable] == nil && branch.machine.timers[.outage] == nil)
@@ -750,8 +856,8 @@ extension MachineTests {
             run.send(.timer(.connecting, token: replacement))
             let timeout: Message = "The VPN did not finish connecting in time. On public Wi-Fi, finish any captive-portal sign-in and wait for the network to stabilize, then try again."
             #expect(run.machine.stop?.failure == timeout)
-            run.enforce(.cancelled)
-            try run.retireWorker()
+            run.drain(.cancelled)
+            try run.retireWorker(keepingEmpty: false)
             #expect(run.output.contains(.launch(.outcome(.failed(timeout)))))
         }
         #expect(configuring.now == origin && configuring.wall == wall)
@@ -771,7 +877,7 @@ extension MachineTests {
                 run.tunnel(.connected(MachineRun.newer))
                 #expect(!run.output.contains(.cancelNetwork))
                 let health = run.machine.health
-                run.enforce(result)
+                run.drain(result)
                 #expect(run.output.last == .enforce(transaction: nextID, .split, MachineRun.newer, signInPending: false))
                 #expect(run.machine.health == health && run.machine.stop == nil && run.machine.transportHealth == nil)
                 if case .migrated = result {
@@ -787,13 +893,13 @@ extension MachineTests {
             }
         }
         for invalidate in [false, true] {
-            for result in [EnforceResult.ok(MachineRun.health), .cancelled] {
+            for result in [EnforceResult.ok(MachineRun.retiredHealth), .cancelled] {
                 var run = MachineRun()
                 run.start()
                 run.tunnel(.connected(Fixtures.tunnel))
                 if invalidate { run.tunnel(MachineRun.reconnecting) }
                 run.tunnel(.connected(Fixtures.tunnel))
-                #expect(run.enforce(result) == [.enforce(transaction: 2, .split, Fixtures.tunnel, signInPending: false)])
+                #expect(run.drain(result) == [.enforce(transaction: 2, .split, Fixtures.tunnel, signInPending: false)])
                 #expect(run.machine.startupOutcome == nil)
             }
         }
@@ -806,7 +912,7 @@ extension MachineTests {
         for delay in [0, 9, 1] {
             run.elapse(delay)
             run.tunnel(.connected(MachineRun.newer))
-            run.enforce(.migrated(MachineRun.health, physicalIndex: 8, transportAffecting: true))
+            run.drain(.migrated(MachineRun.retiredHealth, physicalIndex: 8, transportAffecting: true))
             #expect(run.output.contains(.setTransportInterface(8)))
             #expect(run.output.contains(.reconnectTunnel(instance: 1)) == (delay != 9))
         }
@@ -832,7 +938,7 @@ extension MachineTests {
         let second = try #require(run.machine.timers[.signIn])
         #expect(second != first && run.output.contains(.arm(.signIn, token: second, run.now + .seconds(60))))
         #expect(run.output.filter { $0 == .cancelNetwork }.count == 1 && run.machine.phase == .connecting(.authPending) && run.machine.timers[.connecting] == nil)
-        #expect(run.enforce(.ok(MachineRun.health)).isEmpty && run.machine.startupOutcome == nil)
+        #expect(run.drain(.ok(MachineRun.retiredHealth)).isEmpty && run.machine.startupOutcome == nil)
         #expect(run.send(.timer(.signIn, token: first)).isEmpty && run.machine.timers[.signIn] == second)
         run.elapse(60)
         run.send(.timer(.signIn, token: second))
@@ -860,14 +966,14 @@ extension MachineTests {
         for result in MachineRun.obsoleteResults {
             var branch = run
             let drained: [SessionCommand] = if case .migrated = result { [.setTransportInterface(8)] } else { [] }
-            #expect(branch.enforce(result) == drained && branch.machine.stop == nil && branch.machine.startupOutcome == nil && branch.machine.health == nil)
+            #expect(branch.drain(result) == drained && branch.machine.stop == nil && branch.machine.startupOutcome == nil && branch.machine.health == nil)
             #expect(branch.machine.phase == .connecting(.authPending) && branch.machine.timers[.signIn] == token && branch.machine.timers[.connecting] == nil)
             branch.tunnel(.connected(MachineRun.newer))
             #expect(branch.output.contains(.cancel(.signIn)) && branch.output.contains(.enforce(transaction: 2, .split, MachineRun.newer, signInPending: false)))
             let fresh = MachineRun.inputs(for: MachineRun.newer)
             #expect(branch.enforce(.ok(fresh)).contains(.launch(.outcome(.connected))) && branch.machine.health == fresh)
         }
-        run.enforce(.failed("x"))
+        run.drain(.failed("x"))
         run.send(.timer(.signIn, token: token))
         #expect(run.machine.stop?.failure == "The sign-in request expired before the VPN connection completed. Reconnect to start a new request.")
     }
@@ -878,7 +984,7 @@ extension MachineTests {
             run.connect()
             if restart {
                 run.managedRestart()
-                try run.retireWorker()
+                try run.retireWorker(keepingEmpty: true)
                 run.tunnel(.connected(Fixtures.tunnel))
             }
             run.tunnel(MachineRun.reconnecting)
@@ -886,14 +992,14 @@ extension MachineTests {
                 let outage = try #require(run.machine.timers[.outage])
                 #expect(run.output.contains(.arm(.outage, token: outage, run.now + .seconds(600))))
             }
-            run.enforce(.ok(MachineRun.health))
+            if restart { run.drain(.ok(MachineRun.retiredHealth)) }
+            else { run.enforce(.ok(MachineRun.health)) }
             #expect(run.machine.transportHealth == .reconnecting && run.machine.timers[.stable] == nil)
             run.tunnel(.connected(Fixtures.tunnel))
             if restart { run.enforce(.ok(MachineRun.health)) }
             let stable = try #require(run.machine.timers[.stable])
-            let native: Message = "OpenVPN reconnected. Verifying that the transport path remains stable."
-            #expect(run.machine.lastProjection?.detail == native && run.machine.lastView?.detail == native)
-            #expect(run.machine.transportHealth == .stabilizing && run.output.contains(.arm(.stable, token: stable, run.now + .seconds(60))))
+            #expect(run.machine.lastProjection?.detail == nil && run.machine.lastProjection?.transportHealth == .stabilizing)
+            #expect(run.output.contains(.arm(.stable, token: stable, run.now + .seconds(60))))
         }
     }
 
@@ -924,7 +1030,7 @@ extension MachineTests {
         var restart = MachineRun()
         restart.connect()
         restart.managedRestart()
-        try restart.retireWorker()
+        try restart.retireWorker(keepingEmpty: true)
         restart.send(.tunnelStartFailed(instance: 2, message))
         #expect(!restart.output.contains { if case .startTunnel = $0 { return true }; return false })
         #expect(restart.send(.dnsWithdrawn(nil)) == [.restore])
@@ -960,7 +1066,7 @@ extension MachineTests {
         run.elapse(43_140)
         #expect(try run.fire(.countdown).isEmpty && !run.machine.countdownShown)
         run.send(.power(.didWake))
-        try run.retireWorker()
+        try run.retireWorker(keepingEmpty: false)
         #expect(run.output.contains(.finishInterface(Alert(style: .critical, message: "VPN disconnected because your Mac slept. Reconnect when you are back online."))))
         var preparing = MachineRun()
         preparing.send(.signal(15))
@@ -997,11 +1103,12 @@ extension MachineTests {
                 return false
             })
             let fresh = MachineRun.inputs(for: MachineRun.newer)
-            for result in auditing ? [EnforceResult.tunnelMissing, .failed("x"), .ok(fresh)] : [] {
+            for result in auditing ? MachineRun.obsoleteResults : [] {
                 var drained = rebuild
-                #expect(drained.enforce(result).isEmpty && drained.machine.stop == nil && drained.machine.health == MachineRun.health)
+                let expected: [SessionCommand] = if case .migrated = result { [.setTransportInterface(8)] } else { [] }
+                #expect(drained.drain(result) == expected && drained.machine.stop == nil)
             }
-            if auditing { rebuild.enforce(.tunnelMissing) }
+            if auditing { rebuild.drain(.tunnelMissing) }
             var held = rebuild
             held.send(.networkChanged(.configuration))
             #expect(!held.output.contains { if case .enforce = $0 { return true }; return false })
@@ -1018,6 +1125,88 @@ extension MachineTests {
             #expect(rebuild.output.contains(.enforce(transaction: auditing ? 3 : 2, .split, MachineRun.newer, signInPending: false)))
             rebuild.enforce(.ok(fresh))
             #expect(rebuild.output.contains { if case .publish(let p?) = $0 { return p.health == fresh }; return false })
+        }
+    }
+}
+
+extension MachineTests {
+    @Test func teardownEntry() throws {
+        func checkEntry(_ run: MachineRun, cancellations: Int) {
+            let frames = run.output.filter { if case .publish = $0 { return true }; return false }
+            #expect(frames.count == 1 && frames.contains { if case .publish(let p?) = $0 { return p.phase == .disconnecting }; return false })
+            #expect(run.output.filter { $0 == .cancelNetwork }.count == cancellations)
+            if cancellations == 1 {
+                #expect(run.output.last == .cancelNetwork && !run.output.contains {
+                    switch $0 { case .withdrawDNS, .restore, .resolveEndpoint: true; default: false }
+                })
+            }
+        }
+
+        let address = "192.0.2.9"
+        let endpoint = TunnelEvent.endpoint(request: 3, address: address)
+        let denied: [SessionCommand] = [.resolveEndpoint(instance: 1, request: 3, allowed: false), .withdrawDNS]
+        var idle = MachineRun()
+        idle.connect()
+        var audit = idle
+        audit.send(.networkChanged(.configuration))
+        #expect(audit.tunnel(endpoint).isEmpty)
+        audit.send(.control(ClientID(raw: 1), .stop))
+        checkEntry(audit, cancellations: 1)
+        #expect(audit.drain(.tunnelMissing) == denied)
+
+        for restart in [false, true] {
+            var protecting = idle
+            #expect(protecting.tunnel(endpoint) == [.protectTransport(request: 3, address: address)])
+            if restart { protecting.managedRestart() } else { protecting.send(.signal(15)) }
+            checkEntry(protecting, cancellations: 1)
+            if restart {
+                protecting.send(.watchdogLost)
+                #expect(!protecting.output.contains(.cancelNetwork) && !protecting.output.contains(.withdrawDNS))
+            }
+            let result: TransportProtection = restart ? .cancelled : .ready(MachineRun.physical, transportAddresses: [address], migrated: false)
+            #expect(protecting.send(.transportProtected(request: 3, result)) == denied)
+        }
+
+        let config = try AppConfig(data: Data(#"{"dnsBootstrapServers":["1.1.1.1"]}"#.utf8))
+        var install = MachineRun(config: config, host: "192.0.2.12")
+        install.start()
+        install.auth()
+        install.tunnel(.info("WEB_AUTH::https://cwru.openvpn.com/login"))
+        #expect(install.send(.signInDNSChecked(generation: 1, sinkholed: true)) == [.installBootstrap(generation: 1)])
+        install.send(.signal(15))
+        checkEntry(install, cancellations: 1)
+        #expect(install.send(.bootstrapInstalled(generation: 1, error: nil)) == [.withdrawDNS])
+
+        var retired = idle
+        retired.send(.networkChanged(.configuration))
+        retired.tunnel(MachineRun.assignIP)
+        #expect(retired.output.filter { $0 == .cancelNetwork }.count == 1)
+        retired.send(.signal(15))
+        checkEntry(retired, cancellations: 0)
+        #expect(!retired.output.contains(.withdrawDNS) && retired.drain(.tunnelMissing) == [.withdrawDNS])
+        idle.send(.signal(15))
+        checkEntry(idle, cancellations: 0)
+        #expect(idle.output.last == .withdrawDNS)
+    }
+
+    @Test func retiredRollbackAfterWorkerExit() throws {
+        var restart = MachineRun()
+        restart.connect()
+        restart.request(.full, 1)
+        restart.request(.split, 2)
+        restart.enforce(.failed("original"))
+        restart.managedRestart()
+        #expect(restart.tunnel(.stopped).isEmpty)
+        let results: [EnforceResult] = [.ok(MachineRun.retiredHealth), .migrated(MachineRun.retiredHealth, physicalIndex: 8, transportAffecting: true),
+                                        .settling("x"), .failed("x"), .tunnelMissing, .cancelled]
+        for result in results {
+            var run = restart
+            #expect(run.drain(result) == [.withdrawDNS])
+            #expect(run.machine.restart == .managed && run.machine.stop == nil && run.machine.mode == .split)
+            #expect(run.machine.health == MachineRun.health && run.machine.lastProjection?.health == MachineRun.health)
+            try #require(run.send(.dnsWithdrawn(nil)) == [.restore])
+            try #require(run.send(.restored(nil)) == [.retire(keepEmpty: true)])
+            #expect(run.send(.retired(nil)).contains(.startTunnel(instance: 2, serverOverride: nil)))
         }
     }
 }
