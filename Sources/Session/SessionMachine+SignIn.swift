@@ -56,7 +56,7 @@ extension SessionMachine {
     }
 
     mutating func beginSignIn(_ info: String, at now: Instant) {
-        if phase == .connecting(.configuring) { invalidateConfiguration() }
+        if phase == .connecting(.configuring) { invalidateSnapshot() }
         if transportHealth == .stabilizing { degrade(.reconnecting, at: now) }
         if phase != .connected { phase = .connecting(.authPending) }
         cancel(.connecting)
@@ -79,7 +79,7 @@ extension SessionMachine {
             commands.append(.ui(.closeAuthentication))
             if hasBootstrap {
                 commands.append(.checkSignInDNS(generation: signInGeneration, host: url.host(percentEncoded: true)!))
-            } else { present(signInGeneration) }
+            } else { present(url, generation: signInGeneration) }
         }
     }
 
@@ -93,17 +93,16 @@ extension SessionMachine {
     }
 
     mutating func checkedDNS(_ generation: UInt64, sinkholed: Bool) {
-        guard generation == signInGeneration, signInURL != nil else { return }
+        guard generation == signInGeneration, let url = signInURL else { return }
         if sinkholed && work == nil {
             work = .bootstrap(generation)
             commands.append(.installBootstrap(generation: generation))
-        } else { present(generation) }
+        } else { present(url, generation: generation) }
     }
 
-    mutating func present(_ generation: UInt64) {
-        guard generation == signInGeneration, let signInURL else { return }
+    mutating func present(_ url: URL, generation: UInt64) {
         presenting = true
-        commands += [.ui(.authenticate(url: SignInURL.presentation(signInURL), ephemeral: intent.configuration.webAuthSessionMode == .ephemeral,
+        commands += [.ui(.authenticate(url: SignInURL.presentation(url), ephemeral: intent.configuration.webAuthSessionMode == .ephemeral,
                                        generation: generation)), .emit(.info, "Opening sign-in window.")]
     }
 

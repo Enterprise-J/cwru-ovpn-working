@@ -67,16 +67,19 @@ extension SessionMachine {
         cancel(.stable)
     }
 
-    mutating func stabilize(at now: Instant) {
+    static let nativeRecovery: Message = "OpenVPN reconnected. Verifying that the transport path remains stable."
+    static let verifiedRecovery: Message = "The VPN path was verified again. Checking that it remains stable."
+
+    mutating func stabilize(_ message: Message, at now: Instant) {
         guard let previous = transportHealth else { return }
         transportHealth = .stabilizing
-        diagnostic = .transport("The VPN path was verified again. Checking that it remains stable.")
-        if previous != .stabilizing || timers[.stable] == nil { arm(.stable, at: now + .seconds(60)) }
+        diagnostic = .transport(message)
+        if previous != .stabilizing { arm(.stable, at: now + .seconds(60)) }
         pending?.deferral = nil
     }
 
     mutating func reconnect(at now: Instant) {
-        guard workerLive, lastCoreReconnect.map({ now - $0 >= .seconds(10) }) ?? true else { return }
+        guard lastCoreReconnect.map({ now - $0 >= .seconds(10) }) ?? true else { return }
         lastCoreReconnect = now
         commands.append(.reconnectTunnel(instance: instance))
     }
@@ -127,8 +130,8 @@ extension SessionMachine {
             if !lastProbeHealthy { note("CWRU data-path check recovered via \(address: host).") }
             lastProbeHealthy = true
             probeConfirming = false
-            if transportHealth == .hostPathDegraded || transportHealth == .networkSettling { stabilize(at: now) }
-            reconsiderDeferral()
+            if transportHealth == .hostPathDegraded || transportHealth == .networkSettling { stabilize(Self.verifiedRecovery, at: now) }
+            else { reconsiderDeferral() }
             advance()
         } else if probeConfirming {
             probeConfirming = false

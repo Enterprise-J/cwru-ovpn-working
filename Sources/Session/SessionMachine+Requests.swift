@@ -93,12 +93,14 @@ extension SessionMachine {
             if connected { pending?.waiters += waiters } else { reply(waiters, .queuedUntilConnected(target)) }
         } else {
             reply(pending?.waiters ?? [], .superseded)
-            if applying == nil && target == mode {
+            if applying == nil && target == mode && pending?.target != mode {
                 pending = nil
                 reply(waiters, .pendingCancelled(current: mode, connected: connected))
             } else {
+                let repeatsCurrent = target == mode && pending?.target == target
                 pending = Request(target: target, waiters: connected ? waiters : [])
                 if !connected { reply(waiters, .queuedUntilConnected(target)) }
+                else if repeatsCurrent && work != nil { dispatchRequest() }
             }
         }
         advance()
@@ -116,7 +118,7 @@ extension SessionMachine {
         guard applying == nil, let request = pending, request.deferral == nil else { return }
         if transportBlocksSwitch {
             deferRequest(request, because: "the VPN connection is recovering")
-        } else {
+        } else if work == nil {
             applying = request
             pending = nil
             if request.target == .full { invalidateProbe() }
@@ -145,15 +147,12 @@ extension SessionMachine {
         } else {
             mode = request.target
             diagnostic = nil
-            if mode == .full && transportHealth == .hostPathDegraded { stabilize(at: now) }
             reply(request.waiters, .applied(mode))
             note("Mode switched to \(mode.modeDescription).")
             resetProbe()
             startProbe()
         }
-        reconsiderDeferral()
         scheduleAudit(at: now + .seconds(60), now: now)
-        publishStatus()
     }
 
     mutating func switchFailed(_ result: EnforceResult, reason: Message, at now: Instant) {
@@ -166,8 +165,6 @@ extension SessionMachine {
             fail("MODE_SWITCH_FAILED", text)
         } else if case .failed = result {
             rollback = reason
-            enforce(mode, for: .rollback)
-            publishStatus()
         } else {
             applying = nil
             if pending != nil { reply(request.waiters, .superseded) }
@@ -176,13 +173,15 @@ extension SessionMachine {
                 deferRequest(request, because: why)
             }
             scheduleAudit(at: now + .seconds(3), now: now)
-            publishStatus()
         }
     }
 
     mutating func prepareRequestsForRestart() {
-        if let request = applying, rollback == nil {
-            if pending == nil { pending = request }
+        if let request = applying, work != .enforce(.rollback) {
+            if let rollback {
+                reply(request.waiters, .rolledBack(rollback))
+                self.rollback = nil
+            } else if pending == nil { pending = request }
             else { reply(request.waiters, .superseded) }
             applying = nil
         }

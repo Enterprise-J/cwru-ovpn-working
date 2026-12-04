@@ -149,7 +149,7 @@ package struct SessionMachine: Sendable {
             if work == .bootstrap(generation) {
                 work = nil
                 if let error { note("Could not install scoped resolver files for the sign-in host: \(error)") }
-                present(generation)
+                if generation == signInGeneration, let url = signInURL { present(url, generation: generation) }
                 advance()
             }
         case .transportProtected(let request, let result):
@@ -253,9 +253,19 @@ package struct SessionMachine: Sendable {
                 return
             }
             guard liveTunnelPhase else { return }
+            if phase == .connecting(.configuring) && (state == .assignIP || state == .reconnecting) {
+                invalidateSnapshot()
+                phase = .connecting(.handshake)
+                arm(.connecting, at: now + .seconds(60))
+            }
             switch state {
             case .disconnected: latch(.failure(event: "DISCONNECTED"))
             case .authPending: beginSignIn(info, at: now)
+            case .assignIP where phase == .connected:
+                if tunnel != nil {
+                    invalidateSnapshot()
+                    degrade(.reconnecting, at: now)
+                }
             case .assignIP, .getConfig, .addRoutes:
                 guard case .connecting = phase else { return }
                 handshakeObserved = true
@@ -264,11 +274,7 @@ package struct SessionMachine: Sendable {
                     commands.append(.emit(.info, "Sign-in complete. Finalizing connection."))
                 }
             case .reconnecting:
-                if phase == .connecting(.configuring) {
-                    invalidateConfiguration()
-                    phase = .connecting(.handshake)
-                    arm(.connecting, at: now + .seconds(60))
-                } else if phase == .connected {
+                if phase == .connected {
                     degrade(.reconnecting, at: now)
                     scheduleAudit(at: now, now: now)
                     advance()
@@ -280,12 +286,12 @@ package struct SessionMachine: Sendable {
         case .connected(let snapshot):
             guard liveTunnelPhase else { return }
             tunnel = snapshot
+            invalidateProbe()
             closeSignIn()
             cancel(.signIn)
             if phase == .connected {
-                supersede(.audit)
-                invalidateProbe()
-                stabilize(at: now)
+                supersede()
+                stabilize(Self.nativeRecovery, at: now)
                 scheduleAudit(at: now, now: now)
                 advance()
             } else {
@@ -293,7 +299,7 @@ package struct SessionMachine: Sendable {
                 cancel(.connecting)
                 cancel(.bootstrapRetry)
                 publishStatus()
-                supersede(.configuration)
+                supersede()
                 advance()
             }
         case .info(let text):
@@ -333,6 +339,7 @@ package struct SessionMachine: Sendable {
     mutating func beginTeardown(restart reason: RestartKind?) {
         restart = reason
         if case .tearingDown = phase {
+            if work == .enforce(.rollback) { commands.append(.cancelNetwork) }
             cancel(.outage)
             publishStatus()
             return
@@ -343,7 +350,7 @@ package struct SessionMachine: Sendable {
         }
         let wasPreparing = phase == .preparing && stop?.failure != nil
         phase = .tearingDown(armed ? (wasPreparing ? .restoring : .withdrawingDNS) : .retiring)
-        for id in TimerID.allCases where id != .workerStop && !(reason != nil && id == .outage) { cancel(id) }
+        for id in TimerID.allCases where id != .workerStop && id != .probeRetry && !(reason != nil && id == .outage) { cancel(id) }
         auditDeadline = nil
         auditDue = false
         resetProbe()
@@ -351,17 +358,19 @@ package struct SessionMachine: Sendable {
         commands.append(.sleepAssertion(false))
         closeSignIn(force: true)
         publishStatus()
-        if work == nil { denyEndpoint() }
-        else if work != .obsoleteEnforcement { commands.append(.cancelNetwork) }
+        if work != nil && work != .obsoleteEnforcement && !(reason != nil && work == .enforce(.rollback)) {
+            commands.append(.cancelNetwork)
+        }
     }
 
-    mutating func invalidateConfiguration() {
+    mutating func invalidateSnapshot() {
         tunnel = nil
-        supersede(.configuration)
+        invalidateProbe()
+        supersede()
     }
 
-    private mutating func supersede(_ purpose: Enforcement) {
-        if work == .enforce(purpose) {
+    private mutating func supersede() {
+        if case .enforce = work {
             work = .obsoleteEnforcement
             commands.append(.cancelNetwork)
         }
@@ -384,6 +393,9 @@ package struct SessionMachine: Sendable {
             case .retiring: if !preparingProfile { retire(keepEmpty: false) }
             case .stoppingWorker: break
             }
+        } else if let applying, tunnel != nil {
+            if rollback == nil { enforce(applying.target, for: .applying) }
+            else { enforce(mode, for: .rollback) }
         } else if let endpoint = pendingEndpoint {
             work = .endpoint(endpoint.request)
             commands.append(.protectTransport(request: endpoint.request, address: endpoint.address))
@@ -391,7 +403,7 @@ package struct SessionMachine: Sendable {
             enforce(mode, for: .configuration)
         } else if phase == .connected {
             dispatchRequest()
-            if work == nil && auditDue {
+            if work == nil && auditDue && tunnel != nil {
                 auditDue = false
                 enforce(mode, for: .audit)
             }
@@ -431,7 +443,7 @@ package struct SessionMachine: Sendable {
                     connectedAt = wallNow
                     countdownDeadline = now + .seconds(SessionPresentation.estimatedSessionCountdownInterval)
                 }
-                stabilize(at: now)
+                stabilize(Self.nativeRecovery, at: now)
                 publish(projection)
                 if startupOutcome == nil {
                     startupOutcome = .connected
@@ -445,11 +457,10 @@ package struct SessionMachine: Sendable {
                 commands.append(.emit(.info, "Connected."))
             case .applying, .rollback: switchSucceeded(at: now)
             case .audit:
-                if transportHealth == .networkSettling { stabilize(at: now) }
-                reconsiderDeferral()
+                if transportHealth == .networkSettling { stabilize(Self.verifiedRecovery, at: now) }
+                else { reconsiderDeferral() }
                 scheduleAudit(at: now + .seconds(60), now: now)
                 startProbe()
-                publishStatus()
             }
         case .cancelled, .failed, .settling, .tunnelMissing:
             let reason: Message = switch result {
@@ -525,7 +536,6 @@ package struct SessionMachine: Sendable {
             cancel(.outage)
             budget = nil
             localFailures = nil
-            publishStatus()
             advance()
         case .countdown:
             guard !asleep else { return }
