@@ -149,4 +149,3 @@ final class FileNetwork: SystemNetwork, Sendable {
     func refreshDHCP(serviceID: String) throws { try mutate { try model.refreshDHCP(serviceID: serviceID) } }
     func changes() -> AsyncStream<NetworkChange> { model.changes() }
 }
-

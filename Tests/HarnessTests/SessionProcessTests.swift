@@ -203,7 +203,11 @@ private struct Harness: Sendable {
             #expect(a.status == 0 || a.output.contains(busy) || a.output.contains("ended before connecting"))
             #expect(b.status == 0 || b.output.contains(busy) || b.output.contains("No active"))
             #expect(c.status == 0 || c.output.contains("running") || c.output.contains("active"))
-            if case .loaded = JournalStore.read(in: h.root) { try await h.stop() }
+            if case .loaded = JournalStore.read(in: h.root) {
+                try await h.stop()
+            } else if b.output.contains("Disconnected.") {
+                try Fixtures.waitForExit(h.stamp("controller").pid)
+            }
             _ = try LifecycleLock(in: h.root)
             try h.cleanNames()
         }
@@ -326,9 +330,9 @@ private struct Harness: Sendable {
             try #require(start.status == 1 && start.output.contains("The OpenVPN client could not start."), "\(start.output)")
             #expect(try Data(contentsOf: h.base.appending(path: "worker-1")) == Data([10]))
             #expect(try Fixtures.entryIsAbsent(at: h.base.appending(path: "stop-1", directoryHint: .notDirectory).path(percentEncoded: false)))
+            try Fixtures.waitForExit(h.stamp("controller").pid)
             try await h.baseline()
             try h.cleanNames()
         }
     }
 }
-

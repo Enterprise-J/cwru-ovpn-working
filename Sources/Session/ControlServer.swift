@@ -109,4 +109,3 @@ import SystemAccess
         flushing.notify(queue: .main) { MainActor.assumeIsolated { completion() } }
     }
 }
-

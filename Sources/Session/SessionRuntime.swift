@@ -218,7 +218,7 @@ final class SessionOutput: Sendable {
                 finishing.enter()
                 launch.finish(until: deadline) { [finishing] in finishing.leave() }
             }
-            finishing.notify(queue: SessionOutput.queue) { [log = output.log, lock] in
+            finishing.notify(queue: SessionOutput.queue) { @Sendable [log = output.log, lock] in
                 withExtendedLifetime(lock) {
                     do { try LocalSocket.unlink(name: StateRoot.controlSocketName, in: deps.root) }
                     catch { log.append(.note(Message(error), phase: nil)) }
@@ -240,4 +240,3 @@ final class SessionOutput: Sendable {
         return !answers.isEmpty && answers.allSatisfy(HostResolver.isUnusable)
     }
 }
-

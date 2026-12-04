@@ -92,4 +92,3 @@ package final class EventLog: Sendable {
         } catch let error as SystemFailure where error.code == ENOENT { return [] }
     }
 }
-

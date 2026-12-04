@@ -430,4 +430,3 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
         return outcome
     }
 }
-
