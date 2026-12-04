@@ -48,21 +48,14 @@ extension SessionMachine {
         }
     }
 
-    mutating func clearTransportDetail() {
-        if case .transport = diagnostic { diagnostic = nil }
-    }
-
     mutating func degrade(_ health: TransportHealth, at now: Instant) {
         if degradedSince == nil {
             degradedSince = now
             arm(.outage, at: now + .seconds(600))
         }
         if transportHealth == nil || transportHealth!.precedence < health.precedence {
-            clearTransportDetail()
             transportHealth = health
-            if health == .hostPathDegraded {
-                diagnostic = .transport("The CWRU split-tunnel data path remains unavailable after route and DNS checks.")
-            }
+            transportDetail = health == .hostPathDegraded ? "The CWRU split-tunnel data path remains unavailable after route and DNS checks." : nil
         }
         cancel(.stable)
     }
@@ -74,7 +67,7 @@ extension SessionMachine {
         pending?.deferral = nil
         guard let previous = transportHealth else { return }
         transportHealth = .stabilizing
-        diagnostic = .transport(message)
+        transportDetail = message
         if previous != .stabilizing { arm(.stable, at: now + .seconds(60)) }
     }
 

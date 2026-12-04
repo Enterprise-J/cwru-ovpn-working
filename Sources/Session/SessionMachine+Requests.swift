@@ -140,10 +140,10 @@ extension SessionMachine {
                 reply(reverse.waiters, .applied(mode))
                 pending = nil
             }
-            diagnostic = .session(rollback)
+            sessionDetail = rollback
         } else {
             mode = request.target
-            if case .session = diagnostic { diagnostic = nil }
+            sessionDetail = nil
             reply(request.waiters, .applied(mode))
             note("Mode switched to \(mode.modeDescription).")
             resetProbe()

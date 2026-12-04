@@ -13,13 +13,6 @@ package struct SessionMachine: Sendable {
         case enforce(Enforcement), retiredEnforcement, bootstrap(UInt64), endpoint(UInt64), withdraw, restore, retire(keepEmpty: Bool)
     }
 
-    enum Diagnostic: Sendable {
-        case transport(Message), session(Message)
-        var message: Message {
-            switch self { case .transport(let text), .session(let text): text }
-        }
-    }
-
     let installedExecutable: String
     let session: UUID, intent: ConnectIntent, foreground: Bool, stamp: ProcessStamp, startedAt: Date
     var phase = Phase.preparing
@@ -32,8 +25,9 @@ package struct SessionMachine: Sendable {
     var startupOutcome: StartupOutcome?, pendingAlert: Alert?
     var instance: UInt64 = 0, transaction: UInt64 = 0
     var work: Work?
-    var tunnel: TunnelSnapshot?, health: HealthInputs?, diagnostic: Diagnostic?
-    var detail: Message? { diagnostic?.message }
+    var tunnel: TunnelSnapshot?, health: HealthInputs?
+    var sessionDetail: Message?, transportDetail: Message?
+    var detail: Message? { sessionDetail ?? transportDetail }
     var pending: Request?, applying: Request?, rollback: Message?
     var stopWaiters: [ClientID] = []
     var pendingEndpoint: (request: UInt64, address: String)?
@@ -328,7 +322,7 @@ package struct SessionMachine: Sendable {
         }
         note("Stopping VPN: \(reason).")
         if let failure {
-            diagnostic = .session(failure)
+            sessionDetail = failure
             if foreground { commands.append(.emit(.error, failure)) }
             else if startupOutcome != nil { pendingAlert = Alert(style: .critical, message: failure) }
         }
@@ -345,7 +339,8 @@ package struct SessionMachine: Sendable {
         }
         if reason != nil {
             prepareRequestsForRestart()
-            diagnostic = nil
+            sessionDetail = nil
+            transportDetail = nil
         }
         let wasPreparing = phase == .preparing && stop?.failure != nil
         phase = .tearingDown(armed ? (wasPreparing ? .restoring : .withdrawingDNS) : .retiring)
@@ -531,7 +526,7 @@ package struct SessionMachine: Sendable {
             fail("TRANSPORT_OUTAGE", "VPN recovery did not complete within 10 minutes. Disconnecting to restore normal network settings. Reconnect when the network is stable.")
         case .stable:
             transportHealth = nil
-            clearTransportDetail()
+            transportDetail = nil
             degradedSince = nil
             cancel(.outage)
             budget = nil

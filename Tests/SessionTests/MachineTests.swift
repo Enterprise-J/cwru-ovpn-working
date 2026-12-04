@@ -85,9 +85,14 @@ struct MachineRun {
         return send(.timer(timer, token: token))
     }
 
-    @discardableResult mutating func retireWorker() -> [SessionCommand] {
+    @discardableResult mutating func retireWorker() throws -> [SessionCommand] {
+        let worker = machine.instance
         var cleanup = send(.dnsWithdrawn(nil))
-        cleanup += tunnel(.stopped)
+        let token = try #require(machine.timers[.workerStop])
+        try #require(cleanup == [.stopTunnel(instance: worker), .arm(.workerStop, token: token, now + .seconds(5))])
+        let stopped = send(.tunnel(instance: worker, .stopped))
+        try #require(stopped == [.cancel(.workerStop), .restore])
+        cleanup += stopped
         cleanup += send(.restored(nil))
         cleanup += send(.retired(nil))
         return cleanup
@@ -161,7 +166,7 @@ struct MachineTests {
         #expect(run.output.last == .retire(keepEmpty: false))
     }
 
-    @Test func newerConfigurationAndCancellation() {
+    @Test func newerConfigurationAndCancellation() throws {
         var run = MachineRun()
         run.start()
         run.tunnel(.connected(Fixtures.tunnel))
@@ -171,7 +176,7 @@ struct MachineTests {
         #expect(run.enforce(.cancelled) == [.enforce(transaction: 2, .split, newer, signInPending: false)])
         run.send(.launcherCancel)
         run.enforce(.ok(MachineRun.inputs(for: newer)))
-        run.retireWorker()
+        try run.retireWorker()
         #expect(run.output.contains(.launch(.outcome(.cancelled))))
         #expect(run.output.last == .exit(1))
     }
@@ -324,7 +329,11 @@ private struct Permutations {
                 continue
             case .cancelNetwork:
                 guard !cancelled, outstanding.contains(where: {
-                    switch $0 { case .enforcement, .protection: true; default: false }
+                    switch $0 {
+                    case .enforcement(let id): staleEnforcements.contains(id)
+                    case .protection: true
+                    default: false
+                    }
                 }) else { throw Violation("Duplicate or unrequested network cancellation") }
                 cancelled = true
                 continue
@@ -364,6 +373,7 @@ private struct Permutations {
     mutating func step(_ event: SessionEvent) throws {
         var completed: Effect?, ready: (request: UInt64, index: UInt32)?
         let prior = run.machine
+        let previouslyStale = staleEnforcements
         if case .tunnel(let id, let input) = event {
             outstanding.remove(.start(id))
             if id == worker && !tearingDown && !stopped {
@@ -427,17 +437,26 @@ private struct Permutations {
         let commands = run.send(event)
         guard stopped == (run.machine.stop != nil) else { throw Violation("Wrong stop latch for \(event)") }
         if stale {
-            let forbidden = commands.contains {
+            guard run.machine.mode == prior.mode, run.machine.health == prior.health, run.machine.lastProjection?.health == projection?.health else {
+                throw Violation("Retired enforcement changed mode or health")
+            }
+            if tearingDown {
+                var expected: [SessionCommand] = []
+                if let endpoint { expected.append(.resolveEndpoint(instance: lastInstance, request: endpoint, allowed: false)) }
+                expected.append(.withdrawDNS)
+                guard commands == expected else { throw Violation("Retired teardown enforcement emitted \(commands), expected \(expected)") }
+            } else if commands.contains(where: {
                 switch $0 {
                 case .launch(.outcome(.connected)), .control(_, .applied, _), .control(_, .rolledBack, _), .control(_, .failed, _): true
                 default: false
                 }
-            }
-            guard !forbidden, run.machine.mode == prior.mode, run.machine.health == prior.health else {
-                throw Violation("Obsolete enforcement committed a result")
-            }
+            }) { throw Violation("Retired enforcement answered a waiter or committed startup") }
         }
         try observe(commands, ready: ready)
+        if !staleEnforcements.isSubset(of: previouslyStale) {
+            guard commands.contains(.cancelNetwork) else { throw Violation("First retirement did not cancel the outstanding enforcement") }
+            if tearingDown && commands.last != .cancelNetwork { throw Violation("Teardown cancellation was not its last command") }
+        }
         if case .timer(let id, let token) = event, prior.timers[id] == token {
             try checkTimer(id, commands: commands, wasAsleep: prior.asleep)
         }
@@ -504,7 +523,9 @@ private struct Permutations {
             case .interface: events += [.interfaceReady(nil), .interfaceReady("interface failed")]
             case .start(let id): events.append(.tunnelStartFailed(instance: id, "The OpenVPN client could not start."))
             case .enforcement(let id):
-                let results: [EnforceResult] = [.ok(MachineRun.health), .migrated(MachineRun.health, physicalIndex: 5, transportAffecting: true),
+                var migrated = MachineRun.health
+                if migrated == projection?.health { migrated.transportAddresses = ["192.0.2.77"] }
+                let results: [EnforceResult] = [.ok(MachineRun.health), .migrated(migrated, physicalIndex: 5, transportAffecting: true),
                                                 .settling("settling"), .tunnelMissing, .failed("apply failed")]
                 events += (results + (cancelled ? [.cancelled] : [])).map { .enforced(transaction: id, $0) }
             case .protection(let id):
@@ -620,7 +641,7 @@ extension MachineTests {
 
 
 extension MachineTests {
-    @Test func fatalEventsAndDetachedAlerts() {
+    @Test func fatalEventsAndDetachedAlerts() throws {
         let cases: [(TunnelEvent, Message?)] = [
             (.state(.authFailed, name: "AUTH_FAILED", info: "never copy this", isError: true, isFatal: true),
              "VPN disconnected because authentication failed. Reconnect to sign in again."),
@@ -642,7 +663,7 @@ extension MachineTests {
                     #expect(run.output.contains(.log(.event(name: name, isError: isError, isFatal: fatal, phase: .connected))))
                 }
                 if let message { #expect(run.output.contains(.emit(.error, message)) == foreground) }
-                run.retireWorker()
+                try run.retireWorker()
                 let alert = foreground ? nil : message.map { Alert(style: .critical, message: $0) }
                 #expect(run.output.contains(.finishInterface(alert)) && run.output.last == .exit(message == nil ? 0 : 1))
             }
@@ -678,7 +699,7 @@ extension MachineTests {
         #expect(run.output == [.ui(.alert(Alert(style: .informational, message: "The estimated session time has elapsed. The server may end the connection soon.")))])
         run.send(.power(.willSleep))
         run.send(.power(.didWake))
-        run.retireWorker()
+        try run.retireWorker()
         #expect(run.output.contains(.finishInterface(Alert(style: .critical, message: "VPN disconnected because your Mac slept. Reconnect when you are back online."))))
     }
 }
@@ -730,7 +751,7 @@ extension MachineTests {
             let timeout: Message = "The VPN did not finish connecting in time. On public Wi-Fi, finish any captive-portal sign-in and wait for the network to stabilize, then try again."
             #expect(run.machine.stop?.failure == timeout)
             run.enforce(.cancelled)
-            run.retireWorker()
+            try run.retireWorker()
             #expect(run.output.contains(.launch(.outcome(.failed(timeout)))))
         }
         #expect(configuring.now == origin && configuring.wall == wall)
@@ -795,14 +816,28 @@ extension MachineTests {
         var run = MachineRun()
         run.start()
         run.auth()
+        let first = try #require(run.machine.timers[.signIn])
         run.tunnel(.info("WEB_AUTH::https://cwru.openvpn.com/"))
         run.tunnel(.connected(Fixtures.tunnel))
         let close = try #require(run.output.firstIndex(of: .ui(.closeAuthentication)))
         let published = try #require(run.output.firstIndex { if case .publish(let p?) = $0 { return p.phase == .connecting && p.gatewayHost == Fixtures.tunnel.serverHost }; return false })
         let shown = try #require(run.output.firstIndex { if case .ui(.status(let v)) = $0 { return v.phase == .connecting && !v.canRetrySignIn }; return false })
         let enforcement = try #require(run.output.firstIndex(of: .enforce(transaction: 1, .split, Fixtures.tunnel, signInPending: false)))
+        #expect(run.output.contains(.cancel(.signIn)) && run.machine.timers[.signIn] == nil)
         #expect(close < published && published < shown && shown < enforcement)
         #expect(run.send(.interface(.retrySignIn)).isEmpty)
+
+        run.elapse(3)
+        run.auth("timeout 60")
+        let second = try #require(run.machine.timers[.signIn])
+        #expect(second != first && run.output.contains(.arm(.signIn, token: second, run.now + .seconds(60))))
+        #expect(run.output.filter { $0 == .cancelNetwork }.count == 1 && run.machine.phase == .connecting(.authPending) && run.machine.timers[.connecting] == nil)
+        #expect(run.enforce(.ok(MachineRun.health)).isEmpty && run.machine.startupOutcome == nil)
+        #expect(run.send(.timer(.signIn, token: first)).isEmpty && run.machine.timers[.signIn] == second)
+        run.elapse(60)
+        run.send(.timer(.signIn, token: second))
+        #expect(run.machine.stop?.origin == .failure(event: "AUTH_TIMEOUT"))
+        #expect(run.machine.stop?.failure == "The sign-in request expired before the VPN connection completed. Reconnect to start a new request.")
 
         var endpoint = MachineRun()
         endpoint.start()
@@ -843,7 +878,7 @@ extension MachineTests {
             run.connect()
             if restart {
                 run.managedRestart()
-                run.retireWorker()
+                try run.retireWorker()
                 run.tunnel(.connected(Fixtures.tunnel))
             }
             run.tunnel(MachineRun.reconnecting)
@@ -889,7 +924,7 @@ extension MachineTests {
         var restart = MachineRun()
         restart.connect()
         restart.managedRestart()
-        restart.retireWorker()
+        try restart.retireWorker()
         restart.send(.tunnelStartFailed(instance: 2, message))
         #expect(!restart.output.contains { if case .startTunnel = $0 { return true }; return false })
         #expect(restart.send(.dnsWithdrawn(nil)) == [.restore])
@@ -925,7 +960,7 @@ extension MachineTests {
         run.elapse(43_140)
         #expect(try run.fire(.countdown).isEmpty && !run.machine.countdownShown)
         run.send(.power(.didWake))
-        run.retireWorker()
+        try run.retireWorker()
         #expect(run.output.contains(.finishInterface(Alert(style: .critical, message: "VPN disconnected because your Mac slept. Reconnect when you are back online."))))
         var preparing = MachineRun()
         preparing.send(.signal(15))
