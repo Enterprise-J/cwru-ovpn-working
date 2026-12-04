@@ -253,9 +253,13 @@ struct TransportAndSignInTests {
             run.request(mode.opposite, 1)
             #expect(run.machine.lastProjection?.pendingMode == mode.opposite)
             var deferred = run
-            for result in [EnforceResult.settling("unavailable"), .tunnelMissing] {
+            let deferrals: [(EnforceResult, Message)] = [(.settling("unavailable"), "the physical network is still settling"),
+                                                         (.tunnelMissing, "tunnel interface utun3 is unavailable")]
+            for (result, reason) in deferrals {
                 var branch = deferred
                 branch.enforce(result)
+                let notes = branch.output.filter { if case .log(.note) = $0 { return true }; return false }
+                #expect(notes == [.log(.note("Deferred mode switch to \(mode.opposite.modeDescription) because \(reason).", phase: .connected))])
                 #expect(branch.machine.lastProjection?.pendingMode == mode.opposite && branch.machine.lastView?.pendingMode == mode.opposite)
                 #expect(branch.machine.pending?.deferral != nil && branch.machine.pending?.waiters == [])
                 #expect(branch.output.contains { if case .control(id, .deferred, close: true) = $0 { return true }; return false })
@@ -656,6 +660,10 @@ extension TransportAndSignInTests {
         commands.filter { if case .control = $0 { return true }; return false }
     }
 
+    private func workerStarts(_ commands: [SessionCommand]) -> [SessionCommand] {
+        commands.filter { if case .startTunnel = $0 { return true }; return false }
+    }
+
     private func enforcements(_ commands: [SessionCommand]) -> [SessionCommand] {
         commands.filter { if case .enforce = $0 { return true }; return false }
     }
@@ -748,8 +756,9 @@ extension TransportAndSignInTests {
                 #expect(replies(failed.output).isEmpty && failed.output.last == .exit(1))
             }
             try #require(run.send(.restored(nil)) == [.retire(keepEmpty: true)])
-            run.send(.retired(nil))
-            run.tunnel(.connected(MachineRun.newer))
+            let resumed = run.send(.retired(nil))
+            try #require(workerStarts(resumed) == [.startTunnel(instance: 2, serverOverride: nil)])
+            run.send(.tunnel(instance: 2, .connected(MachineRun.newer)))
             let commit = run.machine.transaction
             run.enforce(.ok(MachineRun.inputs(for: MachineRun.newer)))
             #expect(enforcements(run.output) == (retained ? [.enforce(transaction: commit + 1, .full, MachineRun.newer, signInPending: false)] : []))
@@ -1294,7 +1303,11 @@ private struct SwitchTrace {
         let logged = run.output.filter { if case .log(.note) = $0 { return true }; return false }
         let alerts = run.output.filter { if case .ui(.alert) = $0 { return true }; return false }
         let controls = run.output.filter { if case .control = $0 { return true }; return false }
-        #expect(logged == notes.map { .log(.note($0, phase: .connected)) })
+        let expectedNotes: [SessionCommand] = notes.map { .log(.note($0, phase: .connected)) }
+        #expect(logged == expectedNotes)
+        if expectedNotes.count == 2, let stop = run.output.firstIndex(of: expectedNotes[0]) {
+            #expect(run.output[stop...].starts(with: expectedNotes))
+        }
         #expect(alerts == warnings.map { .ui(.alert(Alert(style: .warning, message: $0))) })
         #expect(controls == replies)
     }
@@ -1360,10 +1373,11 @@ extension TransportAndSignInTests {
         trace.run.send(.enforced(transaction: 4, .ok(fresh)))
         trace.check(pending: .full, transport: .stabilizing, gateway: newer.serverHost, health: fresh, detail: "original",
                     replies: [SwitchTrace.reply(1, .rolledBack("original"))])
-        #expect(trace.run.output.contains(.enforce(transaction: 5, .full, newer, signInPending: false)))
+        try #require(enforcements(trace.run.output) == [.enforce(transaction: 5, .full, newer, signInPending: false)])
         trace.run.send(.enforced(transaction: 5, .ok(fresh)))
         trace.check(mode: .full, transport: .stabilizing, gateway: newer.serverHost, health: fresh, notes: ["Mode switched to full-tunnel."],
                     replies: [SwitchTrace.reply(2, .applied(.full))])
+        #expect(enforcements(trace.run.output) == [.enforce(transaction: 6, .full, newer, signInPending: false)])
         #expect(trace.run.machine.work == .enforce(.audit))
         trace.run.elapse(60)
         try trace.run.fire(.stable)
@@ -1485,6 +1499,67 @@ extension TransportAndSignInTests {
         joined.check(notes: ["Mode switch failed: original"])
         joined.run.send(.enforced(transaction: 3, .ok(MachineRun.health)))
         joined.check(detail: "original", warnings: ["Mode switch failed: original"], replies: [SwitchTrace.reply(1, .rolledBack("original"))])
+    }
+
+    @Test func menuSwitchAfterWaitingForConnection() throws {
+        enum Waiting: CaseIterable { case handshake, applyingAtRestart, deferredAtRestart }
+        for waiting in Waiting.allCases {
+            var run = MachineRun()
+            func checkReports(_ batch: [SessionCommand], alerts: [SessionCommand] = []) {
+                #expect(batch.filter { if case .ui(.alert) = $0 { return true }; return false } == alerts)
+                #expect(replies(batch).isEmpty)
+            }
+            @discardableResult func send(_ event: SessionEvent) -> [SessionCommand] {
+                let batch = run.send(event)
+                checkReports(batch)
+                return batch
+            }
+
+            run.start()
+            if waiting == .handshake { send(SwitchTrace.menu) }
+            let firstConfiguration = send(.tunnel(instance: 1, .connected(Fixtures.tunnel)))
+            try #require(enforcements(firstConfiguration) == [.enforce(transaction: 1, .split, Fixtures.tunnel, signInPending: false)])
+            let connected = send(.enforced(transaction: 1, .ok(MachineRun.health)))
+            let dispatched: [SessionCommand], switchID: UInt64, snapshot: TunnelSnapshot
+            if waiting == .handshake {
+                dispatched = connected
+                switchID = 2
+                snapshot = Fixtures.tunnel
+            } else {
+                if waiting == .deferredAtRestart {
+                    let audit = send(.tunnel(instance: 1, MachineRun.reconnecting))
+                    try #require(enforcements(audit) == [.enforce(transaction: 2, .split, Fixtures.tunnel, signInPending: false)])
+                    send(SwitchTrace.menu)
+                    let deferred = send(.enforced(transaction: 2, .ok(MachineRun.health)))
+                    try #require(deferred.contains(.log(.note(SwitchTrace.deferredNote, phase: .connected))))
+                } else {
+                    let applying = send(SwitchTrace.menu)
+                    try #require(enforcements(applying) == [.enforce(transaction: 2, .full, Fixtures.tunnel, signInPending: false)])
+                }
+                for failure in 1...5 {
+                    if failure > 1 { run.elapse(5) }
+                    send(.tunnel(instance: 1, .localTransportFailure))
+                }
+                if waiting == .applyingAtRestart {
+                    try #require(run.output.last == .cancelNetwork)
+                    send(.enforced(transaction: 2, .cancelled))
+                }
+                try #require(run.output.last == .withdrawDNS)
+                let handoff = try run.retireWorker(keepingEmpty: true)
+                checkReports(handoff)
+                try #require(workerStarts(handoff) == [.startTunnel(instance: 2, serverOverride: nil)])
+                snapshot = MachineRun.newer
+                let configuration = send(.tunnel(instance: 2, .connected(snapshot)))
+                try #require(enforcements(configuration) == [.enforce(transaction: 3, .split, snapshot, signInPending: false)])
+                dispatched = send(.enforced(transaction: 3, .ok(MachineRun.inputs(for: snapshot))))
+                switchID = 4
+            }
+            try #require(enforcements(dispatched) == [.enforce(transaction: switchID, .full, snapshot, signInPending: false)])
+            let failed = send(.enforced(transaction: switchID, .failed("d")))
+            try #require(enforcements(failed) == [.enforce(transaction: switchID + 1, .split, snapshot, signInPending: false)])
+            let restored = run.send(.enforced(transaction: switchID + 1, .ok(MachineRun.inputs(for: snapshot))))
+            checkReports(restored, alerts: [.ui(.alert(Alert(style: .warning, message: "Mode switch failed: d")))])
+        }
     }
 
     @Test func deferredMenuSwitchOwnership() {

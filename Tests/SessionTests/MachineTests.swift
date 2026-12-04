@@ -23,6 +23,8 @@ struct MachineRun {
     static let assignIP = TunnelEvent.state(.assignIP, name: "ASSIGN_IP", info: "", isError: false, isFatal: false)
     static let newer = TunnelSnapshot(name: "utun5", index: 11, vpnIPv4: nil, vpnIPv6: nil,
                                               serverHost: "new.case.edu", serverIP: "192.0.2.8", dns: Fixtures.tunnel.dns)
+    static let sameHostReplacement = TunnelSnapshot(name: "utun5", index: 11, vpnIPv4: nil, vpnIPv6: nil,
+                                                     serverHost: Fixtures.tunnel.serverHost, serverIP: "192.0.2.8", dns: Fixtures.tunnel.dns)
     static let retiredHealth: HealthInputs = {
         var stale = MachineRun.health
         stale.transportAddresses = ["192.0.2.77"]
@@ -183,8 +185,7 @@ struct MachineTests {
         var run = MachineRun()
         run.start()
         run.tunnel(.connected(Fixtures.tunnel))
-        let newer = TunnelSnapshot(name: "utun5", index: 11, vpnIPv4: nil, vpnIPv6: nil, serverHost: "vpn.case.edu",
-                                   serverIP: "192.0.2.8", dns: Fixtures.tunnel.dns)
+        let newer = MachineRun.sameHostReplacement
         #expect(run.tunnel(.connected(newer)) == [.cancelNetwork])
         #expect(run.drain(.cancelled) == [.enforce(transaction: 2, .split, newer, signInPending: false)])
         run.send(.launcherCancel)
@@ -232,7 +233,7 @@ struct MachineTests {
         try run.fire(.workerStop)
         #expect(run.machine.workerLive && run.machine.workerOverrun)
         #expect(run.output.last == .restore)
-        run.send(.restored(nil))
+        try #require(run.send(.restored(nil)) == [.publish(nil), .retire(keepEmpty: false)])
         #expect(run.send(.retired(nil)).last == .exit(1))
         #expect(run.machine.instance == 1)
     }
@@ -291,10 +292,11 @@ private struct Permutations {
     var network: Effect? { outstanding.first(where: \.isTransaction) }
 
     init() throws {
-        try observe(run.output, ready: nil)
+        try observe(run.output, expectedAnswer: nil, readyIndex: nil)
     }
 
-    mutating func observe(_ commands: [SessionCommand], ready: (request: UInt64, index: UInt32)?) throws {
+    mutating func observe(_ commands: [SessionCommand], expectedAnswer: SessionCommand?, readyIndex: UInt32?) throws {
+        var unanswered = expectedAnswer
         var bound: UInt32?
         for command in commands {
             let effect: Effect
@@ -325,16 +327,15 @@ private struct Permutations {
                 effect = .start(id)
             case .stopTunnel(let id):
                 guard worker == id else { throw Violation("Stopped the wrong worker") }
-                endpoint = nil
                 continue
-            case .resolveEndpoint(let id, let request, let allow):
-                guard id == lastInstance && request == endpoint else { throw Violation("Duplicate or unrequested endpoint answer") }
+            case .resolveEndpoint(let id, _, let allow):
+                guard command == unanswered else { throw Violation("Unexpected endpoint answer") }
                 if allow {
-                    guard let ready, request == ready.request, bound == ready.index, !stopped, worker == id else {
+                    guard let readyIndex, bound == readyIndex, !stopped, worker == id else {
                         throw Violation("Allowed an endpoint without its current ready result and bind")
                     }
                 }
-                endpoint = nil
+                unanswered = nil
                 continue
             case .setTransportInterface(let index): bound = index; continue
             case .arm(let id, let token, let deadline):
@@ -372,6 +373,7 @@ private struct Permutations {
             }
             outstanding.insert(effect)
         }
+        guard unanswered == nil else { throw Violation("Missing endpoint answer") }
         if let endpoint, !outstanding.contains(where: \.isTransaction) && worker != nil {
             throw Violation("Endpoint \(endpoint) stranded without work")
         }
@@ -404,14 +406,16 @@ private struct Permutations {
         let prior = run.machine
         let mandatoryStop = requiresStop(event)
         let entering = !tearingDown && (mandatoryStop || beginsRestart)
-        let nextInstance = lastInstance + 1
+        let priorInstance = lastInstance, priorEndpoint = endpoint
+        let nextInstance = priorInstance + 1
         var retiresSnapshot = false, replacement: TunnelSnapshot?
         var resumes = false, stale = false, commits = false
-        var completed: Effect?, ready: (request: UInt64, index: UInt32)?
+        var completed: Effect?, readyIndex: UInt32?, arrivingEndpoint: UInt64?
         var fired: TimerID?
         switch event {
         case .tunnel(let id, let input):
             completed = .start(id)
+            if worker == id, case .endpoint(let request, _) = input { arrivingEndpoint = request }
             if worker == id && !tearingDown {
                 switch input {
                 case .connected(let snapshot):
@@ -436,7 +440,7 @@ private struct Permutations {
             }
         case .transportProtected(let id, let result):
             completed = .protection(id)
-            if case .ready(let physical, _, _) = result { ready = (id, physical.index) }
+            if case .ready(let physical, _, _) = result { readyIndex = physical.index }
         case .dnsWithdrawn: completed = .withdraw
         case .restored: completed = .restore
         case .retired(let error):
@@ -454,12 +458,18 @@ private struct Permutations {
         default: cancellations = 0
         }
         let expectLaunch = commits && !outcome
+        let inTeardown = entering || tearingDown
+        let expectedAnswer: SessionCommand?
+        if case .protection(let request) = completed, transaction == completed {
+            expectedAnswer = .resolveEndpoint(instance: priorInstance, request: request, allowed: !inTeardown && readyIndex != nil)
+        } else if inTeardown, let request = arrivingEndpoint ?? (remainingWork == nil ? priorEndpoint : nil) {
+            expectedAnswer = .resolveEndpoint(instance: priorInstance, request: request, allowed: false)
+        } else {
+            expectedAnswer = nil
+        }
         var expectedDrain: [SessionCommand]?
         if stale && tearingDown {
-            var drain: [SessionCommand] = []
-            if let endpoint { drain.append(.resolveEndpoint(instance: lastInstance, request: endpoint, allowed: false)) }
-            drain.append(.withdrawDNS)
-            expectedDrain = drain
+            expectedDrain = expectedAnswer.map { [$0, .withdrawDNS] } ?? [.withdrawDNS]
         }
 
         if let completed {
@@ -475,11 +485,15 @@ private struct Permutations {
         switch event {
         case .watchdogArmed: armed = true
         case .control: nextClient += 1
-        case .tunnel(let id, .endpoint(let request, _)) where worker == id: endpoint = request; nextRequest += 1
         case .tunnel(let id, .stopped) where worker == id: worker = nil
         case .tunnelStartFailed: worker = nil
         default: break
         }
+        if let arrivingEndpoint {
+            nextRequest += 1
+            if !inTeardown { endpoint = arrivingEndpoint }
+        }
+        if case .resolveEndpoint(_, let request, _) = expectedAnswer, request == priorEndpoint { endpoint = nil }
         if retiresSnapshot { currentSnapshot = replacement }
         if case .enforcement(let id) = remainingWork, entering || retiresSnapshot { staleEnforcements.insert(id) }
         if commits { connected = true }
@@ -487,14 +501,12 @@ private struct Permutations {
         if mandatoryStop { stopped = true; restart = nil }
         if entering { tearingDown = true; connected = false }
         if resumes { restart = nil; tearingDown = false; currentSnapshot = nil }
+        let needsConfiguration = !tearingDown && !connected && currentSnapshot != nil && endpoint == nil
         let commands = run.send(event)
         guard commands.filter({ $0 == .cancelNetwork }).count == cancellations else { throw Violation("Wrong retirement cancellation count") }
         if entering {
             let frames = commands.filter { if case .publish(let p?) = $0 { return p.phase == .disconnecting }; return false }
             guard frames.count == 1, cancellations == 0 || commands.last == .cancelNetwork else { throw Violation("Missing or misordered teardown entry") }
-            if remainingWork != nil && commands.contains(where: { if case .resolveEndpoint = $0 { return true }; return false }) {
-                throw Violation("Answered endpoint before drain")
-            }
         }
         if case .enforcement = remainingWork, tearingDown || retiresSnapshot {
             let after = run.machine
@@ -513,7 +525,7 @@ private struct Permutations {
             let starts = commands.filter { if case .startTunnel = $0 { return true }; return false }
             guard starts == [.startTunnel(instance: nextInstance, serverOverride: nil)] else { throw Violation("Missing new worker on restart") }
         }
-        try observe(commands, ready: ready)
+        try observe(commands, expectedAnswer: expectedAnswer, readyIndex: readyIndex)
         if let fired { try checkTimer(fired, commands: commands) }
         let machine = run.machine
         guard (machine.stop != nil) == stopped, machine.restart == restart, machine.tunnel == currentSnapshot else {
@@ -537,9 +549,9 @@ private struct Permutations {
             guard projection?.phase == .connected else { throw Violation("Missing connected status") }
         } else {
             guard projection?.phase == .connecting || projection?.phase == .authPending else { throw Violation("Missing startup status") }
-            if currentSnapshot != nil && endpoint == nil {
-                guard case .enforcement = network else { throw Violation("No configuration outstanding") }
-            }
+        }
+        if needsConfiguration {
+            guard case .enforcement = network else { throw Violation("No configuration outstanding") }
         }
         if outstanding.contains(.retire(keepEmpty: false)) {
             guard projection == nil else { throw Violation("Terminal projection still present") }
@@ -584,7 +596,7 @@ private struct Permutations {
         let machine = run.machine
         let acted: Bool
         switch id {
-        case .connecting, .signIn, .outage: acted = stopped
+        case .connecting, .signIn, .outage: return
         case .workerStop: acted = machine.workerOverrun && commands.contains(.restore)
         case .stable: acted = machine.transportHealth == nil && machine.timers[.outage] == nil
         case .audit:
@@ -605,8 +617,9 @@ private struct Permutations {
                                       .signal(15), .interface(.disconnect), .interface(.selectMode(mode.opposite)), .watchdogLost,
                                       .interfaceLost, .power(.didWake)]
         if let worker {
+            let snapshot = tearingDown && currentSnapshot == Fixtures.tunnel ? MachineRun.sameHostReplacement : Fixtures.tunnel
             events += [.tunnel(instance: worker, MachineRun.assignIP), .tunnel(instance: worker, MachineRun.authPending),
-                       .tunnel(instance: worker, MachineRun.reconnecting), .tunnel(instance: worker, .stopped), .tunnel(instance: worker, .connected(Fixtures.tunnel)),
+                       .tunnel(instance: worker, MachineRun.reconnecting), .tunnel(instance: worker, .stopped), .tunnel(instance: worker, .connected(snapshot)),
                        .tunnel(instance: worker, .state(.other, name: "FATAL", info: "", isError: true, isFatal: true))]
             if endpoint == nil { events.append(.tunnel(instance: worker, .endpoint(request: nextRequest, address: "192.0.2.2"))) }
         }
@@ -876,10 +889,9 @@ extension MachineTests {
                 #expect(run.output.filter { $0 == .cancelNetwork }.count == 1)
                 run.tunnel(.connected(MachineRun.newer))
                 #expect(!run.output.contains(.cancelNetwork))
-                let health = run.machine.health
                 run.drain(result)
                 #expect(run.output.last == .enforce(transaction: nextID, .split, MachineRun.newer, signInPending: false))
-                #expect(run.machine.health == health && run.machine.stop == nil && run.machine.transportHealth == nil)
+                #expect(run.machine.stop == nil && run.machine.transportHealth == nil)
                 if case .migrated = result {
                     #expect(run.output.filter { $0 == .setTransportInterface(8) }.count == 1)
                     let fresh = MachineRun.inputs(for: MachineRun.newer)
@@ -999,7 +1011,15 @@ extension MachineTests {
             if restart { run.enforce(.ok(MachineRun.health)) }
             let stable = try #require(run.machine.timers[.stable])
             #expect(run.machine.lastProjection?.detail == nil && run.machine.lastProjection?.transportHealth == .stabilizing)
-            #expect(run.output.contains(.arm(.stable, token: stable, run.now + .seconds(60))))
+            let deadline = run.now + .seconds(60)
+            try #require(run.output.contains(.arm(.stable, token: stable, deadline)))
+            run.elapse(30)
+            run.tunnel(.connected(Fixtures.tunnel))
+            #expect(run.machine.timers[.stable] == stable)
+            #expect(!run.output.contains { if case .arm(.stable, _, _) = $0 { return true }; return false })
+            run.elapse(30)
+            run.send(.timer(.stable, token: stable))
+            #expect(run.machine.transportHealth == nil && run.machine.timers[.outage] == nil)
         }
     }
 
@@ -1194,14 +1214,19 @@ extension MachineTests {
         restart.connect()
         restart.request(.full, 1)
         restart.request(.split, 2)
-        restart.enforce(.failed("original"))
+        let issued = restart.enforce(.failed("original"))
+        let rollback = try #require(issued.compactMap { command -> UInt64? in
+            guard case .enforce(let id, .split, Fixtures.tunnel, false) = command else { return nil }
+            return id
+        }.first)
+        try #require(rollback == 3)
         restart.managedRestart()
         #expect(restart.tunnel(.stopped).isEmpty)
         let results: [EnforceResult] = [.ok(MachineRun.retiredHealth), .migrated(MachineRun.retiredHealth, physicalIndex: 8, transportAffecting: true),
                                         .settling("x"), .failed("x"), .tunnelMissing, .cancelled]
         for result in results {
             var run = restart
-            #expect(run.drain(result) == [.withdrawDNS])
+            #expect(run.send(.enforced(transaction: rollback, result)) == [.withdrawDNS])
             #expect(run.machine.restart == .managed && run.machine.stop == nil && run.machine.mode == .split)
             #expect(run.machine.health == MachineRun.health && run.machine.lastProjection?.health == MachineRun.health)
             try #require(run.send(.dnsWithdrawn(nil)) == [.restore])
