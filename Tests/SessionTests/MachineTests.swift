@@ -28,6 +28,23 @@ struct SessionTrace {
     static let sameHostReplacement = TunnelSnapshot(
         name: "utun5", index: 11, vpnIPv4: nil, vpnIPv6: nil,
         serverHost: Fixtures.tunnel.serverHost, serverIP: "192.0.2.8", dns: Fixtures.tunnel.dns)
+    static let workerExit: Message = "VPN disconnected because the OpenVPN worker stopped unexpectedly. Reconnect to try again."
+    static let missingTunnel: Message = "The VPN tunnel interface is no longer available. Disconnecting to restore normal network settings."
+    static func queuedDetail(_ mode: AppTunnelMode) -> Message { "The VPN will switch to \(mode.modeDescription) mode once it connects." }
+    static let timeout: Message =
+        "The VPN did not finish connecting in time. On public Wi-Fi, finish any captive-portal sign-in and wait for the network to stabilize, then try again."
+    static let expired: Message = "The sign-in request expired before the VPN connection completed. Reconnect to start a new request."
+    static let wake: Message = "VPN disconnected because your Mac slept. Reconnect when you are back online."
+    static let exhaustion: Message =
+        "VPN recovery failed repeatedly. Automatic reconnect stopped to restore normal network settings. Reconnect when the network is stable."
+    static let outage: Message =
+        "VPN recovery did not complete within 10 minutes. Disconnecting to restore normal network settings. Reconnect when the network is stable."
+    static let overrun: Message = "The previous OpenVPN worker did not stop, so the VPN could not reconnect."
+    static let watchdog: Message = "The cleanup watchdog stopped unexpectedly. Disconnecting to restore normal network settings."
+    static let deferred: Message = "The switch to full-tunnel mode is queued because the VPN connection is recovering. It will apply automatically."
+    static let deferredNote: Message = "Deferred mode switch to full-tunnel because the VPN connection is recovering."
+    static var assignReports: [Element] { [.command(.ui(.closeAuthentication)), .command(.emit(.info, "Sign-in complete. Finalizing connection."))] }
+
     typealias Instant = ContinuousClock.Instant
     struct Stop: Equatable {
         let origin: StopOrigin, failure: Message?
@@ -68,7 +85,7 @@ struct SessionTrace {
         var projection: StatusProjection?, view: StatusView?
     }
     let session = UUID(), preparation: Preparation
-    private let started: Date
+    private let startInstant: Instant, started: Date
     private var machine: SessionMachine, output: [SessionCommand]
     private(set) var now: Instant, wall: Date
     private(set) var declared: Checked, deadlines: [TimerID: Instant] = [:]
@@ -88,9 +105,10 @@ struct SessionTrace {
         sourceLocation: SourceLocation = #_sourceLocation
     ) throws {
         let clock = ManualClock()
-        now = clock.now
-        wall = clock.wallNow
-        started = wall
+        startInstant = clock.now
+        started = clock.wallNow
+        now = startInstant
+        wall = started
         declared = Checked(mode: mode)
         preparation = Preparation(profile: PreparedProfile(connectContent: "", firstRemoteHost: host), physical: Self.physical)
         let intent = ConnectIntent(
@@ -126,26 +144,26 @@ struct SessionTrace {
             var next = reading ?? now + .milliseconds(1)
             switch input {
             case .timer(let id), .staleTimer(let id):
-                let scheduled = if case .timer = input { deadlines[id] } else { retired[id]?.deadline }
-                let deadline: Instant = try #require(scheduled, sourceLocation: location)
-                if reading == nil { next = max(next, deadline) }
-                try #require(next >= deadline, sourceLocation: location)
+                let timer: (token: UInt64, deadline: Instant)
+                if case .staleTimer = input {
+                    timer = try #require(retired[id], sourceLocation: location)
+                    stale = true
+                } else {
+                    timer = (try #require(tokens[id], sourceLocation: location), try #require(deadlines[id], sourceLocation: location))
+                }
+                if reading == nil { next = max(next, timer.deadline) }
+                try #require(next >= timer.deadline, sourceLocation: location)
+                event = .timer(id, token: timer.token)
             default: break
             }
             try #require(next >= now + .milliseconds(1), sourceLocation: location)
-            let elapsed = (next - now).components
-            wall.addTimeInterval(Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18)
+            let elapsed = (next - startInstant).components
+            wall = started.addingTimeInterval(Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18)
             now = next
 
             switch input {
-            case .timer(let id):
-                let token = try #require(tokens[id], sourceLocation: location)
-                event = .timer(id, token: token)
-                retireTimer(id)
-            case .staleTimer(let id):
-                let token = try #require(retired[id]?.token, sourceLocation: location)
-                event = .timer(id, token: token)
-                stale = true
+            case .timer(let id): retireTimer(id)
+            case .staleTimer: break
             case .event(let value):
                 try admit(value, stale: false, location)
                 event = value
@@ -156,31 +174,25 @@ struct SessionTrace {
             }
         }
 
-        var stages: [(elements: [Element], state: Checked)] = []
-        var stage = [Element]()
+        var stages = [Checked]()
         for element in elements {
             if case .mark(let edit) = element {
-                switch stage.last {
-                case .publication, .status: break
-                default: try #require(Bool(false), "A mark must follow a frame", sourceLocation: location)
-                }
                 edit(&declared)
-                stages.append((stage, declared))
-                stage = []
-            } else {
-                stage.append(element)
+                stages.append(declared)
             }
         }
         change(&declared)
-        stages.append((stage, declared))
-        if stale { try #require(stages.allSatisfy { $0.state == before }, sourceLocation: location) }
+        stages.append(declared)
+        if stale { try #require(stages.allSatisfy { $0 == before }, sourceLocation: location) }
 
-        var expected = [SessionCommand](), arms: [Int: TimerID] = [:]
+        var expected = [SessionCommand]()
+        var arms: [(position: Int, id: TimerID, deadline: Instant)] = []
+        var enforcements: [Int: Transaction] = [:]
         let connects = elements.contains { if case .command(.launch(.outcome(.connected))) = $0 { true } else { false } }
         let date = connects ? wall : connectDate
         var priorPublication = lastProjection, priorStatus = lastView, ended = terminal
-        for (number, stage) in stages.enumerated() {
-            let state = stage.state
+        var remaining = elements.enumerated().makeIterator()
+        for (number, state) in stages.enumerated() {
             let phase: SessionPhase =
                 switch state.phase {
                 case .preparing, .connecting(.handshake), .connecting(.configuring): .connecting
@@ -197,7 +209,7 @@ struct SessionTrace {
                 connectedAt: date, gatewayHost: state.tunnel?.serverHost, canRetrySignIn: state.canRetrySignIn)
             let needsPublication = !ended && priorPublication != projection, needsStatus = ready && priorStatus != status
             var publications = 0, statuses = 0
-            for element in stage.elements {
+            stage: while let (index, element) = remaining.next() {
                 switch element {
                 case .publication:
                     try #require(!ended, sourceLocation: location)
@@ -208,14 +220,16 @@ struct SessionTrace {
                     statuses += 1
                     expected.append(.ui(.status(status)))
                     priorStatus = status
-                case .enforce(_, let id, let mode, let snapshot, let signIn):
+                case .enforce(let purpose, let id, let mode, let snapshot, let signIn):
                     try #require(state.tunnel == snapshot, sourceLocation: location)
+                    enforcements[expected.count] = .enforcement(purpose, id)
                     expected.append(.enforce(transaction: id, mode, snapshot, signInPending: signIn))
                 case .arm(let id, let seconds):
-                    arms[expected.count] = id
-                    expected.append(.arm(id, token: 0, now + .seconds(seconds)))
+                    let due = now + .seconds(seconds)
+                    arms.append((expected.count, id, due))
+                    expected.append(.arm(id, token: 0, due))
                 case .armAt(let id, let due):
-                    arms[expected.count] = id
+                    arms.append((expected.count, id, due))
                     expected.append(.arm(id, token: 0, due))
                 case .command(let command):
                     switch command {
@@ -233,7 +247,12 @@ struct SessionTrace {
                     default: break
                     }
                     expected.append(command)
-                case .mark: preconditionFailure()
+                case .mark:
+                    switch index > 0 ? elements[index - 1] : nil {
+                    case .publication, .status: break
+                    default: try #require(Bool(false), "A mark must follow a frame", sourceLocation: location)
+                    }
+                    break stage
                 }
             }
             try #require(publications == (needsPublication ? 1 : 0) && statuses == (needsStatus ? 1 : 0), sourceLocation: location)
@@ -242,32 +261,17 @@ struct SessionTrace {
 
         if let event { _ = deliver(event) }
         var bound = Set<UInt64>()
-        for (index, id) in arms where output.indices.contains(index) {
-            if case .arm(_, let token, _) = output[index], case .arm(_, _, let deadline) = expected[index] {
+        for arm in arms where output.indices.contains(arm.position) {
+            if case .arm(_, let token, _) = output[arm.position] {
                 try #require(!seen.contains(token) && bound.insert(token).inserted, sourceLocation: location)
-                expected[index] = .arm(id, token: token, deadline)
+                expected[arm.position] = .arm(arm.id, token: token, arm.deadline)
             }
         }
         try #require(output == expected, sourceLocation: location)
         seen.formUnion(bound)
-        var commandIndex = 0
-        for element in elements {
-            switch element {
-            case .mark: continue
-            case .enforce(let purpose, let id, _, _, _): try issue(.enforcement(purpose, id), location)
-            case .arm, .armAt:
-                if case .arm(let id, let token, let deadline) = expected[commandIndex] {
-                    retireTimer(id)
-                    tokens[id] = token
-                    deadlines[id] = deadline
-                }
-            case .command(.cancel(let id)):
-                try #require(tokens[id] != nil, sourceLocation: location)
-                retireTimer(id)
-            case .command(let command): try record(command, location)
-            case .publication, .status: break
-            }
-            commandIndex += 1
+        for (position, command) in expected.enumerated() {
+            if let issuance = enforcements[position] { try issue(issuance, location) }
+            else { try record(command, location) }
         }
         lastProjection = priorPublication
         lastView = priorStatus
@@ -351,6 +355,13 @@ struct SessionTrace {
 
     private mutating func record(_ command: SessionCommand, _ location: SourceLocation) throws {
         switch command {
+        case .arm(let id, let token, let deadline):
+            retireTimer(id)
+            tokens[id] = token
+            deadlines[id] = deadline
+        case .cancel(let id):
+            try #require(tokens[id] != nil, sourceLocation: location)
+            retireTimer(id)
         case .prepare: effects.insert(.prepare)
         case .startWatchdog: effects.insert(.watchdog)
         case .startInterface: effects.insert(.interface)
@@ -934,229 +945,6 @@ extension SessionTrace.Element {
     static func warning(_ message: Message) -> Self { .command(.ui(.alert(Alert(style: .warning, message: message)))) }
 }
 
-extension SessionTrace {
-    mutating func start(lookup: Bool = false, retry: Bool = false, interfaceFirst: Bool = false) throws {
-        try row(.event(.prepared(preparation)), [.command(.startWatchdog), .command(.startInterface)])
-        try row(interfaceFirst ? .event(.interfaceReady(nil)) : .event(.watchdogArmed), interfaceFirst ? [.status] : [])
-        var commands: [Element] = [.command(.setTransportInterface(Self.physical.index)), .command(.log(.sessionStart(profilePath: "/profile")))]
-        if lookup {
-            commands.append(.command(.resolveGateway(attempt: 1, host: "vpn.case.edu", checkSinkhole: true)))
-        } else {
-            commands += [.command(.startTunnel(instance: 1, serverOverride: nil)), .arm(.connecting, after: 60)]
-            if retry { commands.append(.arm(.bootstrapRetry, after: 3)) }
-        }
-        if !interfaceFirst { commands.append(.status) }
-        try row(interfaceFirst ? .event(.watchdogArmed) : .event(.interfaceReady(nil)), commands) {
-            $0.phase = .connecting(.handshake)
-            $0.instance = 1
-        }
-    }
-
-    mutating func configuring(
-        _ snapshot: TunnelSnapshot = Fixtures.tunnel, id: UInt64 = 1, prefix: [Element] = [],
-        frames: [Element] = [.publication, .status]
-    ) throws {
-        let mode = declared.mode
-        var timers: [Element] = []
-        for timer in [TimerID.connecting, .bootstrapRetry] where deadlines[timer] != nil { timers.append(.command(.cancel(timer))) }
-        try row(.native(declared.instance, .connected(snapshot)), prefix + timers + frames + [.enforce(.configuration, id, mode, snapshot)]) {
-            $0.phase = .connecting(.configuring)
-            $0.tunnel = snapshot
-            $0.presenting = false
-            $0.signInURL = nil
-            $0.canRetrySignIn = false
-        }
-    }
-
-    mutating func commit(
-        _ id: UInt64 = 1, snapshot: TunnelSnapshot = Fixtures.tunnel, at time: Instant? = nil,
-        probe: UInt64 = 1, follow: [Element] = [], change: (inout Checked) -> Void = { _ in }
-    ) throws {
-        let h = Self.health(for: snapshot)
-        var batch: [Element] = [
-            .publication, .command(.launch(.outcome(.connected))), .status, .command(.sleepAssertion(true)),
-            .arm(.audit, after: 60), .arm(.countdown, after: 43_140)
-        ]
-        if declared.mode == .split { batch.append(.command(.probe(generation: probe, snapshot))) }
-        batch.append(.command(.emit(.info, "Connected.")))
-        try row(.result(id, .ok(h)), at: time, batch + follow) {
-            $0.phase = .connected
-            $0.health = h
-            $0.pendingDetail = nil
-            change(&$0)
-        }
-    }
-
-    mutating func connect() throws {
-        try start()
-        try configuring()
-        try commit(at: now + .seconds(7))
-    }
-
-    mutating func auth(
-        _ info: String = "", after seconds: Int = 300, from phase: SessionPhase = .connecting,
-        prefix: [Element] = [], launch: Bool = true, frames: [Element] = [.publication, .status],
-        change: (inout Checked) -> Void = { _ in }
-    ) throws {
-        var expected: [Element] = [.nativeLog("AUTH_PENDING", phase)] + prefix
-        if deadlines[.connecting] != nil { expected.append(.command(.cancel(.connecting))) }
-        if deadlines[.signIn] == nil { expected.append(.arm(.signIn, after: seconds)) }
-        if launch { expected.append(.command(.launch(.authenticationPending))) }
-        try row(.native(declared.instance, .state(.authPending, name: "AUTH_PENDING", info: info, isError: false, isFatal: false)), expected + frames)
-        {
-            if phase != .connected { $0.phase = .connecting(.authPending) }
-            change(&$0)
-        }
-    }
-
-    mutating func present(
-        _ text: String = "https://cwru.openvpn.com/login", app: Bool = false, lookup: Bool = false,
-        retry: Bool = false, frames: [Element] = []
-    ) throws {
-        let generation = declared.signInGeneration + 1
-        let native: TunnelEvent = app ? .appControl("p:WEB_AUTH::" + text) : .info("WEB_AUTH::" + text)
-        let url = URL(string: text)!
-        let presentation = URL(string: text + (text.contains("?") ? "&" : "?") + "embedded=true")!
-        var commands: [Element] = [.command(.ui(.closeAuthentication))]
-        if lookup {
-            commands.append(.command(.checkSignInDNS(generation: generation, host: "cwru.openvpn.com")))
-        } else {
-            commands += [
-                .command(.ui(.authenticate(url: presentation, ephemeral: false, generation: generation))),
-                .command(.emit(.info, "Opening sign-in window."))
-            ]
-        }
-        try row(.native(declared.instance, native), commands + frames) {
-            $0.signInGeneration = generation
-            $0.signInURL = url
-            $0.presenting = !lookup
-            $0.canRetrySignIn = retry
-        }
-    }
-
-    mutating func teardown(
-        _ input: Input, stop: Stop? = nil, restart: RestartKind? = nil,
-        at time: Instant? = nil, prefix: [Element] = [], reports: [Element], alert: Alert? = nil,
-        frames: [Element] = [.publication, .status], step: SessionMachine.Step = .withdrawingDNS,
-        drain: [Element]? = nil, pending: Request? = nil, sourceLocation: SourceLocation = #_sourceLocation, change: (inout Checked) -> Void = { _ in }
-    ) throws {
-        switch transaction {
-        case .withdraw, .restore, .retire:
-            try #require(Bool(false), "Cannot begin another teardown with cleanup outstanding", sourceLocation: sourceLocation)
-        default: break
-        }
-        var commands = prefix + reports
-        for timer in TimerID.allCases
-        where timer != .workerStop && timer != .probeRetry && !(restart != nil && timer == .outage) && deadlines[timer] != nil {
-            if case .timer(timer) = input { continue }
-            commands.append(.command(.cancel(timer)))
-        }
-        if deadlines[.probeRetry] != nil { commands.append(.command(.cancel(.probeRetry))) }
-        commands += [.command(.sleepAssertion(false)), .command(.ui(.closeAuthentication))] + frames
-        if let drain {
-            commands += drain
-        } else {
-            if transaction == nil { commands.append(.command(.withdrawDNS)) } else if !cancelled { commands.append(.command(.cancelNetwork)) }
-        }
-        try row(input, at: time, commands) {
-            $0.phase = .tearingDown(step)
-            $0.stop = stop
-            $0.detail = stop?.failure
-            $0.restart = restart
-            $0.pendingAlert = alert
-            $0.signInURL = nil
-            $0.presenting = false
-            $0.canRetrySignIn = false
-            $0.auditDue = false
-            $0.pending = pending
-            $0.applying = nil
-            $0.rollback = nil
-            $0.pendingMode = pending?.target
-            $0.pendingDetail = pending.map { SessionTrace.queuedDetail($0.target) }
-            change(&$0)
-        }
-    }
-
-    mutating func failure(
-        _ input: Input, event: String, reason: Message, phase: SessionPhase, prefix: [Element] = [],
-        alert: Bool = false, foreground: Bool = false, drain: [Element]? = nil
-    ) throws {
-        let reports: [Element] =
-            [.note("Stopping VPN: \(event: event).", phase), .note(reason, phase)] + (foreground ? [.command(.emit(.error, reason))] : [])
-        try teardown(
-            input, stop: Stop(origin: .failure(event: event), failure: reason), prefix: prefix, reports: reports,
-            alert: alert && !foreground ? Alert(style: .critical, message: reason) : nil, drain: drain)
-    }
-
-    mutating func signal(_ n: Int32 = 15, phase: SessionPhase = .connected, prefix: [Element] = [], replies: [Element] = []) throws {
-        try teardown(
-            .event(.signal(n)), stop: Stop(origin: .signal(n), failure: nil), prefix: prefix,
-            reports: [.note("Stopping VPN: signal \(n).", phase)] + replies)
-    }
-
-    mutating func withdraw(error: Message? = nil) throws {
-        let notes: [Element] = error.map { [.note("Could not withdraw VPN DNS: \($0)", .disconnecting)] } ?? []
-        if let worker {
-            try row(.event(.dnsWithdrawn(error)), notes + [.command(.stopTunnel(instance: worker)), .arm(.workerStop, after: 5)]) {
-                $0.phase = .tearingDown(.stoppingWorker)
-            }
-        } else {
-            try row(.event(.dnsWithdrawn(error)), notes + [.command(.restore)]) { $0.phase = .tearingDown(.restoring) }
-        }
-    }
-
-    mutating func stopped() throws {
-        try row(.native(declared.instance, .stopped), [.command(.cancel(.workerStop)), .command(.restore)]) { $0.phase = .tearingDown(.restoring) }
-    }
-
-    mutating func restored(keep: Bool) throws {
-        let batch: [Element] = (keep ? [] : [.command(.publish(nil))]) + [.command(.retire(keepEmpty: keep))]
-        try row(.event(.restored(nil)), batch) { $0.phase = .tearingDown(.retiring) }
-    }
-
-    mutating func finish(
-        _ input: Input = .event(.retired(nil)), outcome: StartupOutcome? = nil, alert: Alert? = nil, exit: Int32,
-        prefix: [Element] = []
-    ) throws {
-        var batch = prefix
-        if let outcome { batch.append(.command(.launch(.outcome(outcome)))) }
-        try row(input, batch + [.command(.finishInterface(alert)), .command(.retireWatchdog), .command(.exit(exit))]) {
-            $0.phase = .finished
-            $0.stopWaiters = []
-        }
-    }
-
-    mutating func cleanup(outcome: StartupOutcome? = nil, alert: Alert? = nil, exit: Int32) throws {
-        try withdraw()
-        try stopped()
-        try restored(keep: false)
-        try finish(outcome: outcome, alert: alert, exit: exit)
-    }
-
-    mutating func resume(override: String? = nil, used: Bool = false, retry: Bool = false) throws {
-        let next = declared.instance + 1
-        let batch: [Element] = [.command(.startTunnel(instance: next, serverOverride: override)), .arm(.connecting, after: 60)]
-        try row(.event(.retired(nil)), batch + (retry ? [.arm(.bootstrapRetry, after: 3)] : []) + [.publication, .status]) {
-            $0.phase = .connecting(.handshake)
-            $0.restart = nil
-            $0.instance = next
-            $0.bootstrapRetryUsed = used
-            $0.serverOverride = override
-            $0.handshakeObserved = false
-            $0.health = nil
-            $0.tunnel = nil
-        }
-    }
-
-    mutating func handoff(override: String? = nil, used: Bool = false, retry: Bool = false) throws {
-        try withdraw()
-        try stopped()
-        try restored(keep: true)
-        try resume(override: override, used: used, retry: retry)
-    }
-}
-
-
 func retiredResultCases() -> [EnforceResult] {
     [.ok(SessionTrace.health()), .migrated(SessionTrace.health(), physicalIndex: 8, transportAffecting: false),
      .settling("settling"), .tunnelMissing, .failed("obsolete failure"), .cancelled]
@@ -1192,200 +980,6 @@ struct MachineTests {
         try trace.stopped()
         try trace.restored(keep: false)
         try trace.finish(outcome: .stopped, exit: 0, prefix: [.reply(1, .stopped(recovery: nil)), .reply(2, .stopped(recovery: nil))])
-    }
-}
-
-extension SessionTrace {
-    static let workerExit: Message = "VPN disconnected because the OpenVPN worker stopped unexpectedly. Reconnect to try again."
-    static let missingTunnel: Message = "The VPN tunnel interface is no longer available. Disconnecting to restore normal network settings."
-    static func queuedDetail(_ mode: AppTunnelMode) -> Message { "The VPN will switch to \(mode.modeDescription) mode once it connects." }
-    static let timeout: Message =
-        "The VPN did not finish connecting in time. On public Wi-Fi, finish any captive-portal sign-in and wait for the network to stabilize, then try again."
-    static let expired: Message = "The sign-in request expired before the VPN connection completed. Reconnect to start a new request."
-    static let wake: Message = "VPN disconnected because your Mac slept. Reconnect when you are back online."
-    static let exhaustion: Message =
-        "VPN recovery failed repeatedly. Automatic reconnect stopped to restore normal network settings. Reconnect when the network is stable."
-    static let outage: Message =
-        "VPN recovery did not complete within 10 minutes. Disconnecting to restore normal network settings. Reconnect when the network is stable."
-    static let overrun: Message = "The previous OpenVPN worker did not stop, so the VPN could not reconnect."
-    static let watchdog: Message = "The cleanup watchdog stopped unexpectedly. Disconnecting to restore normal network settings."
-    static let deferred: Message = "The switch to full-tunnel mode is queued because the VPN connection is recovering. It will apply automatically."
-    static let deferredNote: Message = "Deferred mode switch to full-tunnel because the VPN connection is recovering."
-
-
-    mutating func audit(_ id: UInt64, snapshot: TunnelSnapshot = Fixtures.tunnel, mode: AppTunnelMode = .split, signIn: Bool = false) throws {
-        let cancels: [Element] = deadlines[.audit] == nil ? [] : [.command(.cancel(.audit))]
-        try row(.event(.networkChanged(.configuration)), cancels + [.enforce(.audit, id, mode, snapshot, signInPending: signIn)])
-    }
-
-    mutating func audited(
-        _ id: UInt64, snapshot: TunnelSnapshot = Fixtures.tunnel, probe: UInt64? = nil, at time: Instant? = nil,
-        prefix: [Element] = [], follow: [Element] = [], status: Bool = false, change: (inout Checked) -> Void = { _ in }
-    ) throws {
-        let h = Self.health(for: snapshot)
-        let probes: [Element] = probe.map { [.command(.probe(generation: $0, snapshot))] } ?? []
-        try row(.result(id, .ok(h)), at: time, prefix + [.arm(.audit, after: 60)] + probes + follow + [.publication] + (status ? [.status] : [])) {
-            $0.health = h
-            change(&$0)
-        }
-    }
-
-    mutating func applying(_ target: AppTunnelMode = .full, id: UInt64 = 2, client: UInt64? = 1, snapshot: TunnelSnapshot = Fixtures.tunnel) throws {
-        let input: Input = client.map { .request(target, $0) } ?? .event(.interface(.selectMode(target)))
-        let req = Request(target: target, menuStarted: client == nil, waiters: client.map { [ClientID(raw: $0)] } ?? [])
-        try row(input, [.enforce(.applying, id, target, snapshot), .publication, .status]) {
-            $0.applying = req
-            $0.pendingMode = target
-        }
-    }
-
-    mutating func rollingBack(
-        _ id: UInt64 = 2, reason: Message = "original", snapshot: TunnelSnapshot = Fixtures.tunnel,
-        frames: [Element] = [.publication, .status]
-    ) throws {
-        try row(.result(id, .failed(reason)), [.note("Mode switch failed: \(reason)"), .enforce(.rollback, id + 1, declared.mode, snapshot)] + frames)
-        {
-            $0.rollback = reason
-            $0.pendingMode = nil
-        }
-    }
-
-    mutating func switchOK(
-        _ id: UInt64, target: AppTunnelMode, snapshot: TunnelSnapshot = Fixtures.tunnel,
-        replies: [Element], probe: UInt64? = nil, next: [Element] = [], change: (inout Checked) -> Void = { _ in }
-    ) throws {
-        let h = Self.health(for: snapshot)
-        let probes: [Element] = probe.map { [.command(.probe(generation: $0, snapshot))] } ?? []
-        try row(.result(id, .ok(h)), replies + [.note("Mode switched to \(target.modeDescription).")] + probes + next + [.publication, .status]) {
-            $0.health = h
-            $0.mode = target
-            $0.detail = nil
-            $0.applying = nil
-            $0.pendingMode = nil
-            $0.pendingDetail = nil
-            change(&$0)
-        }
-    }
-
-    mutating func rollbackOK(
-        _ id: UInt64, reason: Message, snapshot: TunnelSnapshot = Fixtures.tunnel,
-        reports: [Element], next: [Element] = [], frames: [Element] = [.publication], change: (inout Checked) -> Void = { _ in }
-    ) throws {
-        let h = Self.health(for: snapshot)
-        try row(.result(id, .ok(h)), reports + next + frames) {
-            $0.health = h
-            $0.applying = nil
-            $0.rollback = nil
-            $0.detail = reason
-            change(&$0)
-        }
-    }
-
-    mutating func reconnect(_ id: UInt64? = 2, frames: [Element] = [.publication, .status]) throws {
-        var expected: [Element] = [.nativeLog("RECONNECTING", .connected)]
-        if deadlines[.outage] == nil { expected.append(.arm(.outage, after: 600)) }
-        if deadlines[.stable] != nil { expected.append(.command(.cancel(.stable))) }
-        if deadlines[.audit] != nil { expected.append(.command(.cancel(.audit))) }
-        if let id { expected.append(.enforce(.audit, id, declared.mode, Fixtures.tunnel)) }
-        try row(.native(declared.instance, Self.reconnecting), expected + frames) {
-            $0.transportHealth = .reconnecting
-            $0.auditDue = id == nil
-        }
-    }
-
-    mutating func invalidate(_ event: TunnelEvent, at time: Instant? = nil, cancellation: Bool = true, extra: [Element] = []) throws {
-        let assign = event == Self.assignIP
-        let commands: [Element] =
-            [.nativeLog(assign ? "ASSIGN_IP" : "RECONNECTING", .connecting)] + (cancellation ? [.command(.cancelNetwork)] : []) + [
-                .arm(.connecting, after: 60)
-            ]
-        try row(.native(declared.instance, event), at: time, commands + extra + [.publication, .status]) {
-            $0.phase = .connecting(.handshake)
-            $0.tunnel = nil
-            if assign {
-                $0.handshakeObserved = true
-                $0.presenting = false
-                $0.signInURL = nil
-            }
-        }
-    }
-
-    mutating func stabilize(
-        _ snapshot: TunnelSnapshot, id: UInt64, purpose: SessionMachine.Enforcement = .audit, target: AppTunnelMode = .split,
-        prefix: [Element] = [], frames: [Element] = [.publication, .status], change: (inout Checked) -> Void = { _ in }
-    ) throws {
-        var batch = prefix + [.arm(.stable, after: 60)]
-        if deadlines[.audit] != nil { batch.append(.command(.cancel(.audit))) }
-        batch.append(.enforce(purpose, id, target, snapshot))
-        try row(.native(declared.instance, .connected(snapshot)), batch + frames) {
-            $0.tunnel = snapshot
-            $0.transportHealth = .stabilizing
-            $0.auditDue = purpose != .audit
-            change(&$0)
-        }
-    }
-
-    mutating func stable(next: [Element] = [], change: (inout Checked) -> Void = { _ in }) throws {
-        try row(.timer(.stable), [.command(.cancel(.outage))] + next + [.publication, .status]) {
-            $0.transportHealth = nil
-            $0.budget = nil
-            $0.localFailures = nil
-            change(&$0)
-        }
-    }
-
-    mutating func windowPrefix(at start: Instant? = nil, alreadyRecovering: Bool = false) throws {
-        let worker = declared.instance
-        try row(.native(worker, .localTransportFailure), at: start, []) { $0.localFailures = 1 }
-        let origin = now
-        var batch: [Element] = []
-        if deadlines[.outage] == nil { batch.append(.arm(.outage, after: 600)) }
-        if deadlines[.stable] != nil { batch.append(.command(.cancel(.stable))) }
-        batch.append(.command(.reconnectTunnel(instance: worker)))
-        try row(.native(worker, .localTransportFailure), at: origin + .seconds(5), batch + (alreadyRecovering ? [] : [.publication, .status])) {
-            $0.localFailures = 2
-            $0.transportHealth = .reconnecting
-        }
-        try row(.native(worker, .localTransportFailure), at: origin + .seconds(10), []) { $0.localFailures = 3 }
-        try row(.native(worker, .localTransportFailure), at: origin + .seconds(15), [.command(.reconnectTunnel(instance: worker))]) {
-            $0.localFailures = 4
-        }
-    }
-
-    mutating func restartEntry(at time: Instant, count: Int = 1, reports: [Element] = [], pending: Request? = nil) throws {
-        try teardown(
-            .native(declared.instance, .localTransportFailure), restart: .managed, at: time,
-            reports: reports, pending: pending
-        ) {
-            $0.localFailures = nil
-            $0.budget = count
-        }
-    }
-
-    mutating func managedRestart(count: Int = 1, alreadyRecovering: Bool = false, reports: [Element] = [], pending: Request? = nil) throws {
-        try windowPrefix(alreadyRecovering: alreadyRecovering)
-        try restartEntry(at: now + .seconds(5), count: count, reports: reports, pending: pending)
-    }
-
-    mutating func recommit(
-        _ id: UInt64, snapshot: TunnelSnapshot, countdown: Instant, probe: UInt64, at time: Instant? = nil,
-        next: [Element] = [], change: (inout Checked) -> Void = { _ in }
-    ) throws {
-        let h = Self.health(for: snapshot)
-        try row(
-            .result(id, .ok(h)), at: time,
-            [
-                .arm(.stable, after: 60), .publication, .status, .command(.sleepAssertion(true)),
-                .arm(.audit, after: 60), .armAt(.countdown, countdown), .command(.probe(generation: probe, snapshot)),
-                .command(.emit(.info, "Connected."))
-            ] + next
-        ) {
-            $0.health = h
-            $0.phase = .connected
-            $0.transportHealth = .stabilizing
-            $0.pendingDetail = nil
-            change(&$0)
-        }
     }
 }
 
@@ -1481,7 +1075,7 @@ extension MachineTests {
         try trace.start()
         try trace.auth()
         try trace.present("https://cwru.openvpn.com/", retry: true, frames: [.status])
-        try trace.teardown(.event(.interface(.retrySignIn)), restart: .signInRetry, reports: []) { $0.retryUsed = true }
+        try trace.retrySignIn()
         try trace.withdraw()
         try trace.stopped()
         try trace.restored(keep: true)
@@ -1528,40 +1122,6 @@ extension MachineTests {
             .event(.signal(15)), stop: .init(origin: .signal(15), failure: nil),
             reports: [.note("Stopping VPN: signal 15.", .connecting)], frames: [.publication], step: .retiring, drain: [])
         try early.row(.event(.prepared(early.preparation)), [.command(.publish(nil)), .command(.retire(keepEmpty: false))])
-    }
-}
-
-extension SessionTrace {
-    static var assignReports: [Element] { [.command(.ui(.closeAuthentication)), .command(.emit(.info, "Sign-in complete. Finalizing connection."))] }
-
-    mutating func wake() throws {
-        try teardown(
-            .event(.power(.didWake)), stop: .init(origin: .wake, failure: nil),
-            reports: [.note("Stopping VPN: system wake.")], alert: Alert(style: .critical, message: Self.wake))
-    }
-    mutating func recoveryExit(restore: Bool, reason: Message, first: StartupOutcome? = nil, waiter: UInt64? = nil) throws {
-        let message: Message = restore ? reason : "Could not retire the session record: \(reason)"
-        let alert = Alert(
-            style: .critical,
-            message:
-                "\(message) Run ovpnd to retry restoring routes and DNS, or sudo \"/opt/cwru ovpn/cwru-ovpn\" disconnect --force to also renew DHCP.")
-        var prefix: [Element] =
-            restore
-            ? [
-                .command(.publish(StatusProjection(session: session, phase: .recoveryRequired, recoveryMessage: reason))),
-                .command(.log(.event(name: "CLEANUP_FAILED", isError: true, isFatal: true, phase: .recoveryRequired)))
-            ] : []
-        if let waiter { prefix.append(.reply(waiter, .stopped(recovery: message))) }
-        try finish(restore ? .event(.restored(reason)) : .event(.retired(reason)), outcome: first, alert: alert, exit: 1, prefix: prefix)
-    }
-    mutating func assignRebuild(cancel: Bool) throws {
-        try row(
-            .native(declared.instance, Self.assignIP),
-            [.nativeLog("ASSIGN_IP", .connected)] + (cancel ? [.command(.cancelNetwork)] : []) + [.arm(.outage, after: 600), .publication, .status]
-        ) {
-            $0.tunnel = nil
-            $0.transportHealth = .reconnecting
-        }
     }
 }
 
@@ -1891,7 +1451,11 @@ extension MachineTests {
             if auditing { try branch.audit(2) }
             try branch.assignRebuild(cancel: auditing)
             if auditing {
-                for result in retiredResultCases() {
+                let results: [EnforceResult] = [
+                    .ok(SessionTrace.health(for: newer)), .migrated(SessionTrace.health(), physicalIndex: 8, transportAffecting: false),
+                    .settling("settling"), .tunnelMissing, .failed("x"), .cancelled
+                ]
+                for result in results {
                     var fork = branch
                     try fork.row(.result(2, result), migrationBinding(result))
                 }
@@ -1977,8 +1541,10 @@ extension MachineTests {
         try trace.startRollback(menu: false, reverse: true)
         try trace.managedRestart(reports: [.reply(1, .rolledBack("original")), .reply(2, .alreadyConnecting(.split))])
         try trace.row(.native(1, .stopped), [])
+        var retiredHealth = trace.declared.health!
+        retiredHealth.transportAddresses = ["192.0.2.77"]
         let results: [EnforceResult] = [
-            .ok(SessionTrace.health()), .migrated(SessionTrace.health(), physicalIndex: 8, transportAffecting: true),
+            .ok(retiredHealth), .migrated(retiredHealth, physicalIndex: 8, transportAffecting: true),
             .settling("x"), .failed("x"), .tunnelMissing, .cancelled
         ]
         for result in results {
