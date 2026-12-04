@@ -8,12 +8,6 @@ import Testing
 
 private let timeout: DispatchTimeInterval = .seconds(4)
 
-private func packet<T: Encodable>(_ value: T) throws -> Data {
-    let body = try StrictJSON.encode(value)
-    var length = UInt32(body.count).bigEndian
-    return withUnsafeBytes(of: &length) { Data($0) } + body
-}
-
 private func pipePair() throws -> (Int32, Int32) {
     var pair: [Int32] = [-1, -1]
     try FileIO.checked(pipe(&pair))

@@ -45,10 +45,7 @@ import SystemAccess
             listener?.pause()
         } catch { failed(Self.failure(error)); return }
 
-        bound = Task { [weak self, clock] in
-            do { try await clock.sleep(until: deadline) } catch { return }
-            self?.timedOut()
-        }
+        bound = deadlineTask(clock: clock, until: deadline) { [weak self] in self?.timedOut() }
         submission.enter()
         DispatchQueue.global(qos: .userInitiated).async { [self, jobs, executable, submission] in
             let result = Result {
@@ -78,14 +75,15 @@ import SystemAccess
     private func accept(_ fd: Int32) {
         do {
             guard let candidate = try LocalSocket.acceptInterface(fd, of: identity!.owner) else { return }
+            guard let peer = try? Channel(owning: candidate, maximumFrameBytes: 16 * 1024, queue: .main) else { return }
             listener?.pause()
-            let peer = try Channel(owning: candidate, maximumFrameBytes: 16 * 1024, queue: .main)
             channel = peer
             peer.activate { [weak self, weak peer] frame in
                 MainActor.assumeIsolated {
                     if let right = frame.descriptor { Darwin.close(right); peer?.close(); return }
                     guard let self, let peer, self.channel === peer else { return }
                     switch (self.phase, frame.message) {
+                    case (.finished, .action): break
                     case (.connected, .action(let action)): self.deliver?(.interface(action))
                     case (.starting, .hello(let session)), (.replacing, .hello(let session)):
                         if session == self.identity?.session { self.accepted() } else { peer.close() }
@@ -119,7 +117,7 @@ import SystemAccess
     private func accepted() {
         if let startDeadline, clock.now >= startDeadline { timedOut(); return }
         do { try stopListening() } catch { failed(Self.failure(error)); return }
-        if phase == .replacing { terminal(finalAlert, until: clock.now + .seconds(2)) }
+        if phase == .replacing { terminal(finalAlert, until: .now + .seconds(2)) }
         else { phase = .connected; deliver?(.interfaceReady(nil)) }
     }
 

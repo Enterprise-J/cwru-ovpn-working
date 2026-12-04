@@ -105,15 +105,20 @@ struct ConfigAndMessagesTests {
 
     @Test func frames() throws {
         let intent = ConnectIntent(owner: 501, profilePath: "/profile", configFilePath: nil, configuration: .defaults, verbosity: .daily, tunnelMode: .split)
-        for request in [LaunchRequest.handoff(intent), .cancel] {
+        let token = UUID()
+        for request in [LaunchRequest.handoff(intent, token: token), .cancel] {
             switch (request, try decodedFrame(request)) {
-            case let (.handoff(expected), .handoff(actual)): #expect(actual == expected)
+            case let (.handoff(expected, issued), .handoff(actual, received)): #expect(actual == expected && received == issued)
             case (.cancel, .cancel): break
             default: Issue.record("Launch request changed case")
             }
         }
-        try roundTrip([LaunchReply.adopted, .authenticationPending, .outcome(.connected), .outcome(.failed("detail")),
+        try roundTrip([LaunchReply.adopted(token: token), .authenticationPending, .outcome(.connected), .outcome(.failed("detail")),
                        .outcome(.stopped), .outcome(.cancelled)])
+        let body = try StrictJSON.encode(intent)
+        let missing = Data(#"{"handoff":{"_0":"#.utf8) + body + Data("}}".utf8)
+        #expect(throws: JSONFault.self) { try StrictJSON.decode(LaunchRequest.self, from: missing) }
+        #expect(throws: JSONFault.self) { try StrictJSON.decode(LaunchReply.self, from: Data(#"{"adopted":{}}"#.utf8)) }
         for request in [ControlRequest.watchdogHello(session: UUID()), .connect(mode: .split, configPath: nil),
                         .connect(mode: .full, configPath: "/config"), .stop] {
             switch (request, try decodedFrame(request)) {

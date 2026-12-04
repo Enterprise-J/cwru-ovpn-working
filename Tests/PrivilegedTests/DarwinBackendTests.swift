@@ -791,6 +791,16 @@ private final class HarnessBundle: NSObject {}
 extension DarwinBackendTests {
     private func withJobRoot(_ body: (StateRoot, URL) async throws -> Void) async throws {
         try #require(geteuid() == 0)
+        let reservation: LifecycleLock
+        do { reservation = try LifecycleLock(in: .system) }
+        catch LifecycleLockError.busy { throw NetworkFailure("The production lifecycle lock is busy.") }
+        defer { withExtendedLifetime(reservation) {} }
+        switch JournalStore.read(in: .system) {
+        case .absent: break
+        case .loaded: throw NetworkFailure("The production journal is present.")
+        case .unreadable(let cause): throw NetworkFailure("The production journal is unreadable: \(cause)")
+        }
+        let jobs = SystemJobLauncher(root: .system, runner: CommandRunner())
         let base = URL(filePath: "/private/var/db/cwru-s8-" + UUID().uuidString, directoryHint: .isDirectory)
         try Fixtures.makeDirectory(base)
         try await checked {
@@ -799,26 +809,25 @@ extension DarwinBackendTests {
             let exe = base.appending(path: "SessionHarness", directoryHint: .notDirectory)
             try Fixtures.write(Data(contentsOf: original), to: exe)
             guard chmod(exe.path(percentEncoded: false), 0o755) == 0 else { throw SystemFailure() }
-            try await body(root, exe)
+            try jobs.removeAll(holding: reservation, until: .now + .seconds(10))
+            try await checked { try await body(root, exe) } cleanup: {
+                try jobs.removeAll(holding: reservation, until: .now + .seconds(10))
+            }
         } cleanup: { try FileManager.default.removeItem(at: base) }
     }
 
     private func ready(_ fd: Int32) throws {
         var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        try #require(poll(&item, 1, 10000) == 1)
-    }
-
-    private func frame<I, O>(_ ch: MessageChannel<I, O>) async throws -> MessageChannel<I, O>.Frame? {
         let deadline = ContinuousClock.now + .seconds(10)
-        let expiry = Task {
-            do { try await ContinuousClock().sleep(until: deadline) } catch { return }
-            ch.close()
+        while ContinuousClock.now < deadline {
+            let left = ContinuousClock.now.duration(to: deadline).components
+            let ms = max(0, left.seconds * 1000 + (left.attoseconds + 999_999_999_999_999) / 1_000_000_000_000_000)
+            let count = poll(&item, 1, Int32(ms))
+            if count == 1 { return }
+            if count == 0 { break }
+            if errno != EINTR { throw SystemFailure() }
         }
-        defer { expiry.cancel() }
-        var it = ch.frames().makeAsyncIterator()
-        let value = await it.next()
-        try #require(ContinuousClock.now < deadline)
-        return value
+        throw SystemFailure(ETIMEDOUT)
     }
 
     @Test func launchdDescriptorHandoff() async throws {
@@ -840,9 +849,10 @@ extension DarwinBackendTests {
                     let peer = try ch.peer()
                     try #require(peer.uid == 0 && peer.executablePath?.utf8.elementsEqual(path.utf8) == true)
                     try LocalSocket.unlink(name: StateRoot.launchSocketName, in: root)
+                    let token = UUID()
                     ch.send(.handoff(ConnectIntent(owner: 0, profilePath: "/profile", configFilePath: nil, configuration: .defaults,
-                                                  verbosity: .daily, tunnelMode: .split)), descriptor: lock.descriptor)
-                    #expect(try await frame(ch)?.message == .adopted)
+                                                  verbosity: .daily, tunnelMode: .split), token: token), descriptor: lock.descriptor)
+                    #expect(try await readFrame(ch, timeout: .seconds(10))?.message == .adopted(token: token))
                 } cleanup: {
                     try FileIO.withCleanup({ if submitted { try launcher.removeAll(holding: lock, until: .now + .seconds(10)) } },
                                            cleanup: { try LocalSocket.unlink(name: StateRoot.launchSocketName, in: root) })
@@ -851,16 +861,19 @@ extension DarwinBackendTests {
         }
     }
 
-    @Test func guiJobReplacement() async throws {
+    private static func hasGUIDomain() throws -> Bool {
+        let uid = try Invoker.current().uid
+        return try CommandRunner().run("/bin/launchctl", ["print", "gui/\(uid)"], allowNonZero: true, until: .now + .seconds(10)).termination == .exited(0)
+    }
+
+    @Test(.enabled(if: try hasGUIDomain(), "The invoking account has no GUI launchd domain.")) func guiJobReplacement() async throws {
         let owner = try Invoker.current(), runner = CommandRunner(), domain = "gui/\(owner.uid)"
-        let availability = try runner.run("/bin/launchctl", ["print", domain], allowNonZero: true, until: .now + .seconds(10))
-        guard availability.termination == .exited(0) else { return }
         try await withJobRoot { root, exe in
             let lock = try LifecycleLock(in: root), jobs = SystemJobLauncher(root: root, runner: runner)
             let args = [exe.path(percentEncoded: false), "ui", "--root", directoryPath(root.lockFile.deletingLastPathComponent()), "--session"]
             let target = domain + "/" + LaunchdJob.interfaceLabel
             typealias Channel = MessageChannel<UIRequest, UIUpdate>
-            var previous: Channel?
+            var previous: Channel?, submitted = false
             try await checked {
                 for _ in 0..<2 {
                     let listener = try LocalSocket.listenForInterface(of: owner, in: root, holding: lock)
@@ -870,21 +883,23 @@ extension DarwinBackendTests {
                     #expect(info.st_uid == owner.uid && info.st_gid == owner.gid && info.st_mode & 0o7777 == 0o600)
                     let session = UUID()
                     try jobs.submitInterface(for: owner.uid, arguments: args + [session.uuidString], holding: lock, until: .now + .seconds(10))
-                    if let previous { #expect(try await frame(previous) == nil) }
+                    submitted = true
+                    if let previous { try #require(try await readFrame(previous, timeout: .seconds(10)) == nil) }
                     try ready(listener)
                     let fd = try #require(try LocalSocket.acceptInterface(listener, of: owner))
                     let channel = try Channel(owning: fd, maximumFrameBytes: 16384, queue: DispatchQueue(label: "test.launchd.interface"))
                     try #require(try channel.peer().uid == owner.uid)
-                    let greeting = try #require(try await frame(channel))
-                    #expect(greeting.message == .hello(session: session) && greeting.descriptor == nil)
+                    let greeting = try #require(try await readFrame(channel, timeout: .seconds(10)))
                     if let right = greeting.descriptor { close(right) }
+                    try #require(greeting.message == .hello(session: session) && greeting.descriptor == nil)
+                    if previous != nil { print("T3 GUI replacement: second authenticated hello and first-channel EOF") }
                     previous = channel
                     try LocalSocket.unlinkInterface(in: root)
                 }
             } cleanup: {
                 previous?.close()
                 try FileIO.withCleanup({
-                    try jobs.remove(target, until: .now + .seconds(10))
+                    if submitted { try jobs.remove(target, until: .now + .seconds(10)) }
                 }, cleanup: { try LocalSocket.unlinkInterface(in: root) })
             }
             let unloaded = try runner.run("/bin/launchctl", ["print", target], allowNonZero: true, until: .now + .seconds(10))

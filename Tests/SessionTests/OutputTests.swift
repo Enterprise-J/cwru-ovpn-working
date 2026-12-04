@@ -112,15 +112,23 @@ struct OutputTests {
             log.append(.note("After.", phase: nil))
             let result = try Data(contentsOf: url)
             #expect(result.starts(with: expected))
-            #expect(result.dropFirst(expected.count).filter { $0 == 10 }.count == 1)
+            let appended = try result.dropFirst(expected.count).split(separator: 10).map {
+                try #require(try JSONSerialization.jsonObject(with: Data($0)) as? [String: Any])
+            }
+            #expect(appended.compactMap { $0["kind"] as? String } == ["note", "note"])
+            #expect(appended.compactMap { $0["message"] as? String } == ["Event log reached its size limit and was compacted while retaining failure evidence.", "After."])
             #expect(try EventLog.tail(for: owner, count: 1, in: root).first?.contains("After.") == true)
 
-            var withLongLine = Data(repeating: 97, count: 65536)
-            withLongLine.append(10)
-            withLongLine.append(original.suffix(cap - withLongLine.count))
-            try Fixtures.write(withLongLine, to: url)
-            log.append(.note("Next.", phase: nil))
-            #expect(try !Data(contentsOf: url).starts(with: Data(repeating: 97, count: 65536)))
+            for size in [65536, 65537] {
+                let body = Data(repeating: 97, count: size)
+                var longLine = body + Data([10])
+                longLine.append(original.suffix(cap - longLine.count))
+                try Fixtures.write(longLine, to: url)
+                log.append(.note("Next.", phase: nil))
+                let compacted = try Data(contentsOf: url)
+                if size == 65536 { #expect(compacted.starts(with: body + Data([10]))) }
+                else { #expect(compacted.first != 97) }
+            }
             try Fixtures.write(Data(repeating: 65, count: cap + 65537), to: url)
             log.append(.note("Reset.", phase: nil))
             let reset = try EventLog.tail(for: owner, count: 2, in: root)

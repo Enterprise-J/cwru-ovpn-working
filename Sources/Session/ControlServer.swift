@@ -25,7 +25,7 @@ import SystemAccess
 
 @MainActor package final class ControlServer {
     private typealias Channel = MessageChannel<ControlRequest, ControlReply>
-    private enum Role { case idle, cli, watchdog }
+    private enum Role { case idle, cli, watchdog, retired }
     private struct Client {
         let channel: Channel
         var role = Role.idle
@@ -88,6 +88,7 @@ import SystemAccess
     package func reply(_ reply: ControlReply, to client: ClientID, close: Bool) {
         guard let channel = clients[client]?.channel else { return }
         channel.send(reply)
+        if case .stopped = reply { return }
         if close { flush(channel, until: .now + .seconds(2)) }
     }
 
@@ -98,7 +99,7 @@ import SystemAccess
 
     package func retireWatchdog() {
         guard let id = watchdog, let channel = clients[id]?.channel else { return }
-        clients[id]?.role = .idle
+        clients[id]?.role = .retired
         channel.send(.retired)
         flush(channel, until: .now + .seconds(2))
     }

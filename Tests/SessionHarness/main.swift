@@ -143,15 +143,29 @@ private var activeRuntime: SessionRuntime?
     let network = ScriptedNetwork(open: { try await engine.open(session: $0, owner: $1, mode: $2) },
         changes: system.changes(), install: { try await engine.installBootstrapResolvers($0) },
         protect: { await engine.protectTransport($0) }, apply: { mode, snapshot, pending in
-            if options.scenario == "stop-enforce" {
+            if options.scenario == "stop-enforce" || (options.scenario == "mode-eof" && mode != intent.tunnelMode) {
                 do {
                     try mark(options.base, "enforcing")
                     try await Task.sleep(for: .seconds(120))
                 } catch is CancellationError { return .cancelled }
                 catch { return .failed(Message(error)) }
             }
+            if options.scenario == "two-requests" && mode != intent.tunnelMode {
+                do {
+                    try mark(options.base, "mode-request")
+                    try await Fixtures.waitForFile(options.base.appending(path: "complete-mode"))
+                } catch { return .failed(Message(error)) }
+            }
             return await engine.enforce(mode, tunnel: snapshot, signInPending: pending)
-        }, withdraw: { await engine.withdrawDNS() }, restore: { await engine.restore(renewDHCP: $0) },
+        }, withdraw: {
+            if options.scenario == "stop-enforce" {
+                do {
+                    try mark(options.base, "withdrawing")
+                    try await Fixtures.waitForFile(options.base.appending(path: "release-withdrawal"))
+                } catch { return Message(error) }
+            }
+            return await engine.withdrawDNS()
+        }, restore: { await engine.restore(renewDHCP: $0) },
         retire: { try await engine.retire(keepingEmptyJournal: $0) }, probe: { _ in CampusNetworkPolicy.fixedHealthCheckHosts.first })
     let host: any UserInterfaceHosting, sessionClock: any SessionClock
     let restartClock: ManualClock?
@@ -214,7 +228,7 @@ private var activeRuntime: SessionRuntime?
     let exe = try Invoker.executablePath(), jobs = HarnessJobs(options)
     if options.scenario == "concurrent", ["connect", "disconnect", "setup"].contains(options.role) {
         try mark(options.base, "ready-" + options.role)
-        try await Fixtures.waitForFile(options.base.appending(path: "release"))
+        try await Fixtures.waitForFile(options.base.appending(path: options.role == "setup" ? "release" : "setup-holds-lock"))
     }
     if options.role == "ui", let session = options.session { return try await ui(options, root: root, session: session) }
     if options.role == "controller" { try await controller(options, root: root, exe: exe, jobs: jobs); return nil }
@@ -224,7 +238,12 @@ private var activeRuntime: SessionRuntime?
         return await Watchdog.run(session: session, root: root, system: system, jobs: jobs, policy: .fixed, clock: SystemClock(), executable: exe)
     }
     if options.role == "setup" {
-        _ = try await InstallationGuard(operation: "setup", root: root, system: system, jobs: jobs, clock: SystemClock())
+        let guardValue = try await InstallationGuard(operation: "setup", root: root, system: system, jobs: jobs, clock: SystemClock())
+        if options.scenario == "concurrent" {
+            try mark(options.base, "setup-holds-lock")
+            try await Fixtures.waitForFile(options.base.appending(path: "finish-setup"))
+        }
+        withExtendedLifetime(guardValue) {}
         return 0
     }
     let owner = try Invoker.account(uid: getuid())

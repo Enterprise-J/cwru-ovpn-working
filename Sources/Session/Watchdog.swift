@@ -56,7 +56,6 @@ import SystemAccess
             guard clock.now < deadline, first.message == .armed else { return false }
             timer.cancel()
             guard let frame = await iterator.next() else { return false }
-            if let right = frame.descriptor { Darwin.close(right); return false }
             return frame.message == .retired
         } catch { return false }
     }

@@ -78,14 +78,20 @@ private struct Harness: Sendable {
     }
 
     func stop() async throws {
-        let result = try await run("disconnect")
+        try await stopped(child("disconnect"))
+    }
+
+    func stopped(_ child: Child) async throws {
+        let result = try await child.result()
         try #require(result.status == 0 && result.output.contains("Disconnected."), "\(result.output)")
-        try Fixtures.waitForExit(stamp("controller").pid)
+        try cleanNames()
         try await baseline()
+        try Fixtures.waitForExit(stamp("controller").pid)
+        _ = try LifecycleLock(in: root)
     }
 
     struct Snapshot: Decodable {
-        struct Route: Decodable { let name: String, destination: String, gateway: String? }
+        struct Route: Decodable, Equatable { let name: String, destination: String, gateway: String?, index: UInt32?, flags: Int32, writer: ProcessStamp? }
         let routes: [Route], configs: [String: [ServiceProtocol: ProtocolConfiguration]], count: Int
     }
     func snapshot() throws -> Snapshot {
@@ -96,9 +102,14 @@ private struct Harness: Sendable {
         try await Fixtures.waitForChange(in: root.stateDirectory) { if case .absent = JournalStore.read(in: root) { true } else { false } }
         guard case .absent = StatusStore.read(for: owner, in: root) else { Issue.record("Status file survived retirement"); return }
         let state = try snapshot()
-        #expect(state.routes.count == 1 && state.routes.first?.name == "en0" && state.routes.first?.destination == "0.0.0.0/0")
+        #expect(state.routes == [.init(name: "en0", destination: "0.0.0.0/0", gateway: "192.168.1.1", index: nil,
+                                       flags: RouteFlags([.gateway, .isStatic]).rawValue, writer: nil)])
         #expect(try state.configs == FakeSystemNetwork(root: root).snapshot.configs)
-        #expect(ResolverDirectory(root: root).scan().managed.isEmpty)
+        let scan = ResolverDirectory(root: root).scan()
+        try #require(scan.failure == nil)
+        if try !Fixtures.entryIsAbsent(at: directoryPath(root.resolverDirectory)) {
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(root.resolverDirectory)).isEmpty)
+        }
     }
 
     func stamp(_ role: String) throws -> ProcessStamp {
@@ -143,7 +154,6 @@ private struct Harness: Sendable {
                 try #require(switched.status == 0)
                 let applied = try h.snapshot().count
                 try await h.stop()
-                try h.cleanNames()
                 return (connected, applied, try h.snapshot().count)
             }
             for point in 1...limits.2 {
@@ -161,7 +171,6 @@ private struct Harness: Sendable {
                     #expect(try h.snapshot().count == point)
                     try await h.connected()
                     try await h.stop()
-                    try h.cleanNames()
                 }
             }
         }
@@ -187,7 +196,6 @@ private struct Harness: Sendable {
                     }
                 }
                 try await h.stop()
-                try h.cleanNames()
             }
         }
     }
@@ -198,16 +206,14 @@ private struct Harness: Sendable {
             let connect = try h.child("connect", options), stop = try h.child("disconnect", options), setup = try h.child("setup", options)
             for role in ["connect", "disconnect", "setup"] { try await Fixtures.waitForFile(h.base.appending(path: "ready-" + role)) }
             try Fixtures.write(Data(), to: h.base.appending(path: "release"))
-            let a = try await connect.result(), b = try await stop.result(), c = try await setup.result()
-            let busy = LifecycleLockError.busy.message.text
-            #expect(a.status == 0 || a.output.contains(busy) || a.output.contains("ended before connecting"))
-            #expect(b.status == 0 || b.output.contains(busy) || b.output.contains("No active"))
-            #expect(c.status == 0 || c.output.contains("running") || c.output.contains("active"))
-            if case .loaded = JournalStore.read(in: h.root) {
-                try await h.stop()
-            } else if b.output.contains("Disconnected.") {
-                try Fixtures.waitForExit(h.stamp("controller").pid)
-            }
+            try await Fixtures.waitForFile(h.base.appending(path: "setup-holds-lock"))
+            #expect(throws: LifecycleLockError.busy) { try LifecycleLock(in: h.root) }
+            let a = try await connect.result(), b = try await stop.result()
+            let busy = LifecycleLockError.busy.message.text + "\n"
+            #expect(a.status == 1 && a.output == busy)
+            #expect(b.status == 1 && b.output == busy)
+            try Fixtures.write(Data(), to: h.base.appending(path: "finish-setup"))
+            #expect(try await setup.result().status == 0)
             _ = try LifecycleLock(in: h.root)
             try h.cleanNames()
         }
@@ -221,7 +227,15 @@ private struct Harness: Sendable {
                 if case .loaded = StatusStore.read(for: h.owner, in: h.root) { true } else { false }
             }
             if case .loaded(let p) = StatusStore.read(for: h.owner, in: h.root) { #expect(p.phase == .connecting) }
-            try await h.stop()
+            let stop = try h.child("disconnect")
+            try await Fixtures.waitForFile(h.base.appending(path: "withdrawing"))
+            try await Fixtures.waitForChange(in: h.root.userState(of: h.owner)) {
+                guard case .loaded(let p) = StatusStore.read(for: h.owner, in: h.root) else { return false }
+                #expect(p.phase != .connected)
+                return p.phase == .disconnecting
+            }
+            try Fixtures.write(Data(), to: h.base.appending(path: "release-withdrawal"))
+            try await h.stopped(stop)
             let result = try await start.result()
             #expect(result.status == 1 && result.output.contains("ended before connecting") && !result.output.contains("Connected."))
             try h.cleanNames()
@@ -269,27 +283,30 @@ private struct Harness: Sendable {
 
     @Test func hostileControlClients() async throws {
         try await Harness.fixture { h in
-            try await h.connected()
-            let encode: (ControlRequest) throws -> Data = { request in
-                let data = try StrictJSON.encode(request)
-                var count = UInt32(data.count).bigEndian
-                return withUnsafeBytes(of: &count) { Data($0) } + data
-            }
-            let request = try encode(.connect(mode: .split, configPath: nil))
-            for bytes in [Data([0,0,16,1]), request + request] {
-                let fd = try LocalSocket.connect(name: StateRoot.controlSocketName, in: h.root)
-                defer { close(fd) }
-                try FileIO.writeAll(bytes, to: fd)
-                try await Fixtures.awaitSocketClose(fd)
+            try await h.connected(["--scenario", "two-requests"])
+            let oversized = try LocalSocket.connect(name: StateRoot.controlSocketName, in: h.root)
+            defer { close(oversized) }
+            try FileIO.writeAll(Data([0,0,16,1]), to: oversized)
+            try await Fixtures.awaitSocketClose(oversized)
+            let request = try packet(ControlRequest.connect(mode: .full, configPath: nil))
+            let two = try LocalSocket.connect(name: StateRoot.controlSocketName, in: h.root)
+            defer { close(two) }
+            try FileIO.writeAll(request, to: two)
+            try await Fixtures.waitForFile(h.base.appending(path: "mode-request"))
+            try FileIO.writeAll(packet(ControlRequest.stop), to: two)
+            try await Fixtures.awaitSocketClose(two)
+            try Fixtures.write(Data(), to: h.base.appending(path: "complete-mode"))
+            try await Fixtures.waitForChange(in: h.root.userState(of: h.owner)) {
+                if case .loaded(let p) = StatusStore.read(for: h.owner, in: h.root) { return p.mode == .full && p.phase == .connected }
+                return false
             }
             let silent = try LocalSocket.connect(name: StateRoot.controlSocketName, in: h.root)
             defer { close(silent) }
             try FileIO.writeAll(request, to: silent)
-            let other = try await h.run("connect")
+            let other = try await h.run("connect", ["--mode", "full"])
             #expect(other.status == 0 && other.output.contains("Already connected"))
             try await Fixtures.awaitSocketClose(silent)
             try await h.stop()
-            try h.cleanNames()
         }
     }
 
@@ -303,7 +320,6 @@ private struct Harness: Sendable {
                 #expect(evidence == (point == "route" ? "claimed present" : "claimed absent"))
                 try await h.connected()
                 try await h.stop()
-                try h.cleanNames()
             }
         }
     }
@@ -320,7 +336,31 @@ private struct Harness: Sendable {
             #expect(try !Fixtures.entryIsAbsent(at: h.root.interfaceSocket.path(percentEncoded: false)))
             try await h.connected()
             try await h.stop()
-            try h.cleanNames()
+        }
+    }
+
+    @Test func controllerDiesDuringModeRequest() async throws {
+        for killWatchdog in [false, true] {
+            try await Harness.fixture { h in
+                try await h.connected(["--scenario", "mode-eof"])
+                guard case .loaded(let first) = StatusStore.read(for: h.owner, in: h.root) else {
+                    Issue.record("Missing initial session"); return
+                }
+                let change = try h.child("connect", ["--mode", "full"])
+                try await Fixtures.waitForFile(h.base.appending(path: "enforcing"))
+                if killWatchdog {
+                    try h.signal("controller", SIGSTOP)
+                    try h.signal("watchdog", SIGKILL)
+                }
+                try h.signal("controller", SIGKILL)
+                let result = try await change.result()
+                try #require(result.status == 0 && result.output.contains("Connected."), "\(result.output)")
+                try await Fixtures.waitForChange(in: h.root.userState(of: h.owner)) {
+                    guard case .loaded(let status) = StatusStore.read(for: h.owner, in: h.root) else { return false }
+                    return status.phase == .connected && status.mode == .full && status.session != first.session
+                }
+                try await h.stop()
+            }
         }
     }
 

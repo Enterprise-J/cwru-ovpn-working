@@ -13,8 +13,8 @@ package struct ConnectIntent: Codable, Equatable, Sendable {
 }
 
 package enum StartupOutcome: Codable, Equatable, Sendable { case connected, cancelled, stopped, failed(Message) }
-package enum LaunchRequest: Codable, Sendable { case handoff(ConnectIntent), cancel }
-package enum LaunchReply: Codable, Equatable, Sendable { case adopted, authenticationPending, outcome(StartupOutcome) }
+package enum LaunchRequest: Codable, Sendable { case handoff(ConnectIntent, token: UUID), cancel }
+package enum LaunchReply: Codable, Equatable, Sendable { case adopted(token: UUID), authenticationPending, outcome(StartupOutcome) }
 package enum ControlRequest: Codable, Sendable { case stop, connect(mode: AppTunnelMode, configPath: String?), watchdogHello(session: UUID) }
 package enum ControlReply: Codable, Equatable, Sendable {
     case stopping, stopped(recovery: Message?)

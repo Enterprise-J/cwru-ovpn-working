@@ -605,6 +605,25 @@ struct SetupTests {
 }
 
 extension SetupTests {
+    @Test func uninstallPreflightsSeparateLockParent() async throws {
+        try await SetupFixture.run { f in
+            let parent = f.base.appending(path: "lock-parent", directoryHint: .isDirectory)
+            try Fixtures.makeDirectory(parent)
+            let root = StateRoot(stateDirectory: f.root.stateDirectory, lockFile: parent.appending(path: "lock"),
+                                 helperDirectory: f.root.helperDirectory, sudoersFile: f.root.sudoersFile,
+                                 resolverDirectory: f.root.resolverDirectory, systemOwner: f.root.systemOwner, homeOverride: f.home)
+            let held = try await InstallationGuard(operation: "uninstall", root: root, system: f.system, jobs: Jobs(), clock: SystemClock())
+            let bytes = Data("installed".utf8)
+            for file in f.files {
+                try Fixtures.makeDirectory(file.deletingLastPathComponent())
+                try Fixtures.write(bytes, to: file)
+            }
+            try #require(chmod(directoryPath(parent), 0o777) == 0)
+            #expect(throws: (any Error).self) { try Setup.uninstall(purge: false, owner: f.owner, holding: held, root: root, system: f.system) }
+            for file in f.files { #expect(try Data(contentsOf: file) == bytes) }
+        }
+    }
+
     @Test func uninstallInterfaceFiles() async throws {
         try await Fixtures.withSessionRoot { root, owner in
             let system = try FakeSystemNetwork(root: root)

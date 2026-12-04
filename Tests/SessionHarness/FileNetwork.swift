@@ -2,7 +2,6 @@ import Darwin
 import Foundation
 import Model
 import Networking
-import Synchronization
 import SystemAccess
 import TestSupport
 

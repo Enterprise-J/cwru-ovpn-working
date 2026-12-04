@@ -25,9 +25,13 @@ package final class EventLog: Sendable {
         case .event(let name, let error, let fatal, let phase): Record(kind: "vpn_event", name: name, isError: error, isFatal: fatal, phase: phase)
         case .note(let message, let phase): Record(kind: "note", phase: phase, message: message)
         }
-        do {
+        func line(_ record: Record) throws -> Data {
             var bytes = try StrictJSON.encode(record)
             bytes.append(10)
+            return bytes
+        }
+        do {
+            let bytes = try line(record)
             let identity = FileOwner(uid: owner.uid, gid: owner.gid)
             try root.withUserState(of: owner, create: false) { directory in
                 let name = StateRoot.eventLogName
@@ -44,7 +48,11 @@ package final class EventLog: Sendable {
                         return false
                     }
                     let limit = Self.maximumBytes + Self.recordLimit
-                    let saved = size > limit ? Data() : Self.compacted(try FileIO.readAll(from: fd, maximumBytes: limit))
+                    var saved = Data()
+                    if size <= limit {
+                        saved = Self.compacted(try FileIO.readAll(from: fd, maximumBytes: limit))
+                        saved.append(try line(Record(kind: "note", message: "Event log reached its size limit and was compacted while retaining failure evidence.")))
+                    }
                     try AnchoredFileIO.writeOwnedRegularFileAtomically(saved, in: directory, name: name, owner: identity)
                     return true
                 }
@@ -66,7 +74,7 @@ package final class EventLog: Sendable {
         var result = Data(), firstFailure: Int?, index = start
         while let end = data[index...].firstIndex(of: 10) {
             let line = data[index...end]
-            if line.count <= recordLimit {
+            if end - index <= recordLimit {
                 if firstFailure == nil, line.range(of: error) != nil || line.range(of: fatal) != nil { firstFailure = index }
                 if end < start + maximumBytes / 5 || index >= data.endIndex - maximumBytes / 2 ||
                     firstFailure.map({ end < $0 + maximumBytes / 10 }) == true { result.append(line) }

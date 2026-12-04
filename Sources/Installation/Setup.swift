@@ -215,6 +215,7 @@ package enum Setup {
         let contents = try existing(layout.contents, in: app)
         let signature = try existing(layout.signature, in: contents)
         let bin = try existing(layout.bin, in: contents)
+        let lockParent = try root.withLockDirectory { try InstallDirectory($0, at: root.lockFile.deletingLastPathComponent()) }
         let stateParent = try ifPresent { try ancestor(root.stateDirectory.deletingLastPathComponent(), root: root) }
         let state = try stateParent.flatMap { parent in
             try ifPresent {
@@ -289,7 +290,7 @@ package enum Setup {
                 for name in names { _ = try remove(name, in: state) }
                 if let line = try removeDirectory(root.stateDirectory, in: stateParent, label: "privileged state directory") { lines.append(line) }
             }
-            try LocalSocket.unlinkInterface(in: root)
+            _ = try remove(StateRoot.interfaceSocketName, in: lockParent)
             if purge {
                 if case .success(let dir?) = user {
                     func unlinkName(_ name: String) {

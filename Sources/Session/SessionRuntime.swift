@@ -65,6 +65,7 @@ final class SessionOutput: Sendable {
 }
 
 @MainActor package final class SessionRuntime {
+    private static let console = DispatchQueue(label: "cwru-ovpn.console")
     private let dependencies: SessionDependencies, owner: Account, lock: LifecycleLock
     private let output: SessionOutput, finishing = DispatchGroup()
     private let launch: MessageChannel<LaunchRequest, LaunchReply>?
@@ -87,12 +88,11 @@ final class SessionOutput: Sendable {
 
     package func start() {
         _ = tunnel
-        signal(SIGHUP, SIG_IGN)
+        if !machine.foreground { signal(SIGHUP, SIG_IGN) }
         signals = SessionSignals(machine.foreground ? [SIGINT, SIGTERM, SIGHUP] : [SIGINT, SIGTERM]) { [self] in receive(.signal($0)) }
         launch?.activate { [self] frame in
             MainActor.assumeIsolated {
-                if let fd = frame.descriptor { Darwin.close(fd); launch?.close() }
-                else if case .cancel = frame.message { receive(.launcherCancel) }
+                if case .cancel = frame.message { receive(.launcherCancel) }
                 else { launch?.close() }
             }
         } onClose: { [self] in MainActor.assumeIsolated { receive(.launcherGone) } }
@@ -126,7 +126,7 @@ final class SessionOutput: Sendable {
                         receive(.prepared(Preparation(profile: profile, physical: physical)))
                     } catch { receive(.preparationFailed(Message(error))) }
                 }
-                for await change in await network.changes() { post(.networkChanged(change)) }
+                for await change in await network.changes() { await receive(.networkChanged(change)) }
             } catch { post(.preparationFailed(Message(error))) }
         }
     }
@@ -150,7 +150,7 @@ final class SessionOutput: Sendable {
         case .ui(let update): deps.interface.send(update)
         case .finishInterface(let alert):
             finishing.enter()
-            deps.interface.finish(alert, until: clock.now + .seconds(2)) { [finishing] in finishing.leave() }
+            deps.interface.finish(alert, until: .now + .seconds(2)) { [finishing] in finishing.leave() }
         case .launch(let reply): launch?.send(reply)
         case .control(let id, let reply, let close): control?.reply(reply, to: id, close: close)
         case .publish(let projection): output.publish(projection)
@@ -185,7 +185,7 @@ final class SessionOutput: Sendable {
                 if !check || sinkhole {
                     for server in bootstrap {
                         result = HostResolver.bootstrap(host: host, server: server, timeoutSeconds: 1).first {
-                            NetworkValidation.isValidIPv4Address($0) && !HostResolver.isUnusable($0)
+                            !HostResolver.isUnusable($0)
                         }
                         if result != nil { break }
                     }
@@ -209,22 +209,24 @@ final class SessionOutput: Sendable {
             }
         case .cancel(let id): timers.removeValue(forKey: id)?.cancel()
         case .exit(let status):
-            let deadline = clock.now + .seconds(2)
-            if let control {
-                finishing.enter()
-                control.finish(until: deadline) { [finishing] in finishing.leave() }
-            }
             if let launch {
                 finishing.enter()
-                launch.finish(until: deadline) { [finishing] in finishing.leave() }
+                launch.finish(until: .now + .seconds(2)) { [finishing] in finishing.leave() }
             }
-            finishing.notify(queue: SessionOutput.queue) { @Sendable [log = output.log, lock] in
-                withExtendedLifetime(lock) {
+            finishing.notify(queue: SessionOutput.queue) { @Sendable [log = output.log, lock, control] in
+                let leave: @Sendable () -> Void = {
+                    withExtendedLifetime(lock) {
+                        fflush(nil)
+                        _exit(status)
+                    }
+                }
+                if let control {
                     do { try LocalSocket.unlink(name: StateRoot.controlSocketName, in: deps.root) }
                     catch { log.append(.note(Message(error), phase: nil)) }
-                    fflush(nil)
-                    _exit(status)
-                }
+                    DispatchQueue.main.async {
+                        control.finish(until: .now + .seconds(2), completion: leave)
+                    }
+                } else { leave() }
             }
         }
     }
@@ -232,7 +234,7 @@ final class SessionOutput: Sendable {
     private func emit(_ level: ConsoleMessageLevel, _ message: Message) {
         guard machine.foreground && machine.intent.verbosity.includes(level) else { return }
         let fd = level == .error ? STDERR_FILENO : STDOUT_FILENO
-        SessionOutput.queue.async { try? FileIO.writeAll(Data((message.text + "\n").utf8), to: fd) }
+        Self.console.async { try? FileIO.writeAll(Data((message.text + "\n").utf8), to: fd) }
     }
 
     private nonisolated static func sinkholed(_ host: String, dualStack: Bool) -> Bool {

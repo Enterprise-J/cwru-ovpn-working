@@ -205,13 +205,25 @@ extension Fixtures {
         event.filter = Int16(EVFILT_PROC)
         event.flags = UInt16(EV_ADD | EV_ONESHOT)
         event.fflags = UInt32(NOTE_EXIT)
-        guard kevent64(queue, &event, 1, nil, 0, 0, nil) == 0 else {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while kevent64(queue, &event, 1, nil, 0, 0, nil) < 0 {
+            if errno == EINTR {
+                guard ContinuousClock.now < deadline else { throw SystemFailure(ETIMEDOUT) }
+                continue
+            }
             if errno == ESRCH { return }
             throw SystemFailure()
         }
         try afterRegistration()
-        var bound = timespec(tv_sec: 30, tv_nsec: 0)
-        guard kevent64(queue, nil, 0, &event, 1, 0, &bound) == 1 else { throw SystemFailure(ETIMEDOUT) }
+        while ContinuousClock.now < deadline {
+            let left = ContinuousClock.now.duration(to: deadline).components
+            var bound = timespec(tv_sec: Int(left.seconds), tv_nsec: max(0, Int(left.attoseconds / 1_000_000_000)))
+            let count = kevent64(queue, nil, 0, &event, 1, 0, &bound)
+            if count == 1 { return }
+            if count == 0 { break }
+            if errno != EINTR { throw SystemFailure() }
+        }
+        throw SystemFailure(ETIMEDOUT)
     }
 
     package static func awaitSocketClose(_ fd: Int32) async throws {
@@ -235,6 +247,25 @@ extension Fixtures {
             throw SystemFailure(ETIMEDOUT)
         }.value
     }
+}
+
+package func packet<T: Encodable>(_ value: T) throws -> Data {
+    let body = try StrictJSON.encode(value)
+    var length = UInt32(body.count).bigEndian
+    return withUnsafeBytes(of: &length) { Data($0) } + body
+}
+
+package func readFrame<I, O>(_ channel: MessageChannel<I, O>, timeout: Duration = .seconds(5)) async throws -> MessageChannel<I, O>.Frame? {
+    let deadline = ContinuousClock.now + timeout
+    let timer = Task {
+        do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+        channel.close()
+    }
+    defer { timer.cancel() }
+    var iterator = channel.frames().makeAsyncIterator()
+    let result = await iterator.next()
+    guard ContinuousClock.now < deadline else { throw SystemFailure(ETIMEDOUT) }
+    return result
 }
 
 extension Fixtures {
