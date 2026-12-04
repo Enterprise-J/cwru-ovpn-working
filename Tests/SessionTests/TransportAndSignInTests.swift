@@ -107,9 +107,11 @@ struct TransportAndSignInTests {
         var run = MachineRun()
         run.start()
         run.auth()
-        run.tunnel(.info("WEB_AUTH::" + url))
+        run.tunnel(.info("WEB_AUTH::" + url + "?request=first"))
         let old = run.machine.signInGeneration
-        run.tunnel(.info("WEB_AUTH::" + url))
+        run.tunnel(.info("WEB_AUTH::" + url + "?request=second"))
+        let second = try #require(URL(string: url + "?request=second&embedded=true"))
+        #expect(run.output.contains(.ui(.authenticate(url: second, ephemeral: false, generation: old + 1))))
         #expect(run.send(.interface(.signInCancelled(generation: old))).isEmpty)
         #expect(run.send(.interface(.signInFailed(generation: old))).isEmpty)
         run.send(.power(.willSleep))
@@ -163,7 +165,7 @@ struct TransportAndSignInTests {
         run.tunnel(.state(.getConfig, name: "GET_CONFIG", info: "", isError: false, isFatal: false))
         #expect(try run.fire(.bootstrapRetry).isEmpty)
         run.auth()
-        run.tunnel(.info("WEB_AUTH::" + url))
+        run.tunnel(.info("WEB_AUTH::" + url + "?request=first"))
         let g = run.machine.signInGeneration
         #expect(run.output.contains(.checkSignInDNS(generation: g, host: "cwru.openvpn.com")))
         #expect(run.send(.signInDNSChecked(generation: g - 1, sinkholed: true)).isEmpty)
@@ -175,7 +177,7 @@ struct TransportAndSignInTests {
         for error in [nil, Message("bootstrap failed")] {
             var branch = run
             branch.send(.bootstrapInstalled(generation: g, error: error))
-            let expected = try #require(URL(string: url + "?embedded=true"))
+            let expected = try #require(URL(string: url + "?request=first&embedded=true"))
             #expect(branch.output.contains(.ui(.authenticate(url: expected, ephemeral: true, generation: g))))
             branch.send(.interface(.retrySignIn))
             branch.retireWorker()
@@ -183,11 +185,15 @@ struct TransportAndSignInTests {
             #expect(branch.machine.timers[.bootstrapRetry] != nil && !branch.machine.handshakeObserved)
         }
         var replaced = run
-        replaced.tunnel(.info("WEB_AUTH::" + url))
+        let second = url + "?request=second"
+        replaced.tunnel(.info("WEB_AUTH::" + second))
         replaced.send(.signInDNSChecked(generation: g + 1, sinkholed: true))
-        #expect(replaced.machine.presenting)
+        let presentation = try #require(URL(string: second + "&embedded=true"))
+        let windows = replaced.output.filter { if case .ui(.authenticate) = $0 { return true }; return false }
+        #expect(windows == [.ui(.authenticate(url: presentation, ephemeral: true, generation: g + 1))])
         replaced.send(.bootstrapInstalled(generation: g, error: nil))
-        #expect(replaced.output.isEmpty && replaced.machine.work == nil)
+        #expect(replaced.output.isEmpty && replaced.machine.work == nil && replaced.machine.presenting)
+        #expect(replaced.machine.signInGeneration == g + 1 && replaced.machine.signInURL?.absoluteString == second)
         replaced.tunnel(.state(.assignIP, name: "ASSIGN_IP", info: "", isError: false, isFatal: false))
         #expect(replaced.output.contains(.ui(.closeAuthentication)) && !replaced.machine.presenting)
     }
@@ -258,11 +264,18 @@ struct TransportAndSignInTests {
             var rolledBack = run
             #expect(rolledBack.enforce(.ok(MachineRun.health)).contains(.control(id, .rolledBack("switch failure"), close: true)))
             #expect(rolledBack.machine.mode == mode && rolledBack.machine.detail == "switch failure")
+            rolledBack.request(mode.opposite, 3)
+            rolledBack.enforce(.ok(MachineRun.health))
+            #expect(rolledBack.machine.detail == nil)
             for failure in [EnforceResult.failed("rollback failure"), .tunnelMissing, .settling("settling"), .cancelled] {
                 var branch = run
                 branch.enforce(failure)
                 #expect(branch.machine.stop?.failure != nil && branch.output.contains(.withdrawDNS))
                 #expect(branch.output.contains { if case .control(id, .failed, close: true) = $0 { return true }; return false })
+                if failure == .cancelled {
+                    let cancelled: Message = "Mode switch failed, and restoring \(mode.modeDescription) mode also failed. Disconnecting to avoid inconsistent routing or DNS. Switch error: switch failure. Restore error: The network transaction was cancelled."
+                    #expect(branch.machine.stop?.failure == cancelled && branch.output.contains(.control(id, .failed(cancelled), close: true)))
+                }
             }
         }
     }
@@ -279,24 +292,24 @@ struct TransportAndSignInTests {
         #expect(run.output.last == .protectTransport(request: 41, address: address))
         #expect(run.send(.transportProtected(request: 40, ready)).isEmpty)
         run.send(.transportProtected(request: 41, ready))
-        let bind = try #require(run.output.firstIndex(of: .setTransportInterface(4)))
+        func lastBind(before answer: Int, in commands: [SessionCommand]) -> SessionCommand? {
+            commands[..<answer].last { if case .setTransportInterface = $0 { return true }; return false }
+        }
         let allow = try #require(run.output.firstIndex(of: .resolveEndpoint(instance: 1, request: 41, allowed: true)))
         let change = try #require(run.output.firstIndex(of: .enforce(transaction: 3, .full, Fixtures.tunnel, signInPending: false)))
-        #expect(bind < allow && allow < change && run.machine.health?.transportAddresses == [address])
+        #expect(lastBind(before: allow, in: run.output) == .setTransportInterface(MachineRun.physical.index))
+        #expect(allow < change && run.machine.health?.transportAddresses == [address])
         #expect(run.enforce(.ok(MachineRun.health)).contains(.enforce(transaction: 4, .full, Fixtures.tunnel, signInPending: false)))
-        let migrated = PhysicalNetwork(gateway: "192.0.2.6", interface: "en1", index: 8)
-        for result in [TransportProtection.refused("protected by another route"), .ready(migrated, transportAddresses: [], migrated: true)] {
+        for result in [TransportProtection.refused("protected by another route"), .ready(MachineRun.migratedPhysical, transportAddresses: [], migrated: true)] {
             var idle = MachineRun()
             idle.connect()
             idle.tunnel(.endpoint(request: 4, address: address))
             idle.send(.transportProtected(request: 4, result))
             #expect(idle.output.last == .enforce(transaction: 2, .split, Fixtures.tunnel, signInPending: false))
-            let allowed = result != .refused("protected by another route")
-            let answer = try #require(idle.output.firstIndex(of: .resolveEndpoint(instance: 1, request: 4, allowed: allowed)))
-            if allowed {
-                let bind = try #require(idle.output.firstIndex(of: .setTransportInterface(8)))
-                #expect(bind < answer)
-            }
+            if case .ready(let physical, _, _) = result {
+                let answer = try #require(idle.output.firstIndex(of: .resolveEndpoint(instance: 1, request: 4, allowed: true)))
+                #expect(lastBind(before: answer, in: idle.output) == .setTransportInterface(physical.index))
+            } else { #expect(idle.output.contains(.resolveEndpoint(instance: 1, request: 4, allowed: false))) }
         }
         for restart in [false, true] {
             var branch = MachineRun()
@@ -711,7 +724,14 @@ extension TransportAndSignInTests {
             #expect(run.machine.pending?.waiters.isEmpty != false && run.machine.pending?.deferral == nil)
             let detail: Message? = retained ? SessionPresentation.queuedUntilConnectedDetail(for: .full) : nil
             #expect(run.machine.lastProjection?.pendingDetail == detail && run.machine.lastView?.detail == detail)
-            if case .enforce = run.machine.work { #expect(replies(run.enforce(.cancelled)).isEmpty) }
+            if retained {
+                var stopped = run
+                stopped.send(.signal(15))
+                #expect(stopped.machine.pending == nil && stopped.machine.lastProjection?.pendingMode == nil && stopped.machine.lastView?.pendingMode == nil)
+                #expect(replies(stopped.output).isEmpty && !stopped.output.contains(.cancelNetwork))
+            }
+            if slots == .deferredFull { #expect(run.output.contains(.withdrawDNS)) }
+            else { #expect(run.enforce(.cancelled) == [.withdrawDNS]) }
             run.send(.dnsWithdrawn(nil))
             run.tunnel(.stopped)
             for restore in [true, false] {
@@ -731,45 +751,123 @@ extension TransportAndSignInTests {
     }
 
     @Test func restartDuringRollback() {
-        let first = ClientID(raw: 1)
-        for result in [EnforceResult.ok(MachineRun.health), .migrated(MachineRun.health, physicalIndex: 6, transportAffecting: true),
-                       .failed("rollback failure"), .tunnelMissing, .settling("settling"), .cancelled] {
+        let first = ClientID(raw: 1), second = ClientID(raw: 2)
+        let entryReplies: [SessionCommand] = [.control(first, .rolledBack("original"), close: true), .control(second, .alreadyConnecting(.split), close: true)]
+        let assigning = SessionCommand.log(.event(name: "ASSIGN_IP", isError: false, isFatal: false, phase: .disconnecting))
+        let results: [EnforceResult] = [.ok(MachineRun.health), .migrated(MachineRun.health, physicalIndex: 8, transportAffecting: true),
+                                        .tunnelMissing, .failed("x"), .settling("settling"), .cancelled]
+        let rollingBack = switching(rollback: true)
+        var restart = rollingBack
+        restart.managedRestart()
+        #expect(replies(restart.output) == entryReplies && restart.machine.restart == .managed)
+        #expect(restart.output.contains { if case .publish(let p?) = $0 { return p.phase == .disconnecting && p.detail == nil }; return false })
+        #expect(restart.output.last == .cancelNetwork && restart.output.filter { $0 == .cancelNetwork }.count == 1 && !restart.output.contains(.withdrawDNS))
+        #expect(restart.machine.applying == nil && restart.machine.rollback == nil && restart.machine.pending == nil)
+        var drained = restart
+        #expect(drained.enforce(.tunnelMissing) == [.withdrawDNS])
+        #expect(drained.tunnel(MachineRun.assignIP) == [assigning] && drained.tunnel(.connected(MachineRun.newer)).isEmpty)
+        var persisted = restart
+        #expect(persisted.tunnel(.connected(Fixtures.tunnel)).isEmpty && persisted.enforce(.tunnelMissing) == [.withdrawDNS])
+        #expect(restart.tunnel(MachineRun.assignIP) == [assigning] && restart.tunnel(.connected(MachineRun.newer)).isEmpty)
+        #expect(restart.machine.tunnel == Fixtures.tunnel)
+        for result in results {
+            var branch = restart
+            #expect(branch.enforce(result) == [.withdrawDNS] && branch.machine.stop == nil)
+            branch.retireWorker()
+            #expect(branch.output.contains(.startTunnel(instance: 2, serverOverride: nil)))
+            branch.tunnel(.connected(MachineRun.newer))
+            #expect(enforcements(branch.output) == [.enforce(transaction: 4, .split, MachineRun.newer, signInPending: false)])
+            let fresh = MachineRun.inputs(for: MachineRun.newer)
+            branch.enforce(.ok(fresh))
+            #expect(branch.machine.phase == .connected && branch.machine.mode == .split && branch.machine.lastProjection?.health == fresh)
+        }
+        var invalidated = rollingBack
+        invalidated.tunnel(MachineRun.assignIP)
+        #expect(invalidated.output.filter { $0 == .cancelNetwork }.count == 1)
+        var live = invalidated
+        #expect(live.enforce(.tunnelMissing).isEmpty && live.machine.stop == nil)
+        invalidated.tunnel(.connected(MachineRun.newer))
+        #expect(!invalidated.output.contains(.cancelNetwork))
+        invalidated.managedRestart()
+        #expect(replies(invalidated.output) == entryReplies && !invalidated.output.contains(.cancelNetwork))
+        #expect(invalidated.enforce(.tunnelMissing) == [.withdrawDNS])
+
+        var failed = rollingBack
+        failed.enforce(.tunnelMissing)
+        let failure: Message = "Mode switch failed, and restoring split-tunnel mode also failed. Disconnecting to avoid inconsistent routing or DNS. Switch error: original. Restore error: \(SessionMachine.missingTunnel)"
+        #expect(replies(failed.output) == [.control(first, .failed(failure), close: true), .control(second, .stopping, close: true)])
+        #expect(failed.machine.stop?.origin == .failure(event: "MODE_SWITCH_FAILED"))
+        for n in 0..<5 {
+            if n > 0 { failed.elapse(5) }
+            #expect(failed.tunnel(.localTransportFailure).isEmpty)
+        }
+        #expect(!failed.retireWorker().contains(.startTunnel(instance: 2, serverOverride: nil)) && failed.output.last == .exit(1))
+    }
+
+    @Test func stopBeforeRollbackDrains() throws {
+        let initial = switching(rollback: true)
+        var direct = initial
+        direct.send(.signal(15))
+        let answers = replies(direct.output)
+        #expect(answers.count == 2 && [1, 2].allSatisfy { answers.contains(.control(ClientID(raw: $0), .stopping, close: true)) })
+        #expect(direct.output.contains { if case .publish(let p?) = $0 { return p.phase == .disconnecting }; return false })
+        #expect(direct.output.last == .cancelNetwork && direct.output.filter { $0 == .cancelNetwork }.count == 1 && !direct.output.contains(.withdrawDNS))
+        for result in MachineRun.obsoleteResults {
+            var branch = direct
+            #expect(branch.enforce(result) == [.withdrawDNS])
+        }
+        var restart = initial
+        restart.managedRestart()
+        let stopClient = ClientID(raw: 3)
+        let watchdog: Message = "The cleanup watchdog stopped unexpectedly. Disconnecting to restore normal network settings."
+        for userStop in [false, true] {
+            var stopped = restart
+            stopped.send(userStop ? .control(stopClient, .stop) : .watchdogLost)
+            #expect(replies(stopped.output) == (userStop ? [.control(stopClient, .stopping, close: false)] : []))
+            #expect(!stopped.output.contains(.cancelNetwork) && !stopped.output.contains(.withdrawDNS))
+            if !userStop {
+                let cancel = try #require(stopped.output.firstIndex(of: .cancel(.outage)))
+                let publish = try #require(stopped.output.firstIndex { if case .publish(let p?) = $0 { return p.detail == watchdog }; return false })
+                let status = try #require(stopped.output.firstIndex { if case .ui(.status(let v)) = $0 { return v.detail == watchdog }; return false })
+                #expect(cancel < publish && publish < status)
+            }
+            #expect(stopped.send(.enforced(transaction: 2, .cancelled)).isEmpty)
+            for result in [EnforceResult.cancelled, .ok(MachineRun.health)] {
+                var branch = stopped
+                #expect(branch.enforce(result) == [.withdrawDNS])
+                #expect(!branch.retireWorker().contains { if case .startTunnel = $0 { return true }; return false })
+                let finish: [SessionCommand] = userStop
+                    ? [.control(stopClient, .stopped(recovery: nil), close: true), .finishInterface(nil), .retireWatchdog, .exit(0)]
+                    : [.finishInterface(Alert(style: .critical, message: watchdog)), .retireWatchdog, .exit(1)]
+                #expect(branch.output == finish)
+            }
+        }
+    }
+
+    @Test func restartRetiresAuditSwitchAndConfiguration() {
+        for applying in [false, true] {
             var run = MachineRun()
             run.connect()
-            run.request(.full, 1)
-            run.enforce(.failed("original"))
+            if applying { run.request(.full, 1) }
+            else { run.send(.networkChanged(.configuration)) }
             run.managedRestart()
-            #expect(!run.output.contains(.cancelNetwork) && replies(run.output).isEmpty && run.machine.applying?.waiters == [first])
-            if result == .cancelled {
-                var stopping = run
-                let stopClient = ClientID(raw: 2)
-                stopping.send(.control(stopClient, .stop))
-                #expect(replies(stopping.output) == [.control(stopClient, .stopping, close: false), .control(first, .stopping, close: true)])
-                #expect(stopping.output.filter { $0 == .cancelNetwork }.count == 1 && !stopping.output.contains(.withdrawDNS))
-                #expect(stopping.send(.signal(15)).isEmpty && stopping.enforce(.cancelled) == [.withdrawDNS])
-                stopping.retireWorker()
-                #expect(stopping.output == [.control(stopClient, .stopped(recovery: nil), close: true), .finishInterface(nil), .retireWatchdog, .exit(0)])
+            let reply = SessionCommand.control(ClientID(raw: 1), .queuedUntilConnected(.full), close: true)
+            #expect(replies(run.output) == (applying ? [reply] : []))
+            #expect(run.output.filter { $0 == .cancelNetwork }.count == 1 && run.output.last == .cancelNetwork && !run.output.contains(.withdrawDNS))
+            for result in applying ? MachineRun.obsoleteResults : [.tunnelMissing, .failed("x"), .ok(MachineRun.health)] {
+                var branch = run
+                #expect(branch.enforce(result) == [.withdrawDNS] && branch.machine.mode == .split && branch.machine.stop == nil)
             }
-            run.enforce(result)
-            let success: Bool
-            switch result {
-            case .ok, .migrated:
-                success = true
-                #expect(replies(run.output) == [.control(first, .rolledBack("original"), close: true)])
-            default:
-                success = false
-                let text = run.machine.stop?.failure
-                #expect(text != nil && replies(run.output) == text.map { [.control(first, .failed($0), close: true)] })
-                if result == .cancelled {
-                    #expect(text == "Mode switch failed, and restoring split-tunnel mode also failed. Disconnecting to avoid inconsistent routing or DNS. Switch error: original. Restore error: The network transaction was cancelled.")
-                }
-            }
-            #expect(run.output.last == .withdrawDNS && run.machine.pending == nil && run.machine.applying == nil)
-            run.retireWorker()
-            #expect(replies(run.output).isEmpty)
-            #expect(run.output.contains(.startTunnel(instance: 2, serverOverride: nil)) == success)
-            if !success { #expect(run.output.last == .exit(1)) }
         }
+        var retry = MachineRun()
+        retry.start()
+        retry.tunnel(.connected(Fixtures.tunnel))
+        retry.auth()
+        #expect(retry.output.filter { $0 == .cancelNetwork }.count == 1)
+        retry.tunnel(.info("WEB_AUTH::" + url))
+        retry.send(.interface(.retrySignIn))
+        #expect(retry.machine.restart == .signInRetry && !retry.output.contains(.cancelNetwork) && !retry.output.contains(.withdrawDNS))
+        #expect(retry.enforce(.failed("x")) == [.withdrawDNS] && retry.machine.stop == nil)
     }
 }
 
@@ -908,12 +1006,22 @@ extension TransportAndSignInTests {
                 #expect(replaced.output.filter { $0 == .cancelNetwork }.count == 1 && replies(replaced.output).isEmpty)
                 let fresh = MachineRun.inputs(for: snapshot)
                 let reissue = SessionCommand.enforce(transaction: next, target, snapshot, signInPending: false)
-                for result in MachineRun.obsoleteResults {
+                var stale = MachineRun.health
+                stale.transportAddresses = ["192.0.2.77"]
+                let migration = EnforceResult.migrated(stale, physicalIndex: 8, transportAffecting: true)
+                for result in MachineRun.obsoleteResults + [migration] {
                     var branch = replaced
                     branch.enforce(result)
-                    let expected: [SessionCommand] = if case .migrated = result { [.setTransportInterface(8), reissue] } else { [reissue] }
+                    var expected: [SessionCommand] = []
+                    if case .migrated(_, let index, let affecting) = result {
+                        expected.append(.setTransportInterface(index))
+                        if affecting { expected.append(.reconnectTunnel(instance: 1)) }
+                    }
+                    expected.append(reissue)
                     #expect(branch.output == expected && branch.machine.stop == nil && branch.machine.mode == .split)
-                    #expect(branch.machine.lastProjection?.health == MachineRun.health && branch.machine.applying?.waiters == [first])
+                    #expect(branch.machine.health == MachineRun.health && branch.machine.lastProjection?.health == MachineRun.health)
+                    #expect(branch.machine.applying?.waiters == [first] && branch.machine.pending?.waiters == (rollback ? [second] : nil))
+                    #expect(branch.machine.rollback == (rollback ? "original" : nil))
                     branch.enforce(.ok(fresh))
                     let answered: [SessionCommand] = rollback
                         ? [.control(first, .rolledBack("original"), close: true), .control(second, .applied(.split), close: true)]
@@ -951,6 +1059,12 @@ extension TransportAndSignInTests {
                 }
                 #expect(enforcements(rebuild.output) == [.enforce(transaction: next, target, MachineRun.newer, signInPending: false)])
                 #expect(replies(rebuild.output).isEmpty && rebuild.machine.stop == nil)
+                if !rollback {
+                    rebuild.enforce(.ok(MachineRun.inputs(for: MachineRun.newer)))
+                    let native: Message = "OpenVPN reconnected. Verifying that the transport path remains stable."
+                    #expect(rebuild.machine.work == .enforce(.audit) && rebuild.machine.transportHealth == .stabilizing)
+                    #expect(rebuild.machine.lastProjection?.detail == native && rebuild.machine.lastView?.detail == native)
+                }
             }
         }
     }
@@ -998,11 +1112,11 @@ extension TransportAndSignInTests {
             #expect(run.machine.pending?.target == .split && run.machine.pending?.deferral == reason)
             let audit = SessionCommand.enforce(transaction: 3, .split, Fixtures.tunnel, signInPending: false)
             #expect(enforcements(run.output) == [audit])
+            run.enforce(.ok(MachineRun.health))
             for id: UInt64 in [3, 4] {
                 #expect(run.request(.split, id) == [.control(ClientID(raw: id), .deferred(reason), close: true)])
                 #expect(run.machine.pending?.target == .split && run.machine.pending?.deferral == reason && run.machine.pending?.waiters == [])
             }
-            run.enforce(.ok(MachineRun.health))
             run.tunnel(.connected(MachineRun.newer))
             #expect(enforcements(run.output) == [.enforce(transaction: 4, .split, MachineRun.newer, signInPending: false)])
             run.enforce(.ok(MachineRun.inputs(for: MachineRun.newer)))
@@ -1023,6 +1137,53 @@ extension TransportAndSignInTests {
         #expect(joined.machine.pending?.deferral != nil)
         #expect(replies(joined.request(.split, 2)) == [.control(second, .pendingCancelled(current: .split, connected: true), close: true)])
         #expect(joined.machine.pending == nil && joined.request(.split, 1) == [.control(first, .alreadyConnected(.split), close: true)])
+    }
+
+    @Test func repeatWaitsForSettlingAudit() throws {
+        var run = switching(rollback: false)
+        run.request(.split, 2)
+        run.enforce(.settling("x"))
+        run.enforce(.settling("y"))
+        run.elapse(3)
+        try run.fire(.audit)
+        run.enforce(.settling("z"))
+        run.elapse(3)
+        try run.fire(.audit)
+        #expect(run.machine.transportHealth == .networkSettling && run.machine.work == .enforce(.audit))
+        let client = ClientID(raw: 3)
+        #expect(run.request(.split, 3).isEmpty && run.machine.pending?.waiters == [client])
+        run.enforce(.ok(MachineRun.health))
+        #expect(enforcements(run.output) == [.enforce(transaction: 6, .split, Fixtures.tunnel, signInPending: false)] && replies(run.output).isEmpty)
+        #expect(replies(run.enforce(.ok(MachineRun.health))) == [.control(client, .applied(.split), close: true)])
+    }
+
+    @Test func reconsiderDeferralOnReplacementAndStableExpiry() throws {
+        var run = MachineRun(mode: .full)
+        run.connect()
+        run.request(.split, 1)
+        run.enforce(.tunnelMissing)
+        #expect(run.machine.pending?.deferral?.text.contains("utun3") == true)
+        run.tunnel(.connected(MachineRun.newer))
+        #expect(enforcements(run.output) == [.enforce(transaction: 3, .split, MachineRun.newer, signInPending: false)])
+        #expect(run.machine.lastProjection?.pendingDetail == nil && run.machine.lastView?.detail == nil)
+        let fresh = MachineRun.inputs(for: MachineRun.newer)
+        run.enforce(.ok(fresh))
+        #expect(enforcements(run.output) == [.enforce(transaction: 4, .split, MachineRun.newer, signInPending: false)])
+
+        var stable = MachineRun(mode: .full)
+        stable.connect()
+        stable.tunnel(MachineRun.reconnecting)
+        stable.enforce(.ok(MachineRun.health))
+        stable.tunnel(.connected(Fixtures.tunnel))
+        stable.enforce(.ok(MachineRun.health))
+        stable.elapse(59)
+        stable.request(.split, 2)
+        stable.enforce(.settling("x"))
+        #expect(stable.machine.pending?.deferral != nil && stable.machine.work == nil)
+        stable.elapse(1)
+        try stable.fire(.stable)
+        #expect(enforcements(stable.output) == [.enforce(transaction: 5, .split, Fixtures.tunnel, signInPending: false)])
+        #expect(stable.machine.transportHealth == nil && stable.machine.lastProjection?.pendingDetail == nil)
     }
 
     @Test func publishAfterDegradedDispatch() {

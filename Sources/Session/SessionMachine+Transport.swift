@@ -71,11 +71,11 @@ extension SessionMachine {
     static let verifiedRecovery: Message = "The VPN path was verified again. Checking that it remains stable."
 
     mutating func stabilize(_ message: Message, at now: Instant) {
+        pending?.deferral = nil
         guard let previous = transportHealth else { return }
         transportHealth = .stabilizing
         diagnostic = .transport(message)
         if previous != .stabilizing { arm(.stable, at: now + .seconds(60)) }
-        pending?.deferral = nil
     }
 
     mutating func reconnect(at now: Instant) {

@@ -97,10 +97,8 @@ extension SessionMachine {
                 pending = nil
                 reply(waiters, .pendingCancelled(current: mode, connected: connected))
             } else {
-                let repeatsCurrent = target == mode && pending?.target == target
                 pending = Request(target: target, waiters: connected ? waiters : [])
                 if !connected { reply(waiters, .queuedUntilConnected(target)) }
-                else if repeatsCurrent && work != nil { dispatchRequest() }
             }
         }
         advance()
@@ -118,7 +116,7 @@ extension SessionMachine {
         guard applying == nil, let request = pending, request.deferral == nil else { return }
         if transportBlocksSwitch {
             deferRequest(request, because: "the VPN connection is recovering")
-        } else if work == nil {
+        } else {
             applying = request
             pending = nil
             if request.target == .full { invalidateProbe() }
@@ -142,11 +140,10 @@ extension SessionMachine {
                 reply(reverse.waiters, .applied(mode))
                 pending = nil
             }
-            guard phase == .connected else { return }
             diagnostic = .session(rollback)
         } else {
             mode = request.target
-            diagnostic = nil
+            if case .session = diagnostic { diagnostic = nil }
             reply(request.waiters, .applied(mode))
             note("Mode switched to \(mode.modeDescription).")
             resetProbe()
@@ -177,7 +174,7 @@ extension SessionMachine {
     }
 
     mutating func prepareRequestsForRestart() {
-        if let request = applying, work != .enforce(.rollback) {
+        if let request = applying {
             if let rollback {
                 reply(request.waiters, .rolledBack(rollback))
                 self.rollback = nil

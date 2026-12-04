@@ -10,7 +10,7 @@ package struct SessionMachine: Sendable {
     enum Phase: Equatable { case preparing, connecting(Substate), connected, tearingDown(Step), finished }
     enum Enforcement { case configuration, audit, applying, rollback }
     enum Work: Equatable {
-        case enforce(Enforcement), obsoleteEnforcement, bootstrap(UInt64), endpoint(UInt64), withdraw, restore, retire(keepEmpty: Bool)
+        case enforce(Enforcement), retiredEnforcement, bootstrap(UInt64), endpoint(UInt64), withdraw, restore, retire(keepEmpty: Bool)
     }
 
     enum Diagnostic: Sendable {
@@ -290,7 +290,7 @@ package struct SessionMachine: Sendable {
             closeSignIn()
             cancel(.signIn)
             if phase == .connected {
-                supersede()
+                retireEnforcement()
                 stabilize(Self.nativeRecovery, at: now)
                 scheduleAudit(at: now, now: now)
                 advance()
@@ -299,7 +299,7 @@ package struct SessionMachine: Sendable {
                 cancel(.connecting)
                 cancel(.bootstrapRetry)
                 publishStatus()
-                supersede()
+                retireEnforcement()
                 advance()
             }
         case .info(let text):
@@ -339,7 +339,6 @@ package struct SessionMachine: Sendable {
     mutating func beginTeardown(restart reason: RestartKind?) {
         restart = reason
         if case .tearingDown = phase {
-            if work == .enforce(.rollback) { commands.append(.cancelNetwork) }
             cancel(.outage)
             publishStatus()
             return
@@ -358,20 +357,21 @@ package struct SessionMachine: Sendable {
         commands.append(.sleepAssertion(false))
         closeSignIn(force: true)
         publishStatus()
-        if work != nil && work != .obsoleteEnforcement && !(reason != nil && work == .enforce(.rollback)) {
-            commands.append(.cancelNetwork)
+        switch work {
+        case .endpoint, .bootstrap: commands.append(.cancelNetwork)
+        default: retireEnforcement()
         }
     }
 
     mutating func invalidateSnapshot() {
         tunnel = nil
         invalidateProbe()
-        supersede()
+        retireEnforcement()
     }
 
-    private mutating func supersede() {
+    private mutating func retireEnforcement() {
         if case .enforce = work {
-            work = .obsoleteEnforcement
+            work = .retiredEnforcement
             commands.append(.cancelNetwork)
         }
     }
@@ -421,12 +421,12 @@ package struct SessionMachine: Sendable {
         let purpose: Enforcement?
         switch work {
         case .enforce(let active): purpose = active
-        case .obsoleteEnforcement: purpose = nil
+        case .retiredEnforcement: purpose = nil
         default: return
         }
         work = nil
         if liveTunnelPhase { consumeMigration(result, at: now) }
-        if let purpose, liveTunnelPhase || (purpose == .rollback && restart != nil) {
+        if let purpose {
             enforced(result, for: purpose, at: now, wallNow: wallNow)
         }
         advance()
@@ -435,7 +435,7 @@ package struct SessionMachine: Sendable {
     private mutating func enforced(_ result: EnforceResult, for purpose: Enforcement, at now: Instant, wallNow: Date) {
         switch result {
         case .ok(let inputs), .migrated(let inputs, _, _):
-            if liveTunnelPhase { health = inputs }
+            health = inputs
             switch purpose {
             case .configuration:
                 phase = .connected
@@ -536,6 +536,7 @@ package struct SessionMachine: Sendable {
             cancel(.outage)
             budget = nil
             localFailures = nil
+            pending?.deferral = nil
             advance()
         case .countdown:
             guard !asleep else { return }
