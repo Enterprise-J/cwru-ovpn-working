@@ -9,7 +9,7 @@ import TestSupport
 import Testing
 
 private struct RunResult {
-    let reason: Process.TerminationReason, status: Int32, bytes: Data
+    let termination: Termination, bytes: Data
     var output: String { String(decoding: bytes, as: UTF8.self) }
 }
 
@@ -43,7 +43,7 @@ private final class Child: @unchecked Sendable {
                 throw error
             }
         }
-        return RunResult(reason: process.terminationReason, status: process.terminationStatus, bytes: try pipe.fileHandleForReading.readToEnd() ?? Data())
+        return RunResult(termination: Termination(process), bytes: try pipe.fileHandleForReading.readToEnd() ?? Data())
     }
 }
 
@@ -80,7 +80,7 @@ private struct Harness: Sendable {
 
     func connected(_ args: [String] = []) async throws {
         let result = try await run("connect", args)
-        try #require(result.status == 0 && result.output.contains("Connected."), "\(result.output)")
+        try #require(result.termination == .exit(0) && result.output.contains("Connected."), "\(result.output)")
         try await Fixtures.waitForChange(in: root.userState(of: owner)) {
             if case .loaded(let status) = StatusStore.read(for: owner, in: root) { return status.phase == .connected }
             return false
@@ -93,7 +93,7 @@ private struct Harness: Sendable {
 
     func stopped(_ child: Child) async throws {
         let result = try await child.result()
-        try #require(result.status == 0 && result.output.contains("Disconnected."), "\(result.output)")
+        try #require(result.termination == .exit(0) && result.output.contains("Disconnected."), "\(result.output)")
         try cleanNames()
         try await baseline()
         try Fixtures.waitForExit(stamp("controller").pid)
@@ -165,7 +165,7 @@ private struct Harness: Sendable {
                 try await h.connected(["--mode", first.rawValue])
                 let connected = try h.snapshot().count
                 let switched = try await h.run("connect", ["--mode", second.rawValue])
-                try #require(switched.status == 0)
+                try #require(switched.termination == .exit(0))
                 let applied = try h.snapshot().count
                 try await h.stop()
                 return (connected, applied, try h.snapshot().count)
@@ -174,7 +174,7 @@ private struct Harness: Sendable {
                 try await Harness.fixture { h in
                     let start = try await h.run("connect", ["--mode", first.rawValue, "--kill-at", String(point)])
                     if point > limits.0 {
-                        try #require(start.status == 0)
+                        try #require(start.termination == .exit(0))
                         let change = try await h.controlReply(to: .connect(mode: second, configPath: nil))
                         if point > limits.1 {
                             try #require(change == .applied(second))
@@ -194,7 +194,7 @@ private struct Harness: Sendable {
         for scenario in ["before-accept", "after-adopt"] {
             try await Harness.fixture { h in
                 let killed = try await h.run("connect", ["--scenario", scenario])
-                try #require(killed.status == SIGKILL, "\(killed.output)")
+                try #require(killed.termination == .signal(SIGKILL), "\(killed.output)")
                 if scenario == "before-accept" {
                     let pid = try #require(killed.output.split(separator: "\n").last.flatMap { Int32($0) })
                     try Fixtures.waitForExit(pid)
@@ -224,10 +224,10 @@ private struct Harness: Sendable {
             #expect(throws: LifecycleLockError.busy) { try LifecycleLock(in: h.root) }
             let a = try await connect.result(), b = try await stop.result()
             let busy = LifecycleLockError.busy.message.text + "\n"
-            #expect(a.status == 1 && a.output == busy)
-            #expect(b.status == 1 && b.output == busy)
+            #expect(a.termination == .exit(1) && a.output == busy)
+            #expect(b.termination == .exit(1) && b.output == busy)
             try Fixtures.write(Data(), to: h.base.appending(path: "finish-setup"))
-            #expect(try await setup.result().status == 0)
+            #expect(try await setup.result().termination == .exit(0))
             _ = try LifecycleLock(in: h.root)
             try h.cleanNames()
         }
@@ -257,7 +257,7 @@ private struct Harness: Sendable {
             try Fixtures.write(Data(), to: h.base.appending(path: "release-withdrawal"))
             try await h.stopped(stop)
             let result = try await start.result()
-            #expect(result.status == 1 && result.output.contains("ended before connecting") && !result.output.contains("Connected."))
+            #expect(result.termination == .exit(1) && result.output.contains("ended before connecting") && !result.output.contains("Connected."))
         }
     }
 
@@ -293,7 +293,7 @@ private struct Harness: Sendable {
                 try h.signal("watchdog", SIGKILL)
                 try h.signal("controller", SIGKILL)
                 let result = try await h.run(next)
-                try #require(result.status == 0, "\(result.output)")
+                try #require(result.termination == .exit(0), "\(result.output)")
                 if next == "connect" { try await h.stop() } else { try await h.baseline(); try await h.connected(); try await h.stop() }
             }
         }
@@ -322,7 +322,7 @@ private struct Harness: Sendable {
             defer { close(silent) }
             try FileIO.writeAll(request, to: silent)
             let other = try await h.run("connect", ["--mode", "full"])
-            #expect(other.status == 0 && other.output.contains("Already connected"))
+            #expect(other.termination == .exit(0) && other.output.contains("Already connected"))
             try await Fixtures.awaitSocketClose(silent)
             try await h.stop()
         }
@@ -332,7 +332,7 @@ private struct Harness: Sendable {
         for point in ["claim", "route"] {
             try await Harness.fixture { h in
                 let start = try await h.run("connect", ["--scenario", point])
-                try #require(start.status == 1 && start.output.contains("Lost contact"), "\(start.output)")
+                try #require(start.termination == .exit(1) && start.output.contains("Lost contact"), "\(start.output)")
                 try await h.baseline()
                 let evidence = try String(contentsOf: h.base.appending(path: "transport-" + point), encoding: .utf8)
                 #expect(evidence == (point == "route" ? "claimed present" : "claimed absent"))
@@ -350,7 +350,7 @@ private struct Harness: Sendable {
             #expect(try Fixtures.entryIsAbsent(at: h.root.interfaceSocket.path(percentEncoded: false)))
             try await h.stop()
             let interrupted = try await h.run("connect", ["--scenario", "before-ui-accept"])
-            try #require(interrupted.status == 1)
+            try #require(interrupted.termination == .exit(1))
             #expect(try !Fixtures.entryIsAbsent(at: h.root.interfaceSocket.path(percentEncoded: false)))
             try await h.connected()
             try await h.stop()
@@ -372,7 +372,7 @@ private struct Harness: Sendable {
                 }
                 try h.signal("controller", SIGKILL)
                 let result = try await change.result()
-                try #require(result.status == 0 && result.output.contains("Connected."), "\(result.output)")
+                try #require(result.termination == .exit(0) && result.output.contains("Connected."), "\(result.output)")
                 try await Fixtures.waitForChange(in: h.root.userState(of: h.owner)) {
                     guard case .loaded(let status) = StatusStore.read(for: h.owner, in: h.root) else { return false }
                     return status.phase == .connected && status.mode == .full && status.session != first.session
@@ -385,7 +385,7 @@ private struct Harness: Sendable {
     @Test func throwingTunnelStart() async throws {
         try await Harness.fixture { h in
             let start = try await h.run("connect", ["--scenario", "throw-start"])
-            try #require(start.status == 1 && start.output.contains("The OpenVPN client could not start."), "\(start.output)")
+            try #require(start.termination == .exit(1) && start.output.contains("The OpenVPN client could not start."), "\(start.output)")
             #expect(try Data(contentsOf: h.base.appending(path: "worker-1")) == Data([10]))
             #expect(try Fixtures.entryIsAbsent(at: h.base.appending(path: "stop-1", directoryHint: .notDirectory).path(percentEncoded: false)))
             try Fixtures.waitForExit(h.stamp("controller").pid)
@@ -406,8 +406,7 @@ extension SessionProcessTests {
             try #require(try h.stamp("controller").pid == child.process.processIdentifier)
             try h.signal("controller", SIGHUP)
             let result = try await child.result()
-            #expect(result.reason == .exit)
-            #expect(result.status == 0)
+            #expect(result.termination == .exit(0))
             _ = try LifecycleLock(in: h.root)
             try h.cleanNames()
             try h.checkBaseline()
@@ -447,8 +446,7 @@ extension SessionProcessTests {
             withExtendedLifetime(output) {}
             #expect(start.duration(to: .now) >= .seconds(2))
             let failure = #"The VPN profile was not approved by setup, or it changed since setup. Run sudo "$CWRU_OVPN_BIN" setup --profile /path/to/profile.ovpn to approve the current profile."# + "\n"
-            #expect(result.reason == .exit)
-            #expect(result.status == (cleanStop ? 0 : 1))
+            #expect(result.termination == .exit(cleanStop ? 0 : 1))
             #expect(result.bytes == (cleanStop ? Data() : Data(failure.utf8)))
             _ = try LifecycleLock(in: h.root)
             try h.cleanNames()

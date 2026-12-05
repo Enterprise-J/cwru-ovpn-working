@@ -1,6 +1,5 @@
 import COpenVPNBridge
 import Darwin
-import MachO
 import Foundation
 import Model
 import Testing
@@ -10,59 +9,6 @@ import Tunnel
 struct CoreTest: TestTrait, TestScoping {
     func provideScope(for test: Test, testCase: Test.Case?, performing function: @Sendable () async throws -> Void) async throws {
         try await CoreScope.shared.run(function)
-    }
-}
-
-enum ChildCheck {
-    private static func arguments(test: String, bundle: String) -> [String] {
-        ["--test-bundle-path", bundle, "--filter", test, bundle, "--testing-library", "swift-testing"]
-    }
-
-    static func selected(test: String, modes: [String]) -> (mode: String, bundle: String)? {
-        let args = ProcessInfo.processInfo.arguments
-        guard args.count > 2, args[0].hasSuffix("/swiftpm-testing-helper"),
-              args.dropFirst().elementsEqual(arguments(test: test, bundle: args[2])),
-              let mode = ProcessInfo.processInfo.environment["CWRU_S5_CHILD"], modes.contains(mode) else { return nil }
-        return (mode, args[2])
-    }
-
-    static func completed(_ name: String) throws {
-        try FileHandle.standardOutput.write(contentsOf: Data(("completed " + name + "\n").utf8))
-    }
-
-    static func run(_ name: String, test: String, configuration: Data? = nil) throws {
-        let args = ProcessInfo.processInfo.arguments
-        let bundleFlag = try #require(args.firstIndex(of: "--test-bundle-path"))
-        let bundle = args[bundleFlag + 1]
-        let child = Process()
-        child.executableURL = URL(filePath: args[0], directoryHint: .notDirectory)
-        child.arguments = arguments(test: test, bundle: bundle)
-        var environment = ProcessInfo.processInfo.environment
-        environment["CWRU_S5_CHILD"] = name
-        let runtimes = (0..<_dyld_image_count()).compactMap { _dyld_get_image_name($0).map(String.init(cString:)) }.filter { image in
-            ["asan", "tsan", "ubsan"].contains { sanitizer in image.hasSuffix("/libclang_rt." + sanitizer + "_osx_dynamic.dylib") }
-        }
-        if !runtimes.isEmpty {
-            let inherited = (environment["DYLD_INSERT_LIBRARIES"] ?? "").split(separator: ":").map(String.init)
-            environment["DYLD_INSERT_LIBRARIES"] = (runtimes + inherited.filter { !runtimes.contains($0) }).joined(separator: ":")
-        }
-        if let configuration {
-            environment["OPENSSL_CONF"] = "/dev/fd/0"
-            let input = Pipe()
-            try input.fileHandleForWriting.write(contentsOf: configuration)
-            try input.fileHandleForWriting.close()
-            child.standardInput = input.fileHandleForReading
-        }
-        child.environment = environment
-        let output = Pipe()
-        child.standardOutput = output
-        try child.run()
-        let bytes = try output.fileHandleForReading.readToEnd() ?? Data()
-        child.waitUntilExit()
-        #expect(child.terminationReason == .exit && child.terminationStatus == 0)
-        let proof = "completed " + name
-        try #require(String(decoding: bytes, as: UTF8.self).split(separator: "\n").contains(Substring(proof)))
-        print(proof)
     }
 }
 

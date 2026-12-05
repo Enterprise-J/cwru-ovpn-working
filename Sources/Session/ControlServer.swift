@@ -101,7 +101,6 @@ import SystemAccess
         guard let id = watchdog, let channel = clients[id]?.channel else { return }
         clients[id]?.role = .retired
         channel.send(.retired)
-        flush(channel, until: .now + .seconds(2))
     }
 
     package func finish(until deadline: ContinuousClock.Instant, completion: @escaping @MainActor () -> Void) {

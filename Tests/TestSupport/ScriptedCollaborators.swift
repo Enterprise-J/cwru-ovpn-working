@@ -69,10 +69,16 @@ package struct ScriptedNetwork: NetworkControlling {
     }
 
     package static var suspended: Self {
-        @Sendable func wait<T: Sendable>() async -> T { await withUnsafeContinuation { _ in } }
-        return Self(open: { _, _, _ in await wait() }, changes: { await wait() }, install: { _ in await wait() },
-                    protect: { _ in await wait() }, apply: { _, _, _ in await wait() }, withdraw: { await wait() },
-                    restore: { _ in await wait() }, retire: { _ in await wait() }, probe: { _ in await wait() })
+        actor PendingCalls {
+            private var calls: [any Sendable] = []
+            func wait<T: Sendable>() async -> T {
+                await withCheckedContinuation { calls.append($0) }
+            }
+        }
+        let pending = PendingCalls()
+        return Self(open: { _, _, _ in await pending.wait() }, changes: { await pending.wait() }, install: { _ in await pending.wait() },
+                    protect: { _ in await pending.wait() }, apply: { _, _, _ in await pending.wait() }, withdraw: { await pending.wait() },
+                    restore: { _ in await pending.wait() }, retire: { _ in await pending.wait() }, probe: { _ in await pending.wait() })
     }
 
     package func open(session: UUID, owner: uid_t, mode: AppTunnelMode) async throws -> PhysicalNetwork { try await onOpen(session, owner, mode) }

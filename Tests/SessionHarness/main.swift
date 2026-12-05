@@ -80,7 +80,6 @@ private final class HarnessJobs: JobLaunching, Sendable {
             wrong[wrong.count - 1] = UUID().uuidString
             try mark(options.base, "wrong-session", wrong.last!)
             _ = try spawn(wrong, role: "other-ui", output: pipe)
-            try pipe.fileHandleForWriting.close()
             guard try pipe.fileHandleForReading.read(upToCount: 1)?.count == 1 else { throw SystemFailure(EPIPE) }
         }
         _ = try spawn(arguments, role: "ui")

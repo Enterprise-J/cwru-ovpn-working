@@ -219,7 +219,7 @@ import Testing
         } cleanup: {
             try input.fileHandleForWriting.close()
             process.waitUntilExit()
-            try #require(process.terminationStatus == 0)
+            try #require(Termination(process) == .exit(0))
         }
     }
 
@@ -960,14 +960,13 @@ extension DarwinBackendTests {
                         #expect(info.st_uid == owner.uid && info.st_gid == owner.gid && info.st_mode & 0o7777 == 0o600)
                         let session = UUID()
                         try submit(session)
-                        if let previous { try #require(try await readFrame(previous, timeout: .seconds(10)) == nil) }
+                        if let previous { try #require(try await readReply(previous, timeout: .seconds(10)) == nil) }
                         try ready(listener)
                         let fd = try #require(try LocalSocket.acceptInterface(listener, of: owner))
                         let channel = try Channel(owning: fd, maximumFrameBytes: 16384, queue: DispatchQueue(label: "test.launchd.interface"))
                         try #require(try channel.peer().uid == owner.uid)
-                        let greeting = try #require(try await readFrame(channel, timeout: .seconds(10)))
-                        if let right = greeting.descriptor { close(right) }
-                        try #require(greeting.message == .hello(session: session) && greeting.descriptor == nil)
+                        let greeting = try #require(try await readReply(channel, timeout: .seconds(10)))
+                        try #require(greeting == .hello(session: session))
                         if previous != nil { print("T3 GUI replacement: second authenticated hello and first-channel EOF") }
                         previous = channel
                         try LocalSocket.unlinkInterface(in: root)

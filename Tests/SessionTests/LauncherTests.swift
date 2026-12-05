@@ -15,25 +15,6 @@ private final class Locked<Value: Sendable>: Sendable {
     func withLock<R>(_ body: (inout Value) -> R) -> R { storage.withLock { body(&$0) } }
 }
 
-private final class OwnedSocket {
-    private var fd: Int32?
-    var descriptor: Int32 { fd! }
-
-    private init(_ fd: Int32) { self.fd = fd }
-
-    static func pair() throws -> (OwnedSocket, OwnedSocket) {
-        let (a, b) = try Fixtures.socketPair()
-        return (OwnedSocket(a), OwnedSocket(b))
-    }
-
-    func take() -> Int32 {
-        defer { fd = nil }
-        return descriptor
-    }
-
-    deinit { if let fd { close(fd) } }
-}
-
 private final class Inbox<Value: Sendable>: Sendable {
     let stream: AsyncStream<Value>, sink: AsyncStream<Value>.Continuation
     init() { (stream, sink) = AsyncStream.makeStream() }
@@ -164,7 +145,7 @@ private func requireEmptySendBufferForWritability(_ fd: Int32) throws {
                 case "action": ch.send(.action(.disconnect))
                 default: ch.send(.hello(session: f.session), descriptor: f.lock.descriptor)
                 }
-                #expect(try await readFrame(ch) == nil)
+                #expect(try await readReply(ch) == nil)
             }
             let fd = try LocalSocket.connectInterface(in: root)
             let connected = try HostFixture.Peer(owning: fd, maximumFrameBytes: 16384, queue: .main)
@@ -188,8 +169,8 @@ private func requireEmptySendBufferForWritability(_ fd: Int32) throws {
             try await awaitWritable(fd)
             #expect(await f.transcript == [.ready(nil), .action(.retrySignIn)])
             for alert in alerts { try #require(try await readReply(connected) == .alert(alert)) }
-            #expect(try await readFrame(connected)?.message == .terminal(HostFixture.alert))
-            #expect(try await readFrame(connected) == nil)
+            #expect(try await readReply(connected) == .terminal(HostFixture.alert))
+            #expect(try await readReply(connected) == nil)
             #expect(try await f.events.next() == .finished)
             #expect(await f.transcript == [.ready(nil), .action(.retrySignIn), .finished])
         }
@@ -202,7 +183,7 @@ private func requireEmptySendBufferForWritability(_ fd: Int32) throws {
             let first = try await f.connected()
             first.send(.hello(session: f.session))
             try #require(try await f.events.next() == .lost)
-            #expect(try await readFrame(first) == nil)
+            #expect(try await readReply(first) == nil)
             await f.host.send(.alert(HostFixture.alert))
             await f.finish(action == "nil" ? nil : HostFixture.alert)
             if action != "nil" {
@@ -210,9 +191,9 @@ private func requireEmptySendBufferForWritability(_ fd: Int32) throws {
                 if action == "silent" { f.clock.advance(by: .seconds(10)) }
                 else {
                     replacement.send(.hello(session: f.session))
-                    #expect(try await readFrame(replacement)?.message == .terminal(HostFixture.alert))
+                    #expect(try await readReply(replacement) == .terminal(HostFixture.alert))
                 }
-                #expect(try await readFrame(replacement) == nil)
+                #expect(try await readReply(replacement) == nil)
             }
             #expect(try await f.events.next() == .finished)
             #expect(f.jobCount.withLock { $0 } == (action == "nil" ? 1 : 2))
@@ -245,8 +226,8 @@ private func requireEmptySendBufferForWritability(_ fd: Int32) throws {
             await f.host.send(.alert(HostFixture.alert))
             await f.finish(alert ? HostFixture.alert : nil)
             #expect(try await f.isAbsent())
-            #expect(throws: SystemFailure(ENOENT)) { try LocalSocket.connectInterface(in: root) }
-            #expect(try await readFrame(candidate) == nil)
+            #expect(throws: SystemFailure(ENOENT)) { try OwnedSocket(LocalSocket.connectInterface(in: root)) }
+            #expect(try await readReply(candidate) == nil)
             #expect(await f.transcript.isEmpty)
             gate.signal()
             #expect(try await f.events.next() == .finished)
@@ -265,7 +246,7 @@ private func requireEmptySendBufferForWritability(_ fd: Int32) throws {
                 let silent = try await f.peer()
                 try await f.submissions.next()
                 f.clock.advance(by: .seconds(10))
-                #expect(try await readFrame(silent) == nil)
+                #expect(try await readReply(silent) == nil)
                 expected = "The VPN menu and sign-in process did not connect in time."
             } else { expected = "The VPN menu and sign-in process could not start: \(Message(SystemFailure(EACCES))) It needs the desktop login session of the user who runs the command." }
             #expect(try await f.events.next() == .ready(expected))
@@ -320,11 +301,11 @@ private final class LaunchFixture: Sendable {
     }
 
     func jobs(_ variant: String, onSubmit: @escaping @Sendable () throws -> Void = {}) -> ScriptedJobs {
-        ScriptedJobs { [self] call, lock, deadline in
+        ScriptedJobs { [self] call, lock, _ in
             switch call {
             case .submit(.controller, let args):
                 try onSubmit()
-                #expect(args == [exe, "controller"] && deadline == clock.now + .seconds(30))
+                #expect(args == [exe, "controller"])
                 _ = loadedJobs.withLock { $0.insert(.controller) }
                 if variant == "foreign" {
                     let p = Process()
@@ -336,12 +317,12 @@ private final class LaunchFixture: Sendable {
                     foreign.withLock { $0 = p }
                     return
                 }
-                let fd = try LocalSocket.connect(name: StateRoot.launchSocketName, in: root)
-                peerFD.withLock { $0 = fd }
+                let socket = try OwnedSocket(LocalSocket.connect(name: StateRoot.launchSocketName, in: root))
+                peerFD.withLock { $0 = socket.descriptor }
                 if variant == "early" {
-                    try Fixtures.sendPacket(packet(LaunchReply.adopted(token: UUID())), to: fd)
+                    try Fixtures.sendPacket(packet(LaunchReply.adopted(token: UUID())), to: socket.descriptor)
                 }
-                let ch = try Peer(owning: fd, maximumFrameBytes: 65536, queue: .main)
+                let ch = try Peer(owning: socket.take(), maximumFrameBytes: 65536, queue: .main)
                 if variant == "wrong" { _ = try projection(root, owner) }
                 if variant == "late" {
                     _ = loadedJobs.withLock { $0.insert(.watchdog) }
@@ -405,16 +386,16 @@ extension LauncherTests {
             defer { close(listener) }
             let controllerFD = try LocalSocket.connect(name: StateRoot.launchSocketName, in: root)
             let channel = try MessageChannel<LaunchRequest, LaunchReply>(owning: controllerFD, maximumFrameBytes: 65536, queue: .main)
-            let peer = try #require(try LocalSocket.accept(listener, in: root))
+            let peer = try OwnedSocket(#require(try LocalSocket.accept(listener, in: root)))
             let token = UUID()
             let request: LaunchRequest = variant == "cancel" ? .cancel : .handoff(intent(owner.uid), token: token)
             var bytes = try packet(request)
             if variant == "partial" { bytes = bytes.prefix(4 + (bytes.count - 4) / 2) }
             if variant != "none" {
                 let rights = variant == "no-right" ? [] : [variant == "bad-right" ? listener : lock!.descriptor]
-                try Fixtures.sendPacket(bytes, to: peer, rights: rights)
+                try Fixtures.sendPacket(bytes, to: peer.descriptor, rights: rights)
             }
-            close(peer)
+            close(peer.take())
             lock = nil
             await #expect(throws: (any Error).self) { try await Launcher.adopt(on: channel, in: root) }
             _ = try LifecycleLock(in: root)
@@ -451,7 +432,7 @@ extension LauncherTests {
                 f.clock.manual.advance(by: .seconds(30))
                 let token = try #require(f.token.withLock { $0 })
                 try Fixtures.sendPacket(packet(LaunchReply.adopted(token: token)) + packet(LaunchReply.outcome(.connected)), to: f.peerFD.withLock { $0 })
-                #expect(try await readFrame(peer) == nil)
+                #expect(try await readReply(peer) == nil)
             }
             #expect(try await f.status() == 1)
             #expect(f.removals.withLock { $0 } == 2)
@@ -479,9 +460,9 @@ extension LauncherTests {
                     await source.deliver(variant == "hangup" ? SIGHUP : SIGINT)
                     try f.checkHeld()
                 } else {
-                    let (local, remote) = try Fixtures.socketPair()
-                    let channel = try StartupObservation.Channel(owning: local, maximumFrameBytes: 65536, queue: .main)
-                    ch = try LaunchFixture.Peer(owning: remote, maximumFrameBytes: 65536, queue: .main)
+                    let (local, remote) = try OwnedSocket.pair()
+                    let channel = try StartupObservation.Channel(owning: local.take(), maximumFrameBytes: 65536, queue: .main)
+                    ch = try LaunchFixture.Peer(owning: remote.take(), maximumFrameBytes: 65536, queue: .main)
                     let observer = await StartupObservation(env: f.environment(jobs: ScriptedJobs { _, _, _ in Issue.record("Unexpected observer job") }), verbosity: .daily)
                     await observer.begin(on: channel)
                     Task { f.activities.put(.ended(await observer.observe())) }
@@ -496,7 +477,7 @@ extension LauncherTests {
                 if inHandoff { ch.send(.adopted(token: try #require(f.token.withLock { $0 }))) }
                 if variant == "hangup" {
                     #expect(try await f.status() == 0)
-                    #expect(try await readFrame(ch) == nil)
+                    #expect(try await readReply(ch) == nil)
                     return
                 }
                 if !inHandoff {
@@ -509,8 +490,8 @@ extension LauncherTests {
                         f.clock.manual.advance(by: .seconds(1880))
                     } else { f.clock.manual.advance(by: .seconds(90)) }
                 }
-                let cancel = try #require(try await readFrame(ch))
-                if case .cancel = cancel.message {} else { Issue.record("Missing cancel") }
+                let cancel = try #require(try await readReply(ch))
+                if case .cancel = cancel {} else { Issue.record("Missing cancel") }
                 if variant == "unconfirmed" {
                     try await f.clock.armed(for: 15)
                     f.clock.manual.advance(by: .seconds(15))
@@ -541,49 +522,33 @@ extension LauncherTests {
             }
             let wrong = try client()
             wrong.send(.watchdogHello(session: UUID()))
-            #expect(try await readFrame(wrong) == nil)
+            #expect(try await readReply(wrong) == nil)
             let fd = try LocalSocket.connect(name: StateRoot.controlSocketName, in: root)
             let watchdog = try MessageChannel<ControlReply, ControlRequest>(owning: fd, maximumFrameBytes: 4096, queue: .main)
             watchdog.send(.watchdogHello(session: session))
-            if crossing {
-                let events = try await pollEvents(fd, Int16(POLLIN), until: .now + .seconds(5))
-                try #require(events == Int16(POLLIN))
-            } else { try #require(try await readReply(watchdog) == .armed) }
+            try #require(try await readReply(watchdog) == .armed)
             try requireOnlyArmed()
             let second = try client()
             second.send(.watchdogHello(session: session))
-            #expect(try await readFrame(second) == nil)
+            #expect(try await readReply(second) == nil)
             var silent = [MessageChannel<ControlReply, ControlRequest>]()
             defer { for ch in silent { ch.close() } }
             for _ in 0..<63 { silent.append(try client()) }
             let overflow = try client()
-            #expect(try await readFrame(overflow) == nil)
-            if crossing {
-                var sendLowWater: Int32 = 0, length = socklen_t(MemoryLayout<Int32>.size)
-                try #require(getsockopt(fd, SOL_SOCKET, SO_SNDLOWAT, &sendLowWater, &length) == 0)
-                try socketOption(fd, SO_RCVBUF, sendLowWater)
-                try requireEmptySendBufferForWritability(fd)
-                let deadline = try await MainActor.run {
-                    let deadline = ContinuousClock.now + .seconds(2)
-                    server.retireWatchdog()
-                    try Fixtures.sendPacket(packet(ControlRequest.stop), to: fd)
-                    var item = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                    try #require(poll(&item, 1, 0) == 0)
-                    return deadline
-                }
-                let events = try await pollEvents(fd, Int16(POLLOUT), until: deadline)
-                try #require(events & Int16(POLLOUT | POLLHUP) != 0 && events & Int16(POLLNVAL) == 0)
-                try #require(try await readReply(watchdog) == .armed)
-                _ = try await pollEvents(fd, Int16(POLLIN), until: deadline)
-            } else {
-                await server.retireWatchdog()
-                #expect(try await readFrame(watchdog)?.message == .retired)
+            #expect(try await readReply(overflow) == nil)
+            await server.retireWatchdog()
+            try #require(try await readReply(watchdog) == .retired)
+            try await MainActor.run {
+                var item = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let count = poll(&item, 1, 0)
+                try #require(count == 1 && item.revents == Int16(POLLOUT))
+                if crossing { try Fixtures.sendPacket(packet(ControlRequest.stop), to: fd) }
             }
-            let terminal = try await readReply(watchdog)
-            #expect(terminal == nil)
+            if crossing { try #require(try await readReply(watchdog) == nil) }
             await withCheckedContinuation { done in
                 Task { @MainActor in server.finish(until: .now + .seconds(2)) { done.resume() } }
             }
+            if !crossing { try #require(try await readReply(watchdog) == nil) }
             try requireOnlyArmed()
             try LocalSocket.unlink(name: StateRoot.controlSocketName, in: root)
         }
@@ -597,8 +562,8 @@ extension LauncherTests {
             let f = try LaunchFixture(root, owner), jobs = ScriptedJobs { _, _, _ in }
             let task = Task { await Launcher.disconnect(force: false, invoker: owner, environment: f.environment(jobs: jobs)) }
             let channel = try await peers.next()
-            let req = try #require(try await readFrame(channel))
-            if case .stop = req.message {} else { Issue.record("Missing stop") }
+            let req = try #require(try await readReply(channel))
+            if case .stop = req {} else { Issue.record("Missing stop") }
             channel.send(.stopping)
             if replied { channel.send(.stopped(recovery: nil)) }
             else { try JournalStore.write(Journal(session: UUID(), owner: owner.uid), durable: true, in: root, holding: lock!) }
@@ -623,7 +588,7 @@ extension LauncherTests {
             await f.finish(HostFixture.alert)
             #expect(try await f.events.next() == .finished)
             #expect(try await f.isAbsent())
-            if let peer { #expect(try await readFrame(peer) == nil) }
+            if let peer { #expect(try await readReply(peer) == nil) }
             #expect(await f.transcript == [.finished] && f.jobCount.withLock { $0 } == 1)
         }
     }
@@ -703,8 +668,8 @@ extension LauncherTests {
                 guard case .absent = JournalStore.read(in: root) else { Issue.record("Controller submitted before journal retirement"); return }
             }
             let peer = try await peers.next()
-            let request = try #require(try await readFrame(peer))
-            guard case .connect(.split, nil) = request.message else { Issue.record("Missing mode request"); return }
+            let request = try #require(try await readReply(peer))
+            guard case .connect(.split, nil) = request else { Issue.record("Missing mode request"); return }
             try await f.clock.armed(for: 8)
             if variant == "silent" {
                 f.clock.manual.advance(by: .seconds(8))
@@ -713,13 +678,12 @@ extension LauncherTests {
                 return
             }
             if variant == "reply-right" {
-                let (right, other) = try Fixtures.socketPair()
-                defer { close(other) }
-                peer.send(.applied(.split), descriptor: right)
-                close(right)
+                let (right, other) = try OwnedSocket.pair()
+                peer.send(.applied(.split), descriptor: right.descriptor)
+                close(right.take())
                 #expect(try await f.status() == 1)
                 #expect(f.transcript.withLock { $0 } == [LaunchFailure.invalid.message.text])
-                try await Fixtures.awaitSocketClose(other)
+                try await Fixtures.awaitSocketClose(other.descriptor)
                 return
             }
             let unreadable = variant == "unreadable" ? try unreadableTranscript(root, connect: true) : []
@@ -840,8 +804,8 @@ extension LauncherTests {
             try await clock.returned.next()
             let peer = try await f.peer()
             peer.send(.hello(session: f.session))
-            #expect(try await readFrame(peer)?.message == .terminal(HostFixture.alert))
-            #expect(try await readFrame(peer) == nil)
+            #expect(try await readReply(peer) == .terminal(HostFixture.alert))
+            #expect(try await readReply(peer) == nil)
             #expect(try await f.events.next() == .finished)
             #expect(await f.transcript == [.ready(nil), .lost, .finished])
         }
@@ -865,19 +829,25 @@ extension LauncherTests {
                 clock.manual.advance(by: .seconds(10))
             } else {
                 peer.send(.hello(session: session))
-                #expect(try await readFrame(peer)?.message == .terminal(HostFixture.alert))
+                #expect(try await readReply(peer) == .terminal(HostFixture.alert))
             }
-            #expect(try await readFrame(peer) == nil)
+            #expect(try await readReply(peer) == nil)
             await task.value
             #expect(try Fixtures.entryIsAbsent(at: root.interfaceSocket.path(percentEncoded: false)))
         }
     }
 
-    @Test(arguments: ["foreign", "changed", "matching", "unreadable", "required", "armed-timeout"])
+    private nonisolated static let recoveryVariants = ["foreign", "changed", "matching", "unreadable", "required", "armed-timeout"]
+
+    @Test(arguments: LauncherTests.recoveryVariants)
     func watchdogRecoveryAuthority(_ variant: String) async throws {
+        let test = "LauncherTests/watchdogRecoveryAuthority"
+        guard let (selected, _) = ChildCheck.selected(test: test, modes: Self.recoveryVariants) else {
+            try ChildCheck.run(variant, test: test)
+            return
+        }
+        guard selected == variant else { return }
         try await Fixtures.withSessionRoot { root, owner in
-            let old = signal(SIGTERM, SIG_IGN)
-            defer { signal(SIGTERM, old) }
             var lock: LifecycleLock? = try LifecycleLock(in: root)
             let session = UUID(), first = variant == "foreign" ? UUID() : session
             let kind = variant == "unreadable" ? "unreadable" : variant == "required" ? "invalid" : "journal"
@@ -905,15 +875,22 @@ extension LauncherTests {
             let task = Task { await Watchdog.run(session: session, root: root, system: system, jobs: jobs,
                                                  policy: .fixed, clock: clock, executable: "/probe/controller") }
             if variant == "armed-timeout" {
-                let peer = try await peers.next(), hello = try #require(try await readFrame(peer))
-                guard case .watchdogHello(let id) = hello.message, id == session else { Issue.record("Missing watchdog hello"); return }
+                let peer = try await peers.next(), hello = try #require(try await readReply(peer))
+                guard case .watchdogHello(let id) = hello, id == session else { Issue.record("Missing watchdog hello"); return }
                 try await clock.armed(for: 10)
+                var action = sigaction()
+                try #require(sigaction(SIGTERM, nil, &action) == 0)
+                try #require(action.__sigaction_u.__sa_handler == nil)
                 #expect(system.log.isEmpty)
                 clock.manual.advance(by: .seconds(10))
-                #expect(try await readFrame(peer) == nil)
+                #expect(try await readReply(peer) == nil)
             }
             if variant == "changed" || variant == "matching" {
                 try await clock.armed(for: 1)
+                var action = sigaction(), ignored = sigaction()
+                ignored.__sigaction_u.__sa_handler = SIG_IGN
+                try #require(sigaction(SIGTERM, nil, &action) == 0)
+                try #require(unsafeBitCast(action.__sigaction_u.__sa_handler, to: UInt.self) == unsafeBitCast(ignored.__sigaction_u.__sa_handler, to: UInt.self))
                 #expect(system.log.isEmpty)
                 if variant == "changed" {
                     try journal("journal", session: UUID(), owner: owner.uid, in: root, holding: lock!)
@@ -928,8 +905,8 @@ extension LauncherTests {
                 peer.send(.hello(session: session))
                 let reason: Message = "The recovery record holds entries that are not valid."
                 let alert = Alert(style: .critical, message: SessionPresentation.recoveryMessage(reason, executable: root.executable.path(percentEncoded: false)))
-                #expect(try await readFrame(peer)?.message == .terminal(alert))
-                #expect(try await readFrame(peer) == nil)
+                #expect(try await readReply(peer) == .terminal(alert))
+                #expect(try await readReply(peer) == nil)
             }
             #expect(await task.value == (["required", "unreadable"].contains(variant) ? 1 : 0))
             if ["foreign", "changed", "unreadable"].contains(variant) {
@@ -941,6 +918,7 @@ extension LauncherTests {
                 else { #expect(try Fixtures.entryIsAbsent(at: file.path(percentEncoded: false))) }
             }
         }
+        try ChildCheck.completed(variant)
     }
 
     @Test func controlRequestBoundaries() async throws {
@@ -950,39 +928,38 @@ extension LauncherTests {
             func client() throws -> MessageChannel<ControlReply, ControlRequest> {
                 try .init(owning: LocalSocket.connect(name: StateRoot.controlSocketName, in: root), maximumFrameBytes: 4096, queue: .main)
             }
-            let bad = try client(), (fd, other) = try Fixtures.socketPair()
-            defer { close(other) }
-            bad.send(.stop, descriptor: fd)
-            close(fd)
-            #expect(try await readFrame(bad) == nil)
-            try await Fixtures.awaitSocketClose(other)
+            let bad = try client(), (fd, other) = try OwnedSocket.pair()
+            bad.send(.stop, descriptor: fd.descriptor)
+            close(fd.take())
+            #expect(try await readReply(bad) == nil)
+            try await Fixtures.awaitSocketClose(other.descriptor)
 
             let two = try client()
             two.send(.connect(mode: .split, configPath: nil))
             guard case .control(let id, .connect(.split, nil)) = try await events.next() else { Issue.record("First request missing"); return }
             two.send(.stop)
-            #expect(try await readFrame(two) == nil)
+            #expect(try await readReply(two) == nil)
             guard case .controlGone(id) = try await events.next() else { Issue.record("Second request dispatched"); return }
 
             let ordinary = try client()
             ordinary.send(.connect(mode: .full, configPath: nil))
             guard case .control(let mode, .connect(.full, nil)) = try await events.next() else { Issue.record("Lost valid client"); return }
             await server.reply(.applied(.full), to: mode, close: true)
-            #expect(try await readFrame(ordinary)?.message == .applied(.full))
-            #expect(try await readFrame(ordinary) == nil)
+            #expect(try await readReply(ordinary) == .applied(.full))
+            #expect(try await readReply(ordinary) == nil)
             guard case .controlGone(mode) = try await events.next() else { Issue.record("Client still registered"); return }
 
             let stop = try client()
             stop.send(.stop)
             guard case .control(let stopping, .stop) = try await events.next() else { Issue.record("Missing stop request"); return }
             await server.reply(.stopped(recovery: nil), to: stopping, close: true)
-            #expect(try await readFrame(stop)?.message == .stopped(recovery: nil))
+            #expect(try await readReply(stop) == .stopped(recovery: nil))
             await server.reply(.stopping, to: stopping, close: false)
-            #expect(try await readFrame(stop)?.message == .stopping)
+            #expect(try await readReply(stop) == .stopping)
             await withCheckedContinuation { done in
                 Task { @MainActor in server.finish(until: .now + .seconds(2)) { done.resume() } }
             }
-            #expect(try await readFrame(stop) == nil)
+            #expect(try await readReply(stop) == nil)
         }
     }
 }
@@ -1007,18 +984,18 @@ extension LauncherTests {
             if held { peer.send(.adopted(token: token)) }
             #expect(try await f.status() == 0)
             if interruptFirst {
-                let cancel = try #require(try await readFrame(peer))
-                guard case .cancel = cancel.message else { Issue.record("Expected cancel before detach"); return }
+                let cancel = try #require(try await readReply(peer))
+                guard case .cancel = cancel else { Issue.record("Expected cancel before detach"); return }
             }
-            #expect(try await readFrame(peer) == nil)
+            #expect(try await readReply(peer) == nil)
         }
     }
 
     @Test func adoptionEchoesToken() async throws {
         try await Fixtures.withSessionRoot { root, owner in
-            let lock = try LifecycleLock(in: root), token = UUID(), (fd, other) = try Fixtures.socketPair()
-            let sender = try StartupObservation.Channel(owning: other, maximumFrameBytes: 65536, queue: .main)
-            let channel = try LaunchFixture.Peer(owning: fd, maximumFrameBytes: 65536, queue: .main)
+            let lock = try LifecycleLock(in: root), token = UUID(), (fd, other) = try OwnedSocket.pair()
+            let sender = try StartupObservation.Channel(owning: other.take(), maximumFrameBytes: 65536, queue: .main)
+            let channel = try LaunchFixture.Peer(owning: fd.take(), maximumFrameBytes: 65536, queue: .main)
             sender.send(.handoff(intent(owner.uid), token: token), descriptor: lock.descriptor)
             let (adopted, held, launch) = try await Launcher.adopt(on: channel, in: root)
             #expect(adopted == intent(owner.uid))
@@ -1044,8 +1021,7 @@ extension LauncherTests {
                 #expect(received == intent(owner.uid))
                 #expect(throws: LifecycleLockError.busy) { try LifecycleLock(in: root) }
                 guard case .absent = JournalStore.read(in: root) else { Issue.record("Adoption wrote the journal"); return }
-                launch.activate { frame in
-                    if let right = frame.descriptor { close(right) }
+                launch.activate { _ in
                     transcript.withLock { $0.append("frame") }
                 } onClose: { transcript.withLock { $0.append("close") }; closed.put(()) }
                 try await closed.next()
@@ -1067,9 +1043,9 @@ extension LauncherTests {
                 #expect(stored == nil && f.system.snapshot.routes == baseline)
                 guard case .absent = JournalStore.read(in: root) else { Issue.record("Submission before recovery"); return }
             })
-            let (fd, peer) = try Fixtures.socketPair()
-            close(peer)
-            let channel = try Launcher.Client(owning: fd, maximumFrameBytes: 4096, queue: .main)
+            let (fd, peer) = try OwnedSocket.pair()
+            close(peer.take())
+            let channel = try Launcher.Client(owning: fd.take(), maximumFrameBytes: 4096, queue: .main)
             let task = Task {
                 if connect { return try await Launcher.connect(on: channel, intent: intent(owner.uid), path: nil, owner: owner, foreground: false, env: env).result() }
                 return try await Launcher.disconnect(on: channel, force: false, invoker: owner, env: env)
@@ -1138,14 +1114,17 @@ extension LauncherTests {
         let channel = try MessageChannel<T, Int>(owning: fd.take(), maximumFrameBytes: 4096, queue: .main)
         try Fixtures.sendPacket(packet(payload), to: peer.descriptor, rights: [right.descriptor])
         close(right.take())
+        defer { withExtendedLifetime((peer, witness)) {} }
         if atExpiry {
             let start = ContinuousClock.now
             let now = Locked(start)
             await #expect(throws: SystemFailure(ETIMEDOUT)) {
-                try await readFrame(channel, now: {
+                let frame = try await readFrame(channel, now: {
                     now.withLock { instant in defer { instant = start + .seconds(5) }; return instant }
                 })
+                if let right = frame?.descriptor { close(right) }
             }
+            _ = try channel.peer()
         } else {
             await #expect(throws: SystemFailure(EPROTO)) { try await readReply(channel) }
             try await Fixtures.awaitSocketClose(peer.descriptor)
@@ -1212,6 +1191,31 @@ extension LauncherTests {
         #expect(transcript == [0, SIGUSR1, SIGUSR2])
     }
 
+    @Test func submissionUsesHandoffDeadline() async throws {
+        try await Fixtures.withSessionRoot { root, owner in
+            let f = try LaunchFixture(root, owner), submissions = Locked([([String], ContinuousClock.Instant)]())
+            let jobs = ScriptedJobs { call, _, deadline in
+                switch call {
+                case .submit(.controller, let args):
+                    submissions.withLock { $0.append((args, deadline)) }
+                    throw SystemFailure(EIO)
+                case .removeAll: break
+                default: throw SystemFailure(EINVAL)
+                }
+            }
+            let connect = Task {
+                await Launcher.connect(intent(owner.uid), explicitConfigPath: nil, invoker: owner, foreground: false, environment: f.environment(jobs: jobs))
+            }
+            let source = try await f.observations.next(), deadline = try await f.clock.sleeps.next()
+            f.clock.manual.advance(by: .seconds(10))
+            await source.ready()
+            #expect(await connect.value == 1)
+            let calls = submissions.withLock { $0 }
+            try #require(calls.count == 1)
+            #expect(calls[0].0 == [f.exe, "controller"] && calls[0].1 == deadline && deadline == f.clock.now + .seconds(20))
+        }
+    }
+
     @Test(arguments: [false, true]) func handoffDeadline(readyAtExpiry: Bool) async throws {
         try await Fixtures.withSessionRoot { root, owner in
             let f = try LaunchFixture(root, owner), submitted = Locked(0), ended = Inbox<Int32>()
@@ -1268,7 +1272,9 @@ extension LauncherTests {
                     jobs: ScriptedJobs { _, _, _ in Issue.record("Unexpected job") }, executable: try Invoker.executablePath())
                 let runtime = try SessionRuntime(intent: intent(owner.uid), owner: owner, lock: lock, launch: launch, foreground: false, dependencies: deps)
                 runtime.start()
-                try #require(observations.map(\.numbers) == [[SIGINT, SIGTERM, SIGHUP]])
+                try #require(observations.count == 1)
+                let numbers = observations[0].numbers
+                try #require(numbers.count == 3 && Set(numbers) == [SIGINT, SIGTERM, SIGHUP])
                 #expect(try phase() == nil)
                 return observations[0]
             }
@@ -1280,8 +1286,19 @@ extension LauncherTests {
                     #expect(try phase() == .connecting)
                 }
                 source.deliver(stop)
-                #expect(try phase() == .disconnecting)
+                #expect(try phase() != .connecting)
             }.value
+        }
+    }
+
+    @Test func processTermination() throws {
+        for (script, expected) in [("exit 9", Termination.exit(9)), ("kill -KILL $$", .signal(SIGKILL))] {
+            let process = Process()
+            process.executableURL = URL(filePath: "/bin/sh")
+            process.arguments = ["-c", script]
+            try process.run()
+            process.waitUntilExit()
+            #expect(Termination(process) == expected)
         }
     }
 

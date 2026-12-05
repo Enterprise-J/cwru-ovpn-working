@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import MachO
 import Model
 import Networking
 import SystemAccess
@@ -280,10 +281,12 @@ package func readFrame<I, O>(_ channel: MessageChannel<I, O>, timeout: Duration 
         do { try await ContinuousClock().sleep(until: deadline) } catch { return }
         channel.close()
     }
-    defer { timer.cancel() }
     var iterator = channel.frames().makeAsyncIterator()
     let frame = await iterator.next()
-    guard now() < deadline else {
+    let receivedAt = now()
+    timer.cancel()
+    await timer.value
+    guard receivedAt < deadline else {
         if let right = frame?.descriptor { close(right) }
         throw SystemFailure(ETIMEDOUT)
     }
@@ -325,5 +328,95 @@ extension Fixtures {
             }
         }
         guard sent == bytes.count else { throw SystemFailure(sent < 0 ? errno : EIO) }
+    }
+}
+
+package enum Termination: Equatable, Sendable {
+    case exit(Int32), signal(Int32)
+    package init(_ process: Process) {
+        self = process.terminationReason == .exit ? .exit(process.terminationStatus) : .signal(process.terminationStatus)
+    }
+}
+
+package final class OwnedSocket {
+    private var fd: Int32?
+    package var descriptor: Int32 { fd! }
+
+    package init(_ fd: Int32) { self.fd = fd }
+
+    package static func pair() throws -> (OwnedSocket, OwnedSocket) {
+        let (a, b) = try Fixtures.socketPair()
+        return (OwnedSocket(a), OwnedSocket(b))
+    }
+
+    package func take() -> Int32 {
+        defer { fd = nil }
+        return descriptor
+    }
+
+    deinit { if let fd { close(fd) } }
+}
+
+package enum ChildCheck {
+    private static func arguments(test: String, bundle: String) -> [String] {
+        ["--test-bundle-path", bundle, "--filter", test, bundle, "--testing-library", "swift-testing"]
+    }
+
+    package static func selected(test: String, modes: [String]) -> (mode: String, bundle: String)? {
+        let args = ProcessInfo.processInfo.arguments
+        guard args.count > 2, args[0].hasSuffix("/swiftpm-testing-helper"),
+              args.dropFirst().elementsEqual(arguments(test: test, bundle: args[2])),
+              let mode = ProcessInfo.processInfo.environment["CWRU_S5_CHILD"], modes.contains(mode) else { return nil }
+        return (mode, args[2])
+    }
+
+    package static func completed(_ name: String) throws {
+        try FileHandle.standardOutput.write(contentsOf: Data(("completed " + name + "\n").utf8))
+    }
+
+    private struct Failure: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private static func launch(_ name: String, test: String, configuration: Data?) throws -> (Termination, String) {
+        let args = ProcessInfo.processInfo.arguments
+        guard let bundleFlag = args.firstIndex(of: "--test-bundle-path") else { throw Failure(description: "The test runner did not supply a bundle path.") }
+        let bundle = args[bundleFlag + 1]
+        let child = Process()
+        child.executableURL = URL(filePath: args[0], directoryHint: .notDirectory)
+        child.arguments = arguments(test: test, bundle: bundle)
+        var environment = ProcessInfo.processInfo.environment
+        environment["CWRU_S5_CHILD"] = name
+        let runtimes = (0..<_dyld_image_count()).compactMap { _dyld_get_image_name($0).map(String.init(cString:)) }.filter { image in
+            ["asan", "tsan", "ubsan"].contains { sanitizer in image.hasSuffix("/libclang_rt." + sanitizer + "_osx_dynamic.dylib") }
+        }
+        if !runtimes.isEmpty {
+            let inherited = (environment["DYLD_INSERT_LIBRARIES"] ?? "").split(separator: ":").map(String.init)
+            environment["DYLD_INSERT_LIBRARIES"] = (runtimes + inherited.filter { !runtimes.contains($0) }).joined(separator: ":")
+        }
+        if let configuration {
+            environment["OPENSSL_CONF"] = "/dev/fd/0"
+            let input = Pipe()
+            try input.fileHandleForWriting.write(contentsOf: configuration)
+            try input.fileHandleForWriting.close()
+            child.standardInput = input.fileHandleForReading
+        }
+        child.environment = environment
+        let output = Pipe()
+        child.standardOutput = output
+        child.standardError = output
+        try child.run()
+        let bytes = try output.fileHandleForReading.readToEnd() ?? Data()
+        child.waitUntilExit()
+        return (Termination(child), String(decoding: bytes, as: UTF8.self))
+    }
+
+    package static func run(_ name: String, test: String, configuration: Data? = nil) throws {
+        let (termination, output) = try launch(name, test: test, configuration: configuration)
+        let mark = "completed " + name
+        guard termination == .exit(0), output.split(separator: "\n").contains(Substring(mark)) else {
+            throw Failure(description: "Child test \(name) ended with \(termination).\n\(output)")
+        }
+        print(mark)
     }
 }
