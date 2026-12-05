@@ -144,6 +144,7 @@ private var activeRuntime: SessionRuntime?
     try system.resetCount()
     let clock = SystemClock()
     let engine = NetworkEngine(system: system, root: root, policy: .fixed, clock: clock, holding: lock)
+    let changes = system.changes()
     let network = ScriptedNetwork(open: { session, uid, mode in
         if options.scenario == "foreground-stop" {
             try mark(options.base, "preparing")
@@ -151,7 +152,7 @@ private var activeRuntime: SessionRuntime?
         }
         return try await engine.open(session: session, owner: uid, mode: mode)
     },
-        changes: system.changes(), install: { try await engine.installBootstrapResolvers($0) },
+        changes: { changes }, install: { try await engine.installBootstrapResolvers($0) },
         protect: { await engine.protectTransport($0) }, apply: { mode, snapshot, pending in
             if options.scenario == "stop-enforce" || (options.scenario == "mode-eof" && mode != intent.tunnelMode) {
                 do {
@@ -198,7 +199,7 @@ private var activeRuntime: SessionRuntime?
         sessionClock = clock
         host = UserInterfaceHost(root: root, jobs: jobs, clock: clock, executable: exe)
     }
-    let deps = SessionDependencies(root: root, clock: sessionClock, network: network, makeTunnel: { _, deliver in
+    let deps = SessionDependencies(root: root, clock: sessionClock, signals: SystemSignals(), network: network, makeTunnel: { _, deliver in
         ScriptedTunnel(start: { instance, _, _ in
             let record = options.base.appending(path: "worker-" + String(instance), directoryHint: .notDirectory)
             let previous = try Fixtures.entryIsAbsent(at: record.path(percentEncoded: false)) ? Data() : Data(contentsOf: record)
@@ -265,7 +266,7 @@ private var activeRuntime: SessionRuntime?
         return 0
     }
     let owner = try Invoker.account(uid: getuid())
-    let env = LauncherEnvironment(root: root, clock: SystemClock(), system: system, jobs: jobs, policy: .fixed, executable: exe,
+    let env = LauncherEnvironment(root: root, clock: SystemClock(), signals: SystemSignals(), system: system, jobs: jobs, policy: .fixed, executable: exe,
                                   output: { printLine($0.text) }, errorOutput: { printLine($0.text, to: STDERR_FILENO) },
                                   runForeground: { intent, owner, lock in
                                       do {

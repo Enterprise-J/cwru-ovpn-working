@@ -788,8 +788,35 @@ private struct FixtureDump {
 
 private final class HarnessBundle: NSObject {}
 
+private struct JobRemovalFailure: Error, CustomStringConvertible {
+    let root: URL, operation: (any Error)?, failures: [(target: String, error: any Error)]
+
+    var description: String {
+        let body = operation.map { ["Job fixture failed: \($0)"] } ?? []
+        let removals = failures.map { "Could not remove \($0.target): \($0.error)" }
+        return (body + removals + ["Retained job executable and fixture at \(directoryPath(root))"]).joined(separator: "\n")
+    }
+}
+
+private final class JobRemovals {
+    var entries: [(target: String, remove: () throws -> Void)] = []
+}
+
 extension DarwinBackendTests {
-    private func withJobRoot(_ body: (StateRoot, URL) async throws -> Void) async throws {
+    private func withJobFiles(at base: URL, _ body: (JobRemovals) async throws -> Void) async throws {
+        try Fixtures.makeDirectory(base)
+        let removals = JobRemovals()
+        var operation: (any Error)?
+        do { try await body(removals) } catch { operation = error }
+        var failures: [(target: String, error: any Error)] = []
+        for entry in removals.entries.reversed() {
+            do { try entry.remove() } catch { failures.append((entry.target, error)) }
+        }
+        if !failures.isEmpty { throw JobRemovalFailure(root: base, operation: operation, failures: failures) }
+        try FileIO.withCleanup({ if let operation { throw operation } }, cleanup: { try FileManager.default.removeItem(at: base) })
+    }
+
+    private func withJobRoot(_ body: (StateRoot, URL, JobRemovals) async throws -> Void) async throws {
         try #require(geteuid() == 0)
         let reservation: LifecycleLock
         do { reservation = try LifecycleLock(in: .system) }
@@ -802,18 +829,19 @@ extension DarwinBackendTests {
         }
         let jobs = SystemJobLauncher(root: .system, runner: CommandRunner())
         let base = URL(filePath: "/private/var/db/cwru-s8-" + UUID().uuidString, directoryHint: .isDirectory)
-        try Fixtures.makeDirectory(base)
-        try await checked {
+        try await withJobFiles(at: base) { removals in
             let root = try Fixtures.harnessRoot(at: base)
             let original = Bundle(for: HarnessBundle.self).bundleURL.deletingLastPathComponent().appending(path: "SessionHarness", directoryHint: .notDirectory)
             let exe = base.appending(path: "SessionHarness", directoryHint: .notDirectory)
             try Fixtures.write(Data(contentsOf: original), to: exe)
             guard chmod(exe.path(percentEncoded: false), 0o755) == 0 else { throw SystemFailure() }
             try jobs.removeAll(holding: reservation, until: .now + .seconds(10))
-            try await checked { try await body(root, exe) } cleanup: {
-                try jobs.removeAll(holding: reservation, until: .now + .seconds(10))
+            for job in LaunchdJob.allCases {
+                let target = "system/" + job.label
+                removals.entries.append((target, { try jobs.remove(target, until: .now + .seconds(10)) }))
             }
-        } cleanup: { try FileManager.default.removeItem(at: base) }
+            try await body(root, exe, removals)
+        }
     }
 
     private func ready(_ fd: Int32) throws {
@@ -831,7 +859,7 @@ extension DarwinBackendTests {
     }
 
     @Test func launchdDescriptorHandoff() async throws {
-        try await withJobRoot { root, exe in
+        try await withJobRoot { root, exe, _ in
             let lock = try LifecycleLock(in: root), runner = CommandRunner(), launcher = SystemJobLauncher(root: root, runner: runner)
             let base = root.lockFile.deletingLastPathComponent(), path = exe.path(percentEncoded: false)
             for attempt in 0..<2 {
@@ -859,25 +887,46 @@ extension DarwinBackendTests {
         }
     }
 
-    private func withInterfaceJob(submit: @escaping (UUID) throws -> Void, remove: () throws -> Void,
-                                  _ operation: (_ submit: (UUID) throws -> Void) async throws -> Void) async throws {
-        var attempted = false
-        try await checked {
-            try await operation { session in
-                attempted = true
-                try submit(session)
+    private func withInterfaceJob(_ removals: JobRemovals, target: String, submit: @escaping (UUID) throws -> Void,
+                                  remove: @escaping () throws -> Void, _ operation: (_ submit: (UUID) throws -> Void) async throws -> Void) async throws {
+        var armed = false
+        try await operation { session in
+            if !armed {
+                removals.entries.append((target, remove))
+                armed = true
             }
-        } cleanup: { if attempted { try remove() } }
+            try submit(session)
+        }
     }
 
-    @Test func cleanupAfterPartialInterfaceSubmission() async throws {
-        var loaded = false
-        await #expect(throws: SystemFailure(EIO)) {
-            try await withInterfaceJob(submit: { _ in loaded = true; throw SystemFailure(EIO) }, remove: { loaded = false }) {
-                try $0(UUID())
+    @Test(arguments: [false, true]) func cleanupAfterPartialInterfaceSubmission(removalFails: Bool) async throws {
+        try await Fixtures.withSessionRoot { root, owner in
+            let base = root.helperDirectory, exe = base.appending(path: "SessionHarness", directoryHint: .notDirectory)
+            let target = "gui/\(owner.uid)/" + LaunchdJob.interfaceLabel
+            var loaded = false, attempts = 0
+            do {
+                try await withJobFiles(at: base) { removals in
+                    try Fixtures.write(Data([1]), to: exe)
+                    try await withInterfaceJob(removals, target: target, submit: { _ in loaded = true; throw SystemFailure(EIO) }, remove: {
+                        attempts += 1
+                        if removalFails { throw SystemFailure(ETIMEDOUT) }
+                        loaded = false
+                    }) { try $0(UUID()) }
+                }
+                Issue.record("Submission error was lost")
+            } catch let failure as JobRemovalFailure {
+                #expect(removalFails && failure.root == base && failure.operation as? SystemFailure == SystemFailure(EIO))
+                try #require(failure.failures.count == 1)
+                #expect(failure.failures[0].target == target && failure.failures[0].error as? SystemFailure == SystemFailure(ETIMEDOUT))
+                #expect(failure.description == ["Job fixture failed: \(SystemFailure(EIO))", "Could not remove \(target): \(SystemFailure(ETIMEDOUT))",
+                                                "Retained job executable and fixture at \(directoryPath(base))"].joined(separator: "\n"))
+            } catch {
+                #expect(!removalFails && error as? SystemFailure == SystemFailure(EIO))
             }
+            #expect(attempts == 1 && loaded == removalFails)
+            #expect(try Fixtures.entryIsAbsent(at: exe.path(percentEncoded: false)) == !removalFails)
+            #expect(try Fixtures.entryIsAbsent(at: directoryPath(base)) == !removalFails)
         }
-        #expect(!loaded)
     }
 
     private static func hasGUIDomain() throws -> Bool {
@@ -887,16 +936,22 @@ extension DarwinBackendTests {
 
     @Test(.enabled(if: try hasGUIDomain(), "The invoking account has no GUI launchd domain.")) func guiJobReplacement() async throws {
         let owner = try Invoker.current(), runner = CommandRunner(), domain = "gui/\(owner.uid)"
-        try await withJobRoot { root, exe in
+        try await withJobRoot { root, exe, removals in
             let lock = try LifecycleLock(in: root), jobs = SystemJobLauncher(root: root, runner: runner)
             let args = [exe.path(percentEncoded: false), "ui", "--root", directoryPath(root.lockFile.deletingLastPathComponent()), "--session"]
             let target = domain + "/" + LaunchdJob.interfaceLabel
             typealias Channel = MessageChannel<UIRequest, UIUpdate>
             var previous: Channel?
             try await checked {
-                try await withInterfaceJob(submit: { session in
+                try await withInterfaceJob(removals, target: target, submit: { session in
                     try jobs.submitInterface(for: owner.uid, arguments: args + [session.uuidString], holding: lock, until: .now + .seconds(10))
-                }, remove: { try jobs.remove(target, until: .now + .seconds(10)) }) { submit in
+                }, remove: {
+                    try jobs.remove(target, until: .now + .seconds(10))
+                    let unloaded = try runner.run("/bin/launchctl", ["print", target], allowNonZero: true, until: .now + .seconds(10))
+                    try #require(unloaded.termination != .exited(0))
+                    #expect(try Fixtures.entryIsAbsent(at: root.interfaceSocket.path(percentEncoded: false)))
+                    #expect(try Fixtures.entryIsAbsent(at: root.stateDirectory.appending(path: LaunchdJob.interfaceFileName, directoryHint: .notDirectory).path(percentEncoded: false)))
+                }) { submit in
                     for _ in 0..<2 {
                         let listener = try LocalSocket.listenForInterface(of: owner, in: root, holding: lock)
                         defer { close(listener) }
@@ -922,10 +977,6 @@ extension DarwinBackendTests {
                 previous?.close()
                 try LocalSocket.unlinkInterface(in: root)
             }
-            let unloaded = try runner.run("/bin/launchctl", ["print", target], allowNonZero: true, until: .now + .seconds(10))
-            #expect(unloaded.termination != .exited(0))
-            #expect(try Fixtures.entryIsAbsent(at: root.interfaceSocket.path(percentEncoded: false)))
-            #expect(try Fixtures.entryIsAbsent(at: root.stateDirectory.appending(path: LaunchdJob.interfaceFileName, directoryHint: .notDirectory).path(percentEncoded: false)))
         }
     }
 }

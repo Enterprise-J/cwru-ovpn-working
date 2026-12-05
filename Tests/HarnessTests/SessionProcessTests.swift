@@ -9,7 +9,7 @@ import TestSupport
 import Testing
 
 private struct RunResult {
-    let status: Int32, bytes: Data
+    let reason: Process.TerminationReason, status: Int32, bytes: Data
     var output: String { String(decoding: bytes, as: UTF8.self) }
 }
 
@@ -28,8 +28,6 @@ private final class Child: @unchecked Sendable {
         process.standardError = pipe
         process.terminationHandler = { _ in sink.yield(()); sink.finish() }
         try process.run()
-        try stdout?.fileHandleForWriting.close()
-        try pipe.fileHandleForWriting.close()
     }
 
     func result() async throws -> RunResult {
@@ -45,7 +43,7 @@ private final class Child: @unchecked Sendable {
                 throw error
             }
         }
-        return RunResult(status: process.terminationStatus, bytes: try pipe.fileHandleForReading.readToEnd() ?? Data())
+        return RunResult(reason: process.terminationReason, status: process.terminationStatus, bytes: try pipe.fileHandleForReading.readToEnd() ?? Data())
     }
 }
 
@@ -398,6 +396,24 @@ private struct Harness: Sendable {
 }
 
 extension SessionProcessTests {
+    @Test func foregroundHangupAfterConnect() async throws {
+        try await Harness.fixture { h in
+            let child = try h.child("foreground")
+            try await Fixtures.waitForChange(in: h.root.userState(of: h.owner)) {
+                if case .loaded(let status) = StatusStore.read(for: h.owner, in: h.root) { return status.phase == .connected }
+                return false
+            }
+            try #require(try h.stamp("controller").pid == child.process.processIdentifier)
+            try h.signal("controller", SIGHUP)
+            let result = try await child.result()
+            #expect(result.reason == .exit)
+            #expect(result.status == 0)
+            _ = try LifecycleLock(in: h.root)
+            try h.cleanNames()
+            try h.checkBaseline()
+        }
+    }
+
     @Test(arguments: [false, true]) func foregroundWithStalledOutput(cleanStop: Bool) async throws {
         try await Harness.fixture { h in
             let output = Pipe(), fd = output.fileHandleForWriting.fileDescriptor
@@ -431,6 +447,7 @@ extension SessionProcessTests {
             withExtendedLifetime(output) {}
             #expect(start.duration(to: .now) >= .seconds(2))
             let failure = #"The VPN profile was not approved by setup, or it changed since setup. Run sudo "$CWRU_OVPN_BIN" setup --profile /path/to/profile.ovpn to approve the current profile."# + "\n"
+            #expect(result.reason == .exit)
             #expect(result.status == (cleanStop ? 0 : 1))
             #expect(result.bytes == (cleanStop ? Data() : Data(failure.utf8)))
             _ = try LifecycleLock(in: h.root)

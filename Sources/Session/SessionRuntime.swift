@@ -8,15 +8,16 @@ import SystemAccess
 import Tunnel
 
 package struct SessionDependencies: Sendable {
-    package let root: StateRoot, clock: any SessionClock, network: any NetworkControlling
+    package let root: StateRoot, clock: any SessionClock, signals: any SignalObserving, network: any NetworkControlling
     package let makeTunnel: @Sendable (Bool, @escaping @MainActor @Sendable (UInt64, TunnelEvent) -> Void) -> any TunnelControlling
     package let interface: any UserInterfaceHosting, jobs: any JobLaunching, executable: String
 
-    package init(root: StateRoot, clock: any SessionClock, network: any NetworkControlling,
+    package init(root: StateRoot, clock: any SessionClock, signals: any SignalObserving, network: any NetworkControlling,
                  makeTunnel: @escaping @Sendable (Bool, @escaping @MainActor @Sendable (UInt64, TunnelEvent) -> Void) -> any TunnelControlling,
                  interface: any UserInterfaceHosting, jobs: any JobLaunching, executable: String) {
         self.root = root
         self.clock = clock
+        self.signals = signals
         self.network = network
         self.makeTunnel = makeTunnel
         self.interface = interface
@@ -25,32 +26,56 @@ package struct SessionDependencies: Sendable {
     }
 }
 
-@MainActor final class SessionSignals {
-    private var sources: [(DispatchSourceSignal, Int32)] = []
-    private var dispositions: [sig_t?] = []
-    init(_ numbers: [Int32], ready: (@MainActor () -> Void)? = nil, deliver: @escaping @MainActor (Int32) -> Void) {
-        let registered = DispatchGroup()
-        for number in numbers {
-            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
-            if ready != nil {
+package protocol SignalObserving: Sendable {
+    @MainActor func observe(_ signals: [Int32], ready: @escaping @MainActor () -> Void,
+                            deliver: @escaping @MainActor (Int32) -> Void) -> AnyObject
+}
+
+package struct SystemSignals: SignalObserving {
+    package init() {}
+
+    @MainActor package func observe(_ signals: [Int32], ready: @escaping @MainActor () -> Void,
+                                    deliver: @escaping @MainActor (Int32) -> Void) -> AnyObject {
+        Observation(signals, ready: ready, deliver: deliver)
+    }
+
+    @MainActor private final class Observation {
+        private var sources: [DispatchSourceSignal] = []
+        private var saved: [(Int32, sigaction)] = []
+
+        init(_ numbers: [Int32], ready: @escaping @MainActor () -> Void, deliver: @escaping @MainActor (Int32) -> Void) {
+            let registered = DispatchGroup()
+            for number in numbers {
+                let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
                 registered.enter()
                 source.setRegistrationHandler { registered.leave() }
-            } else { dispositions.append(signal(number, SIG_IGN)) }
-            source.setEventHandler { MainActor.assumeIsolated { deliver(number) } }
-            sources.append((source, number))
-            source.activate()
-        }
-        if let ready {
+                source.setEventHandler { [weak self] in
+                    MainActor.assumeIsolated {
+                        if let self, !self.saved.isEmpty { deliver(number) }
+                    }
+                }
+                sources.append(source)
+                source.activate()
+            }
             registered.notify(queue: .main) { [self] in
-                dispositions = numbers.map { signal($0, SIG_IGN) }
+                var ignore = sigaction()
+                ignore.__sigaction_u.__sa_handler = SIG_IGN
+                for number in numbers {
+                    var previous = sigaction()
+                    let result = sigaction(number, &ignore, &previous)
+                    precondition(result == 0)
+                    saved.append((number, previous))
+                }
                 ready()
             }
         }
-    }
-    isolated deinit {
-        for ((source, number), previous) in zip(sources, dispositions) {
-            source.cancel()
-            signal(number, previous)
+
+        isolated deinit {
+            for source in sources { source.cancel() }
+            for (number, var previous) in saved {
+                let result = sigaction(number, &previous, nil)
+                precondition(result == 0)
+            }
         }
     }
 }
@@ -117,7 +142,7 @@ final class SessionOutput: Sendable {
     private let dependencies: SessionDependencies, owner: Account, lock: LifecycleLock
     private let output: SessionOutput, finishing = DispatchGroup()
     private let launch: MessageChannel<LaunchRequest, LaunchReply>?
-    private var machine: SessionMachine, control: ControlServer?, signals: SessionSignals?
+    private var machine: SessionMachine, control: ControlServer?, signals: AnyObject?
     private var assertion: SleepAssertion?, timers: [TimerID: Task<Void, Never>] = [:], networkTask: Task<Void, Never>?
     private lazy var tunnel = dependencies.makeTunnel(machine.foreground && machine.intent.verbosity == .debug) { [self] instance, event in
         receive(.tunnel(instance: instance, event))
@@ -136,9 +161,13 @@ final class SessionOutput: Sendable {
     }
 
     package func start() {
+        signals = dependencies.signals.observe([SIGINT, SIGTERM, SIGHUP], ready: { [self] in startSession() }) { [self] number in
+            if machine.foreground || number != SIGHUP { receive(.signal(number)) }
+        }
+    }
+
+    private func startSession() {
         _ = tunnel
-        if !machine.foreground { signal(SIGHUP, SIG_IGN) }
-        signals = SessionSignals(machine.foreground ? [SIGINT, SIGTERM, SIGHUP] : [SIGINT, SIGTERM]) { [self] in receive(.signal($0)) }
         launch?.activate { [self] frame in
             MainActor.assumeIsolated {
                 if case .cancel = frame.message { receive(.launcherCancel) }

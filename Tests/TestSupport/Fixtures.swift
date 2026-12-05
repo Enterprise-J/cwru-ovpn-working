@@ -172,16 +172,18 @@ extension Fixtures {
     package static func waitForChange(in directory: URL, until deadline: ContinuousClock.Instant = .now + .seconds(30),
                                       _ condition: @escaping @Sendable () throws -> Bool) async throws {
         let fd = open(directoryPath(directory), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw SystemFailure() }
         try await waitForChange(on: fd, until: deadline, condition)
     }
 
     package static func waitForAppend(to file: URL, _ condition: @escaping @Sendable () throws -> Bool) async throws {
-        try await waitForChange(on: open(file.path(percentEncoded: false), O_RDONLY | O_CLOEXEC), until: .now + .seconds(30), condition)
+        let fd = open(file.path(percentEncoded: false), O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw SystemFailure() }
+        try await waitForChange(on: fd, until: .now + .seconds(30), condition)
     }
 
     private static func waitForChange(on fd: Int32, until deadline: ContinuousClock.Instant,
                                       _ condition: @escaping @Sendable () throws -> Bool) async throws {
-        guard fd >= 0 else { throw SystemFailure() }
         let (events, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .delete, .rename], queue: .global())
         source.setRegistrationHandler { continuation.yield(()) }
@@ -271,20 +273,17 @@ package func packet<T: Encodable>(_ value: T) throws -> Data {
     return withUnsafeBytes(of: &length) { Data($0) } + body
 }
 
-package func readFrame<I, O>(_ channel: MessageChannel<I, O>, timeout: Duration = .seconds(5)) async throws -> MessageChannel<I, O>.Frame? {
-    let deadline = ContinuousClock.now + timeout
+package func readFrame<I, O>(_ channel: MessageChannel<I, O>, timeout: Duration = .seconds(5),
+                             now: @Sendable () -> ContinuousClock.Instant = { .now }) async throws -> MessageChannel<I, O>.Frame? {
+    let deadline = now() + timeout
     let timer = Task {
         do { try await ContinuousClock().sleep(until: deadline) } catch { return }
         channel.close()
     }
     defer { timer.cancel() }
     var iterator = channel.frames().makeAsyncIterator()
-    let result = await iterator.next()
-    return try receivedFrame(result, until: deadline)
-}
-
-package func receivedFrame<I, O>(_ frame: MessageChannel<I, O>.Frame?, until deadline: ContinuousClock.Instant) throws -> MessageChannel<I, O>.Frame? {
-    guard ContinuousClock.now < deadline else {
+    let frame = await iterator.next()
+    guard now() < deadline else {
         if let right = frame?.descriptor { close(right) }
         throw SystemFailure(ETIMEDOUT)
     }

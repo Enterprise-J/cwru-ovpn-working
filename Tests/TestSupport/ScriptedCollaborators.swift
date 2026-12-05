@@ -5,9 +5,44 @@ import Session
 import SystemAccess
 import Tunnel
 
+package struct ScriptedSignals: SignalObserving {
+    @MainActor package final class Observation {
+        package let numbers: [Int32]
+        private var start: (@MainActor () -> Void)?
+        private let send: @MainActor (Int32) -> Void
+
+        fileprivate init(_ numbers: [Int32], _ ready: @escaping @MainActor () -> Void, _ deliver: @escaping @MainActor (Int32) -> Void) {
+            self.numbers = numbers
+            start = ready
+            send = deliver
+        }
+
+        package func ready() {
+            let callback = start!
+            start = nil
+            callback()
+        }
+
+        package func deliver(_ number: Int32) {
+            precondition(start == nil && numbers.contains(number))
+            send(number)
+        }
+    }
+
+    private let record: @MainActor @Sendable (Observation) -> Void
+    package init(_ record: @escaping @MainActor @Sendable (Observation) -> Void) { self.record = record }
+
+    @MainActor package func observe(_ signals: [Int32], ready: @escaping @MainActor () -> Void,
+                                    deliver: @escaping @MainActor (Int32) -> Void) -> AnyObject {
+        let observation = Observation(signals, ready, deliver)
+        record(observation)
+        return observation
+    }
+}
+
 package struct ScriptedNetwork: NetworkControlling {
     private let onOpen: @Sendable (UUID, uid_t, AppTunnelMode) async throws -> PhysicalNetwork
-    private let stream: AsyncStream<NetworkChange>
+    private let stream: @Sendable () async -> AsyncStream<NetworkChange>
     private let install: @Sendable ([String]) async throws -> Void
     private let protect: @Sendable (String) async -> TransportProtection
     private let apply: @Sendable (AppTunnelMode, TunnelSnapshot, Bool) async -> EnforceResult
@@ -17,7 +52,7 @@ package struct ScriptedNetwork: NetworkControlling {
     private let onProbe: @Sendable (TunnelSnapshot) async -> String?
 
     package init(open: @escaping @Sendable (UUID, uid_t, AppTunnelMode) async throws -> PhysicalNetwork,
-                 changes: AsyncStream<NetworkChange>, install: @escaping @Sendable ([String]) async throws -> Void,
+                 changes: @escaping @Sendable () async -> AsyncStream<NetworkChange>, install: @escaping @Sendable ([String]) async throws -> Void,
                  protect: @escaping @Sendable (String) async -> TransportProtection,
                  apply: @escaping @Sendable (AppTunnelMode, TunnelSnapshot, Bool) async -> EnforceResult,
                  withdraw: @escaping @Sendable () async -> Message?, restore: @escaping @Sendable (Bool) async -> Message?,
@@ -33,8 +68,15 @@ package struct ScriptedNetwork: NetworkControlling {
         onProbe = probe
     }
 
+    package static var suspended: Self {
+        @Sendable func wait<T: Sendable>() async -> T { await withUnsafeContinuation { _ in } }
+        return Self(open: { _, _, _ in await wait() }, changes: { await wait() }, install: { _ in await wait() },
+                    protect: { _ in await wait() }, apply: { _, _, _ in await wait() }, withdraw: { await wait() },
+                    restore: { _ in await wait() }, retire: { _ in await wait() }, probe: { _ in await wait() })
+    }
+
     package func open(session: UUID, owner: uid_t, mode: AppTunnelMode) async throws -> PhysicalNetwork { try await onOpen(session, owner, mode) }
-    package func changes() async -> AsyncStream<NetworkChange> { stream }
+    package func changes() async -> AsyncStream<NetworkChange> { await stream() }
     package func installBootstrapResolvers(_ servers: [String]) async throws { try await install(servers) }
     package func protectTransport(_ address: String) async -> TransportProtection { await protect(address) }
     package func enforce(_ mode: AppTunnelMode, tunnel: TunnelSnapshot, signInPending: Bool) async -> EnforceResult {

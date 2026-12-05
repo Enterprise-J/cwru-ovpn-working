@@ -358,8 +358,9 @@ extension MessageChannelTests {
 
 extension MessageChannelTests {
     @Test func peerClosedBeforeConstruction() async throws {
-        let previous = signal(SIGPIPE, SIG_DFL)
-        defer { signal(SIGPIPE, previous) }
+        var action = sigaction()
+        try #require(sigaction(SIGPIPE, nil, &action) == 0)
+        try #require(action.__sigaction_u.__sa_handler == nil)
         let queue = DispatchQueue(label: "test.closed-peer")
         typealias Channel = MessageChannel<Int, Int>
         func closedPeer(_ frames: [Int], right: Int32? = nil) throws -> Channel {
@@ -399,19 +400,33 @@ extension MessageChannelTests {
             var iterator = events.makeAsyncIterator()
             guard await iterator.next() != nil else { throw SystemFailure(ETIMEDOUT) }
         }
-        let single = try closedPeer([1])
-        #expect(try await readFrame(single)?.message == 1)
-        single.send(2)
+        func requireWriteClosure(_ channel: Channel) throws {
+            let (reader, writer) = try pipePair()
+            defer { close(reader) }
+            channel.send(2, descriptor: writer)
+            close(writer)
+            try expectEOF(reader)
+            #expect(throws: SystemFailure(EBADF)) { try channel.peer() }
+        }
         final class Transcript: Sendable { let values = Mutex([Int]()) }
-        let first = Transcript()
-        try await observeClose(single, { _ in Issue.record("Unexpected frame after write failure") }, { first.values.withLock { $0.append(0) } })
+        let first = Transcript(), both = Transcript()
+        do {
+            let single = try closedPeer([1])
+            #expect(try await readFrame(single)?.message == 1)
+            try requireWriteClosure(single)
+            try await observeClose(single, { value in first.values.withLock { $0.append(value) } }, { first.values.withLock { $0.append(0) } })
+        }
+        queue.sync {}
         #expect(first.values.withLock { $0 } == [0])
 
         let empty = try closedPeer([])
-        empty.send(3)
+        try requireWriteClosure(empty)
         #expect(try await readFrame(empty) == nil)
-        let two = try closedPeer([1, 2]), both = Transcript()
-        try await observeClose(two, { value in both.values.withLock { $0.append(value) } }, { both.values.withLock { $0.append(0) } })
+        do {
+            let two = try closedPeer([1, 2])
+            try await observeClose(two, { value in both.values.withLock { $0.append(value) } }, { both.values.withLock { $0.append(0) } })
+        }
+        queue.sync {}
         #expect(both.values.withLock { $0 } == [1, 2, 0])
     }
 }

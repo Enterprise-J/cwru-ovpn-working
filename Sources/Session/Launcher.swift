@@ -6,16 +6,17 @@ import Networking
 import SystemAccess
 
 package struct LauncherEnvironment: Sendable {
-    package let root: StateRoot, clock: any SessionClock, system: any SystemNetwork, jobs: any JobLaunching
+    package let root: StateRoot, clock: any SessionClock, signals: any SignalObserving, system: any SystemNetwork, jobs: any JobLaunching
     package let policy: CampusNetworkPolicy, executable: String, output: @Sendable (Message) -> Void, errorOutput: @Sendable (Message) -> Void
     package let runForeground: @Sendable (ConnectIntent, Account, LifecycleLock) async -> Int32
 
-    package init(root: StateRoot, clock: any SessionClock, system: any SystemNetwork, jobs: any JobLaunching,
+    package init(root: StateRoot, clock: any SessionClock, signals: any SignalObserving, system: any SystemNetwork, jobs: any JobLaunching,
                  policy: CampusNetworkPolicy, executable: String, output: @escaping @Sendable (Message) -> Void,
                  errorOutput: @escaping @Sendable (Message) -> Void,
                  runForeground: @escaping @Sendable (ConnectIntent, Account, LifecycleLock) async -> Int32) {
         self.root = root
         self.clock = clock
+        self.signals = signals
         self.system = system
         self.jobs = jobs
         self.policy = policy
@@ -44,7 +45,7 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
 @MainActor final class StartupObservation {
     typealias Channel = MessageChannel<LaunchReply, LaunchRequest>
     private let env: LauncherEnvironment, verbosity: AppVerbosity
-    private var signals: SessionSignals?, channel: Channel?, pendingSignals: [Int32] = []
+    private var signals: AnyObject?, channel: Channel?, pendingSignals: [Int32] = []
     private var timer: Task<Void, Never>?, expires: ContinuousClock.Instant?
     private var detaching = false, signIn = false, cancellation: Int32?, result: Int32?, observer: CheckedContinuation<Int32, Never>?
 
@@ -53,10 +54,8 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
         self.verbosity = verbosity
     }
 
-    func listen(deliver: @escaping @MainActor (Int32) -> Void) async {
-        await withCheckedContinuation { ready in
-            signals = SessionSignals([SIGINT, SIGHUP, SIGTERM], ready: { ready.resume() }, deliver: deliver)
-        }
+    func listen(ready: @escaping @MainActor () -> Void) {
+        signals = env.signals.observe([SIGINT, SIGHUP, SIGTERM], ready: ready) { [weak self] in self?.signalReceived($0) }
     }
 
     func begin(on channel: Channel) {
@@ -115,7 +114,7 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
         else { endError("The VPN controller did not confirm that the attempt was cancelled. Check ovpnstatus.") }
     }
 
-    func signalReceived(_ signal: Int32) {
+    private func signalReceived(_ signal: Int32) {
         guard result == nil, !detaching else { return }
         if channel == nil {
             if !pendingSignals.contains(signal) { pendingSignals.append(signal) }
@@ -160,41 +159,54 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
 @MainActor private final class DetachedLaunch {
     private let env: LauncherEnvironment, intent: ConnectIntent, lock: LifecycleLock, deadline: ContinuousClock.Instant
     private var listener: SocketListener?, channel: StartupObservation.Channel?, timer: Task<Void, Never>?
+    private var submission: Task<Void, any Error>?
     private var handshake: CheckedContinuation<Void, any Error>?
 
     init(_ intent: ConnectIntent, lock: LifecycleLock, env: LauncherEnvironment) {
+        deadline = env.clock.now + .seconds(30)
         self.intent = intent
         self.env = env
         self.lock = lock
-        deadline = env.clock.now + .seconds(30)
     }
 
     func handOff(_ observation: StartupObservation) async throws {
-        let fd = try LocalSocket.listen(name: StateRoot.launchSocketName, in: env.root, holding: lock)
-        listener = SocketListener(fd) { [weak self] in self?.accept($0, observation: observation) }
-        listener?.pause()
-        let submit = Task.detached { [env, deadline, lock] in
-            try env.jobs.submit(.controller, arguments: [env.executable, "controller"], holding: lock, until: deadline)
-        }
         do {
             try await withCheckedThrowingContinuation { handshake in
                 self.handshake = handshake
                 timer = deadlineTask(clock: env.clock, until: deadline) { [weak self] in self?.fail(LaunchFailure.timeout) }
-                Task {
-                    do {
-                        try await submit.value
-                        listener?.resume()
-                    } catch { fail(error) }
+                observation.listen { [weak self, weak observation] in
+                    if let observation { self?.ready(observation) }
                 }
             }
         } catch {
-            _ = await submit.result
+            _ = await submission?.result
             throw error
         }
     }
 
-    private func accept(_ fd: Int32, observation: StartupObservation) {
+    private func ready(_ observation: StartupObservation) {
+        guard handshake != nil else { return }
         do {
+            guard env.clock.now < deadline else { throw LaunchFailure.timeout }
+            let fd = try LocalSocket.listen(name: StateRoot.launchSocketName, in: env.root, holding: lock)
+            listener = SocketListener(fd) { [weak self] in self?.accept($0, observation: observation) }
+            listener?.pause()
+            let submit = Task.detached { [env, deadline, lock] in
+                guard env.clock.now < deadline else { throw LaunchFailure.timeout }
+                try env.jobs.submit(.controller, arguments: [env.executable, "controller"], holding: lock, until: deadline)
+            }
+            submission = submit
+            Task {
+                do { try await submit.value; listener?.resume() }
+                catch { fail(error) }
+            }
+        } catch { fail(error) }
+    }
+
+    private func accept(_ fd: Int32, observation: StartupObservation) {
+        guard handshake != nil else { return }
+        do {
+            guard env.clock.now < deadline else { throw LaunchFailure.timeout }
             guard let peer = try LocalSocket.accept(fd, in: env.root) else { return }
             listener = nil
             let channel = try StartupObservation.Channel(owning: peer, maximumFrameBytes: 65536, queue: .main)
@@ -203,15 +215,16 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
             }
             self.channel = channel
             let token = UUID()
-            guard env.clock.now < deadline else { throw LaunchFailure.timeout }
             try LocalSocket.unlink(name: StateRoot.launchSocketName, in: env.root)
+            guard env.clock.now < deadline else { throw LaunchFailure.timeout }
             channel.send(.handoff(intent, token: token), descriptor: lock.descriptor)
             Task {
                 var it = channel.frames().makeAsyncIterator()
                 let frame = await it.next()
-                if let extra = frame?.descriptor { Darwin.close(extra); fail(LaunchFailure.invalid); return }
+                defer { if let extra = frame?.descriptor { Darwin.close(extra) } }
                 guard let handshake else { return }
                 guard env.clock.now < deadline else { fail(LaunchFailure.timeout); return }
+                guard frame?.descriptor == nil else { fail(LaunchFailure.invalid); return }
                 guard let frame else { fail(LaunchFailure.closed); return }
                 guard frame.message == .adopted(token: token) else { fail(LaunchFailure.invalid); return }
                 self.handshake = nil
@@ -330,14 +343,8 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
             return .done(await env.runForeground(intent, owner, lock))
         }
         if intent.verbosity.includes(.info) { env.output("Starting VPN in \(intent.tunnelMode.modeDescription) mode.") }
-        let observation = StartupObservation(env: env, verbosity: intent.verbosity)
-        await observation.listen { [weak observation] in observation?.signalReceived($0) }
-        return await handOff(intent, holding: lock, owner: owner, env: env, observation: observation)
-    }
-
-    static func handOff(_ intent: ConnectIntent, holding lock: LifecycleLock, owner: Account, env: LauncherEnvironment,
-                        observation: StartupObservation) async -> Admission {
         let launch = DetachedLaunch(intent, lock: lock, env: env)
+        let observation = StartupObservation(env: env, verbosity: intent.verbosity)
         do { try await launch.handOff(observation); return .observe(observation) }
         catch {
             var errors = [Message(error)]
