@@ -16,13 +16,13 @@ import Tunnel
     private var jobs: SystemJobLauncher { SystemJobLauncher(root: root, runner: runner) }
     private static var runtime: SessionRuntime?
 
-    nonisolated private static func write(_ line: String, to descriptor: Int32) {
-        do { try FileIO.writeAll(Data((line + "\n").utf8), to: descriptor) }
-        catch { _exit(1) }
+    nonisolated private static func write(_ line: String, to descriptor: Int32) throws {
+        try FileIO.writeAll(Data((line + "\n").utf8), to: descriptor)
     }
 
-    nonisolated static func output(_ line: Message) { write(line.text, to: STDOUT_FILENO) }
-    nonisolated static func errorOutput(_ line: Message) { write(line.text, to: STDERR_FILENO) }
+    nonisolated private static func writeOutput(_ line: Message) throws { try write(line.text, to: STDOUT_FILENO) }
+    nonisolated static func output(_ line: Message) { try? writeOutput(line) }
+    nonisolated static func errorOutput(_ line: Message) { try? write(line.text, to: STDERR_FILENO) }
 
     static func main() {
         signal(SIGPIPE, SIG_IGN)
@@ -74,8 +74,8 @@ import Tunnel
         if let name = command.privilegedName, !privileged { throw CLIError("Run \(name) with sudo.") }
         switch command {
         case .ui(let id): try InterfaceAgent.run(session: id)
-        case .help: return { CLI.help.forEach(Self.output); return 0 }
-        case .version: return { Self.output(AppIdentity.reportedClientVersion); return 0 }
+        case .help: return { try CLI.help.forEach(Self.writeOutput); return 0 }
+        case .version: return { try Self.writeOutput(AppIdentity.reportedClientVersion); return 0 }
         case .verifyBundle(let path): return { try BundleVerifier.verify(URL(filePath: path, directoryHint: .isDirectory)); return 0 }
         case .controller: return {
             let (intent, lock, launch) = try await Launcher.adopt(in: root)
@@ -88,10 +88,18 @@ import Tunnel
         case .connect(let path, let mode, let verbosity, let foreground): return {
             let owner = try Invoker.current()
             let (url, config) = try CLI.configuration(path: path, for: owner, in: root)
+            let tunnelMode = mode ?? config.tunnelMode
+            let present: Bool
+            do {
+                present = try root.withUserState(of: owner, create: false) {
+                    try AnchoredFileIO.containsEntry(in: $0, name: StateRoot.profileName)
+                }
+            } catch let error as SystemFailure where error.code == ENOENT { present = false }
+            guard present else { throw CLIError("No VPN profile was found at ~/.cwru-ovpn/profile.ovpn. Install one with setup --profile PATH.") }
             let profile = root.userState(of: owner).appending(path: StateRoot.profileName, directoryHint: .notDirectory)
             let configPath = url?.path(percentEncoded: false)
             let intent = ConnectIntent(owner: owner.uid, profilePath: profile.path(percentEncoded: false), configFilePath: configPath,
-                                       configuration: config, verbosity: verbosity, tunnelMode: mode ?? config.tunnelMode)
+                                       configuration: config, verbosity: verbosity, tunnelMode: tunnelMode)
             return await Launcher.connect(intent, explicitConfigPath: path == nil ? nil : configPath, invoker: owner, foreground: foreground, environment: try launcher())
         }
         case .disconnect(let force): return {
@@ -100,19 +108,25 @@ import Tunnel
         case .setup(let profile): return {
             let owner = try Invoker.current()
             let guardValue = try await InstallationGuard(operation: "setup", root: root, system: system, jobs: jobs, clock: clock)
-            try Setup.install(profile: profile, owner: owner, holding: guardValue, root: root, runner: runner, clock: clock).forEach(Self.output)
+            try Setup.install(profile: profile, owner: owner, holding: guardValue, root: root, runner: runner, clock: clock).forEach(Self.writeOutput)
             return 0
         }
         case .uninstall(let purge): return {
             let owner = try Invoker.current()
             let guardValue = try await InstallationGuard(operation: "uninstall", root: root, system: system, jobs: jobs, clock: clock)
-            try Setup.uninstall(purge: purge, owner: owner, holding: guardValue, root: root, system: system).forEach(Self.output)
+            try Setup.uninstall(purge: purge, owner: owner, holding: guardValue, root: root, system: system).forEach(Self.writeOutput)
             return 0
         }
-        case .status: return { try diagnostics().status().forEach(Self.output); return 0 }
-        case .doctor: return { try diagnostics().doctor(privileged: privileged).forEach(Self.output); return 0 }
+        case .status: return { try diagnostics().status().forEach(Self.writeOutput); return 0 }
+        case .doctor: return { try diagnostics().doctor(privileged: privileged).forEach(Self.writeOutput); return 0 }
         case .logs(let count): return {
-            try diagnostics().logs(tail: count, output: Self.output) { Self.write($0, to: STDOUT_FILENO) }
+            var failure: (any Error)?
+            func emit(_ line: String) {
+                do { try Self.write(line, to: STDOUT_FILENO) }
+                catch { failure = error }
+            }
+            try diagnostics().logs(tail: count, output: { emit($0.text) }, stored: emit)
+            if let failure { throw failure }
             return 0
         }
         }

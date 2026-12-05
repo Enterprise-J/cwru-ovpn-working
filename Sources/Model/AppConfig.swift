@@ -21,11 +21,10 @@ package enum WebAuthSessionMode: String, Codable, Sendable {
 }
 
 private enum ConfigError: MessageError {
-    case tooLarge, tooManyServers(Int), invalidServer(Int)
+    case tooManyServers(Int), invalidServer(Int)
 
     var message: Message {
         switch self {
-        case .tooLarge: "Configuration exceeds 64 KiB."
         case .tooManyServers(let count): "dnsBootstrapServers contains \(count) entries. The maximum is \(AppConfig.maximumBootstrapServers)."
         case .invalidServer(let position): "dnsBootstrapServers entry \(position) is not an IP address."
         }
@@ -34,9 +33,11 @@ private enum ConfigError: MessageError {
 
 private struct ConfigurationFileError: MessageError {
     let message: Message
+    init(_ fault: Message) { message = "Invalid configuration: \(fault)" }
 }
 
 package struct AppConfig: Codable, Equatable, Sendable {
+    package static let fileTooLarge: any MessageError = ConfigurationFileError("Configuration exceeds 64 KiB.")
     package static let maximumFileBytes = 64 * 1024
     package static let maximumBootstrapServers = 16
     package static let initialFileContents = Data("""
@@ -61,10 +62,9 @@ package struct AppConfig: Codable, Equatable, Sendable {
 extension AppConfig {
     package init(data: Data) throws {
         do {
-            guard data.count <= Self.maximumFileBytes else { throw ConfigError.tooLarge }
             self = try StrictJSON.decode(Self.self, from: data)
         } catch {
-            throw ConfigurationFileError(message: "Invalid configuration: \(Message(error))")
+            throw ConfigurationFileError(Message(error))
         }
     }
 

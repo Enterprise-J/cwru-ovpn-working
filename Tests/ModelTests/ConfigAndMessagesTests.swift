@@ -22,8 +22,8 @@ struct ConfigAndMessagesTests {
         let root = URL(filePath: #filePath, directoryHint: .notDirectory).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         #expect(try Data(contentsOf: root.appending(path: "examples/cwru-ovpn.config.example.json", directoryHint: .notDirectory)) == AppConfig.initialFileContents)
         #expect(try AppConfig(data: AppConfig.initialFileContents).dnsBootstrapServers == ["1.1.1.1", "8.8.8.8"])
-        #expect(try AppConfig(data: Data(("{}" + String(repeating: " ", count: 65_534)).utf8)) == .defaults)
-        expectConfigurationFault(Data(repeating: 32, count: 65_535) + Data("{}".utf8), "Configuration exceeds 64 KiB.")
+        #expect(try AppConfig(data: Data(repeating: 32, count: 65_535) + Data("{}".utf8)) == .defaults)
+        #expect(AppConfig.fileTooLarge.message == "Invalid configuration: Configuration exceeds 64 KiB.")
     }
 
     private func expectConfigurationFault(_ input: Data, _ text: String) {

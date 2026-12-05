@@ -36,7 +36,7 @@ enum CLI {
             guard seen.updateValue(name, forKey: name.description) == nil else { throw CLIError("\(name) was given more than once.") }
         }
         func value(_ name: StaticString) throws -> String {
-            guard let word = words.popFirst(), !word.hasPrefix("--") else { throw CLIError("Missing value for \(name).") }
+            guard let word = words.popFirst(), !word.utf8.starts(with: "--".utf8) else { throw CLIError("Missing value for \(name).") }
             return word
         }
         func take(_ name: StaticString) throws -> Bool {
@@ -143,6 +143,7 @@ extension CLI {
                 data = try SecureFile.readRegularFile(at: url, maximumBytes: AppConfig.maximumFileBytes)
             }
         } catch let error as SystemFailure where error.code == ENOENT && path == nil { return (nil, .defaults) }
+        catch let error as SystemFailure where error.code == EFBIG { throw AppConfig.fileTooLarge }
         return (url, try AppConfig(data: data))
     }
 }

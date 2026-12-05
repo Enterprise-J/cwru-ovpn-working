@@ -329,6 +329,16 @@ struct SetupTests {
         }
     }
 
+    private struct MarkMetadata: Equatable {
+        let device: dev_t, inode: ino_t, mode: mode_t, uid: uid_t, gid: gid_t
+
+        init(_ path: String) throws {
+            var info = stat()
+            guard lstat(path, &info) == 0 else { throw SystemFailure() }
+            (device, inode, mode, uid, gid) = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid)
+        }
+    }
+
     @Test(arguments: [["controller.lock"], ["session.json"], ["controller.lock", "session.json"]], ["setup", "uninstall"])
     func installedMarks(_ names: [String], operation: String) async throws {
         try await SetupFixture.run { f in
@@ -341,9 +351,10 @@ struct SetupTests {
             let contents = Data("kept".utf8)
             let files = names.map { dir.appending(path: $0, directoryHint: .notDirectory) }
             for file in files { try Fixtures.write(contents, to: file) }
-            let inodes = try (files + [journal]).map(f.inode)
+            let paths = (files + [journal]).map { $0.path(percentEncoded: false) }
+            let metadata = try paths.map(MarkMetadata.init)
             try await Self.expectMark(names, operation: operation, in: f)
-            #expect(try (files + [journal]).map(f.inode) == inodes)
+            #expect(try paths.map(MarkMetadata.init) == metadata)
             #expect(try Data(contentsOf: journal) == record)
             for file in files { #expect(try Data(contentsOf: file) == contents) }
             #expect(try Set(FileManager.default.contentsOfDirectory(atPath: directoryPath(dir))) == Set(names + [StateRoot.journalName]))
@@ -372,7 +383,10 @@ struct SetupTests {
             let directory = dir.appending(path: "session.json", directoryHint: .isDirectory)
             try Fixtures.makeDirectory(directory)
             let names = ["controller.lock", "session.json"]
+            let paths = names.map { directoryPath(dir) + "/" + $0 }
+            let metadata = try paths.map(MarkMetadata.init)
             try await Self.expectMark(names, operation: "setup", in: f)
+            #expect(try paths.map(MarkMetadata.init) == metadata)
             #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path(percentEncoded: false)) == "absent")
             #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(directory)).isEmpty)
             let lock = try await Fixtures.releasedLock(in: f.root)

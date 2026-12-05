@@ -13,11 +13,11 @@ struct Diagnostics {
         root.userState(of: owner).appending(path: name, directoryHint: .notDirectory)
     }
 
-    func logs(tail: Int, output: (Message) throws -> Void, stored: (String) throws -> Void) throws {
-        try output("Event log: \(path: userFile(StateRoot.eventLogName).path(percentEncoded: false))")
+    func logs(tail: Int, output: (Message) -> Void, stored: (String) -> Void) throws {
+        output("Event log: \(path: userFile(StateRoot.eventLogName).path(percentEncoded: false))")
         let lines = try EventLog.tail(for: owner, count: tail, in: root)
-        if lines.isEmpty { try output("No event log entries found.") }
-        else { try lines.forEach(stored) }
+        if lines.isEmpty { output("No event log entries found.") }
+        else { lines.forEach(stored) }
     }
 
     private func health(_ projection: StatusProjection) -> [Message] {
@@ -25,12 +25,20 @@ struct Diagnostics {
         var lines: [Message] = ["\(mode.displayName) health at \(clock.wallNow):"]
         do {
             let observation = try NetworkEngine.observe(system, root: root, mode: mode, policy: .fixed, inputs: inputs)
-            let assessment = PolicyAssessment(mode: mode, policy: .fixed, inputs: inputs, observation: observation, settling: false)
+            let assessment = PolicyAssessment(mode: mode, policy: .fixed, inputs: inputs, observation: observation, settling: projection.transportHealth != nil)
             for check in assessment.healthChecks() {
                 let status: StaticString = switch check.status { case .pass: "PASS"; case .warn: "WARN"; case .fail: "FAIL" }
                 lines.append("  \(status) \(check.name): \(check.detail)")
             }
-        } catch { lines.append("  FAIL Network observation: \(Message(error))") }
+        } catch {
+            let failure = Message(error)
+            if mode == .full { lines.append("  FAIL policy: \(failure)") }
+            else {
+                for name: StaticString in ["routes", "ipv6-routes", "dns", "resolvers", "ipv6"] {
+                    lines.append("  WARN \(name): \(failure)")
+                }
+            }
+        }
         return lines
     }
 

@@ -1,23 +1,28 @@
 import AppKit
 import Model
 
-@MainActor final class MenuBarController: NSObject {
+@MainActor final class MenuBarController: NSObject, InterfaceMenu {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let send: (UIAction) -> Void
     private final class ActionItem: NSMenuItem {
         var request: UIAction?
     }
-    private var view: StatusView?
+    private var view: StatusView
     private var timer: Timer?
 
-    init(send: @escaping (UIAction) -> Void) {
+    init(view: StatusView, send: @escaping InterfaceConnection.ActionSink) {
+        self.view = view
         self.send = send
         super.init()
-        render()
+        refresh()
     }
 
     func update(_ view: StatusView) {
         self.view = view
+        refresh()
+    }
+
+    private func refresh() {
         timer?.invalidate()
         timer = nil
         if view.phase == .connected, view.connectedAt != nil {
@@ -35,19 +40,20 @@ import Model
         NSStatusBar.system.removeStatusItem(item)
     }
 
-    static func rows(_ model: SessionPresentation.Menu?) -> [(Message?, UIAction?)] {
-        var rows: [(Message?, UIAction?)] = [(AppIdentity.displayName, nil), (nil, nil), (model?.status ?? "Status: Connecting", nil)]
-        guard let model else { return rows }
+    static func rows(_ model: SessionPresentation.Menu) -> [(Message?, UIAction?)] {
+        var rows: [(Message?, UIAction?)] = [(AppIdentity.displayName, nil), (nil, nil), (model.status, nil)]
         for case let title? in [model.mode, model.gateway, model.estimatedSession] { rows.append((title, nil)) }
-        if model.switchTitle != nil { rows.append((nil, nil)) }
-        if let title = model.switchTitle, let mode = model.selectableMode { rows.append((title, .selectMode(mode))) }
+        if let title = model.switchTitle, let mode = model.selectableMode {
+            rows.append((nil, nil))
+            rows.append((title, .selectMode(mode)))
+        }
         if model.canRetrySignIn { rows.append(("Retry Sign-In", .retrySignIn)) }
         if let title = model.disconnectTitle { rows.append((title, .disconnect)) }
         return rows
     }
 
     private func render() {
-        let model = view.map { SessionPresentation.menu(for: $0, now: .now) }
+        let model = SessionPresentation.menu(for: view, now: .now)
         let menu = NSMenu()
         for (title, action) in Self.rows(model) {
             if let title {
@@ -59,12 +65,11 @@ import Model
         }
         item.menu = menu
         let title: Message = "\(AppIdentity.bundleName)"
-        let toolTip: Message = model?.toolTip ?? "\(title): Connecting"
-        let image = NSImage(systemSymbolName: model?.symbolName.text ?? "circle", accessibilityDescription: title.text)
+        let image = NSImage(systemSymbolName: model.symbolName.text, accessibilityDescription: title.text)
         image?.isTemplate = true
         item.button?.image = image
         item.button?.imagePosition = .imageOnly
-        item.button?.toolTip = toolTip.text
+        item.button?.toolTip = model.toolTip.text
     }
 
     @objc private func performAction(_ item: ActionItem) { if let action = item.request { send(action) } }
