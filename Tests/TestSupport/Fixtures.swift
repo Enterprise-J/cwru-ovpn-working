@@ -6,6 +6,17 @@ import Networking
 import SystemAccess
 
 package enum Fixtures {
+    package static func releasedLock(in root: StateRoot) async throws -> LifecycleLock {
+        let deadline = ContinuousClock.now + .seconds(10)
+        repeat {
+            do { return try LifecycleLock(in: root) }
+            catch LifecycleLockError.busy {
+                try await ContinuousClock().sleep(until: min(.now + .milliseconds(1), deadline))
+            }
+        } while ContinuousClock.now < deadline
+        throw LifecycleLockError.busy
+    }
+
     package static func socketPair() throws -> (Int32, Int32) {
         var fds: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw SystemFailure() }

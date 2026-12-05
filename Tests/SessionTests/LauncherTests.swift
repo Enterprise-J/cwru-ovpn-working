@@ -274,13 +274,24 @@ private func requireEmptySendBufferForWritability(_ fd: Int32) throws {
 private final class ObservedClock: SessionClock, Sendable {
     let manual = ManualClock(), sleeps = Inbox<ContinuousClock.Instant>()
     let gate = Locked<AsyncStream<Void>?>(nil)
-    var now: ContinuousClock.Instant { manual.now }
+    private let realTimeOffset = Mutex<Duration?>(nil)
+    var now: ContinuousClock.Instant { realTimeOffset.withLock { offset in offset.map { .now + $0 } ?? manual.now } }
     var wallNow: Date { manual.wallNow }
+
+    func resumeTime() {
+        realTimeOffset.withLock { $0 = ContinuousClock.now.duration(to: manual.now + .seconds(1)) }
+        manual.advance(by: .seconds(1))
+    }
+
     func sleep(until deadline: ContinuousClock.Instant) async throws {
         let held = gate.withLock { $0 }
         sleeps.put(deadline)
         if let held { for await _ in held {} }
-        try await manual.sleep(until: deadline)
+        if let offset = realTimeOffset.withLock({ $0 }) {
+            try await ContinuousClock().sleep(until: deadline - offset)
+        } else {
+            try await manual.sleep(until: deadline)
+        }
     }
     func armed(for seconds: Int) async throws {
         let expected = now + .seconds(seconds)
@@ -411,7 +422,8 @@ extension LauncherTests {
             close(peer.take())
             lock = nil
             await #expect(throws: (any Error).self) { try await Launcher.adopt(on: channel, in: root) }
-            _ = try LifecycleLock(in: root)
+            let released = try await Fixtures.releasedLock(in: root)
+            defer { withExtendedLifetime(released) {} }
             #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(root.stateDirectory)) == [StateRoot.launchSocketName])
         }
     }
@@ -584,6 +596,7 @@ extension LauncherTests {
             if replied { channel.send(.stopped(recovery: nil)) }
             else { try JournalStore.write(Journal(session: UUID(), owner: owner.uid), durable: true, in: root, holding: lock!) }
             lock = nil
+            f.clock.resumeTime()
             await flush(channel)
             #expect(await task.value == 0)
             #expect(f.transcript.withLock { $0 } == ["Disconnecting.", replied ? "Disconnected." : "Removed stale recovery state."])
@@ -713,7 +726,7 @@ extension LauncherTests {
                 return
             }
             held = nil
-            f.clock.manual.advance(by: .seconds(1))
+            f.clock.resumeTime()
             if variant == "unreadable" {
                 #expect(try await f.status() == 1)
                 #expect(f.transcript.withLock { $0 } == unreadable)
@@ -729,8 +742,17 @@ extension LauncherTests {
         }
     }
 
-    @Test(arguments: [false, true], ["none", "journal", "unreadable", "invalid"])
+    private nonisolated static let admissionKinds = ["none", "journal", "unreadable", "invalid"]
+
+    @Test(arguments: [false, true], LauncherTests.admissionKinds)
     func projectionAtAdmission(connect: Bool, kind: String) async throws {
+        let test = "LauncherTests/projectionAtAdmission", name = connect ? "connect-" + kind : "disconnect-" + kind
+        let modes = Self.admissionKinds.flatMap { ["connect-" + $0, "disconnect-" + $0] }
+        guard let (selected, _) = ChildCheck.selected(test: test, modes: modes) else {
+            try ChildCheck.run(name, test: test)
+            return
+        }
+        guard selected == name else { return }
         try await Fixtures.withSessionRoot { root, owner in
             let original = try projection(root, owner), f = try LaunchFixture(root, owner)
             try journal(kind, session: original.session, owner: owner.uid, in: root, holding: LifecycleLock(in: root))
@@ -754,10 +776,20 @@ extension LauncherTests {
                 #expect(f.transcript.withLock { $0.last } == SessionPresentation.recoveryMessage("The recovery record holds entries that are not valid.").text)
             } else { #expect(try status(root, owner) == nil) }
         }
+        try ChildCheck.completed(name)
     }
 
-    @Test(arguments: ["unreadable", "invalid"], ["ordinary", "forced", "failed-sweep"])
+    private nonisolated static let sweepOperations = ["ordinary", "forced", "failed-sweep"]
+
+    @Test(arguments: ["unreadable", "invalid"], LauncherTests.sweepOperations)
     func forceSweepDisposition(kind: String, operation: String) async throws {
+        let test = "LauncherTests/forceSweepDisposition", name = kind + "-" + operation
+        let modes = Self.sweepOperations.flatMap { ["unreadable-" + $0, "invalid-" + $0] }
+        guard let (selected, _) = ChildCheck.selected(test: test, modes: modes) else {
+            try ChildCheck.run(name, test: test)
+            return
+        }
+        guard selected == name else { return }
         try await Fixtures.withSessionRoot { root, owner in
             let f = try LaunchFixture(root, owner), original = try projection(root, owner)
             let invoker = kind == "invalid" ? try Invoker.account(uid: owner.uid == 0 ? 1 : 0) : owner
@@ -790,6 +822,7 @@ extension LauncherTests {
             let scan = dir.scan()
             #expect(scan.failure == nil && scan.managed.isEmpty == (kind == "invalid" || operation != "ordinary"))
         }
+        try ChildCheck.completed(name)
     }
 }
 
@@ -1067,7 +1100,7 @@ extension LauncherTests {
             #expect(try status(root, owner) == original)
             guard case .loaded(let record, _) = JournalStore.read(in: root), record.session == original.session else { Issue.record("Journal lost while lock held"); return }
             lock = nil
-            f.clock.manual.advance(by: .seconds(1))
+            f.clock.resumeTime()
             if connect {
                 try await f.ready()
                 let controller = try await f.handoff()

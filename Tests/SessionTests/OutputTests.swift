@@ -58,6 +58,11 @@ struct OutputTests {
     }
 
     @Test func recordsAndLockedWriter() throws {
+        let test = "OutputTests/recordsAndLockedWriter", name = "recordsAndLockedWriter"
+        guard ChildCheck.selected(test: test, modes: [name]) != nil else {
+            try ChildCheck.run(name, test: test)
+            return
+        }
         try Fixtures.withRoot { root, owner in
             _ = try root.withUserState(of: owner, create: true) { _ in () }
             let log = EventLog(owner: owner, root: root)
@@ -87,9 +92,16 @@ struct OutputTests {
             log.append(.note("Busy.", phase: nil))
             #expect(try EventLog.tail(for: owner, count: 10, in: root) == lines)
         }
+        try ChildCheck.completed(name)
     }
 
     @Test(arguments: [true, false]) func wholeLineCompaction(json: Bool) throws {
+        let test = "OutputTests/wholeLineCompaction", name = json ? "json" : "bytes"
+        guard let (selected, _) = ChildCheck.selected(test: test, modes: ["json", "bytes"]) else {
+            try ChildCheck.run(name, test: test)
+            return
+        }
+        guard selected == name else { return }
         try Fixtures.withRoot { root, owner in
             let log = EventLog(owner: owner, root: root)
             _ = try root.withUserState(of: owner, create: true) { _ in () }
@@ -139,6 +151,7 @@ struct OutputTests {
                 #expect(try EventLog.tail(for: owner, count: 3, in: root) == ["first", "", "last"])
             }
         }
+        try ChildCheck.completed(name)
     }
 }
 

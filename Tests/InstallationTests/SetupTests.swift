@@ -329,8 +329,8 @@ struct SetupTests {
         }
     }
 
-    @Test(arguments: [["controller.lock"], ["session.json"], ["controller.lock", "session.json"]])
-    func installedMarks(_ names: [String]) async throws {
+    @Test(arguments: [["controller.lock"], ["session.json"], ["controller.lock", "session.json"]], ["setup", "uninstall"])
+    func installedMarks(_ names: [String], operation: String) async throws {
         try await SetupFixture.run { f in
             let dir = f.root.stateDirectory
             try Fixtures.makeDirectory(dir)
@@ -342,13 +342,13 @@ struct SetupTests {
             let files = names.map { dir.appending(path: $0, directoryHint: .notDirectory) }
             for file in files { try Fixtures.write(contents, to: file) }
             let inodes = try (files + [journal]).map(f.inode)
-            for operation in ["setup", "uninstall"] {
-                try await Self.expectMark(names, operation: operation, in: f)
-                #expect(try (files + [journal]).map(f.inode) == inodes)
-                #expect(try Data(contentsOf: journal) == record)
-                for file in files { #expect(try Data(contentsOf: file) == contents) }
-                #expect(try Set(FileManager.default.contentsOfDirectory(atPath: directoryPath(dir))) == Set(names + [StateRoot.journalName]))
-            }
+            try await Self.expectMark(names, operation: operation, in: f)
+            #expect(try (files + [journal]).map(f.inode) == inodes)
+            #expect(try Data(contentsOf: journal) == record)
+            for file in files { #expect(try Data(contentsOf: file) == contents) }
+            #expect(try Set(FileManager.default.contentsOfDirectory(atPath: directoryPath(dir))) == Set(names + [StateRoot.journalName]))
+            let released = try await Fixtures.releasedLock(in: f.root)
+            withExtendedLifetime(released) {}
         }
     }
 
@@ -360,7 +360,6 @@ struct SetupTests {
         let installed = f.root.executable.path(percentEncoded: false)
         #expect(refusal?.message.text == "cwru-ovpn 1.x is still set up on this Mac. Run sudo \"\(installed)\" uninstall with the installed 1.x version, then retry. The profile and config are kept. If 1.x is no longer installed, check the DNS and IPv6 settings of the network service in System Settings, then remove \(paths).")
         #expect(f.system.log.isEmpty)
-        _ = try LifecycleLock(in: f.root)
     }
 
     @Test func markTypesAndLockOrder() async throws {
@@ -376,15 +375,15 @@ struct SetupTests {
             try await Self.expectMark(names, operation: "setup", in: f)
             #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path(percentEncoded: false)) == "absent")
             #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(directory)).isEmpty)
-            let lock = try LifecycleLock(in: f.root)
+            let lock = try await Fixtures.releasedLock(in: f.root)
             defer { withExtendedLifetime(lock) {} }
             let refusal = await #expect(throws: InstallFailure.self) { try await f.holding("uninstall") }
             #expect(refusal?.message == "Disconnect the active VPN session before running uninstall.")
         }
     }
 
-    @Test(arguments: [false, true])
-    func noInstallMark(unrelated: Bool) async throws {
+    @Test(arguments: [false, true], ["setup", "uninstall"])
+    func noInstallMark(unrelated: Bool, operation: String) async throws {
         try await SetupFixture.run { f in
             if unrelated {
                 try Fixtures.makeDirectory(f.root.stateDirectory)
@@ -393,10 +392,8 @@ struct SetupTests {
                     try Fixtures.write(Data(), to: f.root.stateDirectory.appending(path: name))
                 }
             }
-            for operation in ["setup", "uninstall"] {
-                try await confirmation("Guard proceeded to job removal") { removed in
-                    _ = try await f.holding(operation, jobs: Jobs { removed.confirm() })
-                }
+            try await confirmation("Guard proceeded to job removal") { removed in
+                _ = try await f.holding(operation, jobs: Jobs { removed.confirm() })
             }
         }
     }

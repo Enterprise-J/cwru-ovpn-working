@@ -3,6 +3,7 @@ import Foundation
 import Installation
 import Model
 import Networking
+import os
 import Session
 import SystemAccess
 import TestSupport
@@ -50,6 +51,7 @@ private final class Child: @unchecked Sendable {
 }
 
 private struct Harness: Sendable {
+    private let releasedLock = OSAllocatedUnfairLock<LifecycleLock?>(initialState: nil)
     let root: StateRoot, owner: Account, base: URL, exe: URL
     init(_ root: StateRoot, _ owner: Account) throws {
         self.root = root
@@ -99,7 +101,8 @@ private struct Harness: Sendable {
         try cleanNames()
         try await baseline()
         try Fixtures.waitForExit(stamp("controller").pid)
-        _ = try LifecycleLock(in: root)
+        let lock = try await Fixtures.releasedLock(in: root)
+        releasedLock.withLock { $0 = lock }
     }
 
     struct Snapshot: Decodable {
@@ -368,6 +371,8 @@ private struct Harness: Sendable {
             try await Fixtures.waitForFile(h.base.appending(path: "closed-" + wrong))
             #expect(try Fixtures.entryIsAbsent(at: h.root.interfaceSocket.path(percentEncoded: false)))
             try await h.stop()
+        }
+        try await Harness.fixture { h in
             let interrupted = try await h.run("connect", ["--scenario", "before-ui-accept"])
             try #require(interrupted.termination == .exit(1))
             #expect(try !Fixtures.entryIsAbsent(at: h.root.interfaceSocket.path(percentEncoded: false)))

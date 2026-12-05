@@ -7,8 +7,8 @@ import Testing
 @Suite(.serialized)
 struct ProcessTests {
     struct LifecycleLockTests {
-        @Test func exclusivityAndTransfer() throws {
-            try Fixtures.withRoot { root, _ in
+        @Test func exclusivityAndTransfer() async throws {
+            try await Fixtures.withSessionRoot { root, _ in
                 var sender: LifecycleLock? = try LifecycleLock(in: root)
                 #expect(throws: LifecycleLockError.busy) { try LifecycleLock(in: root) }
                 let copy = try FileIO.checked(fcntl(sender!.descriptor, F_DUPFD_CLOEXEC, 0))
@@ -18,7 +18,8 @@ struct ProcessTests {
                     #expect(throws: LifecycleLockError.busy) { try LifecycleLock(in: root) }
                 }
                 receiver = nil
-                _ = try LifecycleLock(in: root)
+                let released = try await Fixtures.releasedLock(in: root)
+                withExtendedLifetime(released) {}
             }
         }
 
@@ -64,11 +65,11 @@ struct ProcessTests {
             try ChildCheck.completed(name)
         }
 
-        @Test func hardlinkedLock() throws {
-            try Fixtures.withRoot { root, _ in
+        @Test func hardlinkedLock() async throws {
+            try await Fixtures.withSessionRoot { root, _ in
                 _ = try LifecycleLock(in: root)
                 try FileIO.checked(link(root.lockFile.path(percentEncoded: false), root.lockFile.appendingPathExtension("alias").path(percentEncoded: false)))
-                #expect(throws: SystemFailure(EMLINK)) { try LifecycleLock(in: root) }
+                await #expect(throws: SystemFailure(EMLINK)) { try await Fixtures.releasedLock(in: root) }
             }
         }
     }
