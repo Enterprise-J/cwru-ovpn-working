@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import MachO
 import MachO.dyld.utils
 import Model
 import Networking
@@ -387,13 +386,46 @@ package enum ChildCheck {
         let description: String
     }
 
+    private static func importedSymbols(for ordinal: Int, table: symtab_command, in slice: UnsafeRawBufferPointer) -> [String]? {
+        let symbolOffset = Int(table.symoff), stride = MemoryLayout<nlist_64>.stride
+        let strings = Int(table.stroff), end = strings + Int(table.strsize)
+        guard symbolOffset + Int(table.nsyms) * stride <= slice.count, end <= slice.count else { return nil }
+        var names = [String]()
+        for index in 0..<Int(table.nsyms) {
+            let symbol = slice.loadUnaligned(fromByteOffset: symbolOffset + index * stride, as: nlist_64.self)
+            guard symbol.n_type == (N_UNDF | N_EXT), Int(symbol.n_desc >> 8) == ordinal else { continue }
+            let start = strings + Int(symbol.n_un.n_strx)
+            guard start < end, let nul = slice[start..<end].firstIndex(of: 0) else { return nil }
+            if slice[start] == UInt8(ascii: "_"), let name = String(bytes: slice[(start + 1)..<nul], encoding: .utf8) {
+                names.append(name)
+            }
+        }
+        return names
+    }
+
+    private static func loadedPath(in candidates: [String], symbols: [String]) -> String? {
+        for candidate in candidates {
+            guard let handle = dlopen(candidate, RTLD_NOLOAD | RTLD_LAZY | RTLD_FIRST) else { continue }
+            defer { dlclose(handle) }
+            for symbol in symbols {
+                var image = Dl_info()
+                if let address = dlsym(handle, symbol), dladdr(address, &image) != 0, let path = image.dli_fname {
+                    return String(validatingCString: path)
+                }
+            }
+        }
+        return nil
+    }
+
     private static func sanitizerRuntimes(bundle: String, executable: String) throws -> [String] {
-        var linkage: (dependencies: [String], runPaths: [String])?
+        let names = ["libclang_rt.asan_osx_dynamic.dylib", "libclang_rt.tsan_osx_dynamic.dylib", "libclang_rt.ubsan_osx_dynamic.dylib"]
+        var linkage: (runtimes: [(dependency: String, symbols: [String])], runPaths: [String])?
         let status = macho_best_slice(bundle) { header, _, size in
             var offset = MemoryLayout<mach_header_64>.size
             let end = offset + Int(header.pointee.sizeofcmds)
             guard header.pointee.magic == MH_MAGIC_64, end <= size else { return }
             var dependencies = [String](), runPaths = [String]()
+            var table: symtab_command?
             for _ in 0..<header.pointee.ncmds {
                 guard end - offset >= MemoryLayout<load_command>.size else { return }
                 let base = UnsafeRawPointer(header) + offset
@@ -403,6 +435,10 @@ package enum ChildCheck {
                 offset += length
                 let field: Int
                 switch command.cmd {
+                case UInt32(LC_SYMTAB):
+                    guard length >= MemoryLayout<symtab_command>.size else { return }
+                    table = base.loadUnaligned(as: symtab_command.self)
+                    continue
                 case UInt32(LC_RPATH):
                     guard length >= MemoryLayout<rpath_command>.size else { return }
                     field = Int(base.loadUnaligned(as: rpath_command.self).path.offset)
@@ -418,7 +454,13 @@ package enum ChildCheck {
                 if command.cmd == UInt32(LC_RPATH) { runPaths.append(path) }
                 else { dependencies.append(path) }
             }
-            linkage = (dependencies, runPaths)
+            let slice = UnsafeRawBufferPointer(start: header, count: size)
+            var runtimes = [(String, [String])]()
+            for (index, dependency) in dependencies.enumerated() where names.contains((dependency as NSString).lastPathComponent) {
+                guard let table, let symbols = importedSymbols(for: index + 1, table: table, in: slice) else { return }
+                runtimes.append((dependency, symbols))
+            }
+            linkage = (runtimes, runPaths)
         }
         guard status == 0, let linkage else { throw Failure(description: "Could not read the test bundle's Mach-O load commands.") }
         func expanded(_ path: String) -> String {
@@ -429,17 +471,14 @@ package enum ChildCheck {
             }
             return path
         }
-        let names = ["libclang_rt.asan_osx_dynamic.dylib", "libclang_rt.tsan_osx_dynamic.dylib", "libclang_rt.ubsan_osx_dynamic.dylib"]
         var runtimes = [String]()
-        for dependency in linkage.dependencies where names.contains((dependency as NSString).lastPathComponent) {
+        for (dependency, symbols) in linkage.runtimes {
             let candidates = dependency.hasPrefix("@rpath/") ? linkage.runPaths.map {
                 expanded($0) + "/" + dependency.dropFirst("@rpath/".count)
             } : [expanded(dependency)]
-            guard let path = candidates.first(where: { candidate in
-                guard let handle = dlopen(candidate, RTLD_NOLOAD | RTLD_LAZY) else { return false }
-                dlclose(handle)
-                return true
-            }) else { throw Failure(description: "The test bundle's sanitizer runtime is not loaded: " + dependency) }
+            guard let path = loadedPath(in: candidates, symbols: symbols) else {
+                throw Failure(description: "The test bundle's sanitizer runtime is not loaded: " + dependency)
+            }
             if !runtimes.contains(path) { runtimes.append(path) }
         }
         return runtimes
