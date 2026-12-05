@@ -10,6 +10,14 @@ package enum AnchoredFileIO {
         }
     }
 
+    package static func containsEntry(in directory: Int32, name: String) throws -> Bool {
+        try validateComponent(name)
+        var info = stat()
+        if fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 { return true }
+        if errno == ENOENT { return false }
+        throw SystemFailure()
+    }
+
     private static func decide(_ descriptor: Int32, info: stat, uid: uid_t, gid: gid_t?, mode: mode_t?) throws {
         guard info.st_uid == uid, gid.map({ info.st_gid == $0 }) ?? true, info.st_mode & 0o022 == 0,
               mode.map({ info.st_mode & 0o7777 == $0 }) ?? true else { throw SystemFailure(EPERM) }

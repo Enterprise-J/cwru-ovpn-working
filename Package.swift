@@ -103,7 +103,14 @@ let libraries: [LinkerSetting] = {
 let package = Package(
     name: "cwru-ovpn",
     platforms: [.macOS(deploymentTarget)],
+    products: [.executable(name: "cwru-ovpn", targets: ["cwru-ovpn"])],
     targets: [
+        .target(name: "Interface", dependencies: ["Model", "SystemAccess"], swiftSettings: [.swiftLanguageMode(.v6)],
+                linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("AuthenticationServices")]),
+        .executableTarget(name: "cwru-ovpn", dependencies: ["Model", "SystemAccess", "Installation", "Networking", "Tunnel", "Session", "Interface"],
+                          swiftSettings: [.swiftLanguageMode(.v6)]),
+        .testTarget(name: "CLITests", dependencies: ["cwru-ovpn", "Interface", "Model", "SystemAccess", "Networking", "TestSupport"],
+                    swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "COpenVPN3", cxxSettings: native + [.define("CWRU_OVPN_NATIVE_DNS_DISABLED", to: "1")]),
         .target(name: "COpenVPNBridge", dependencies: ["COpenVPN3"],
                 cxxSettings: bridgeFlags,

@@ -15,6 +15,18 @@ package struct InstallationGuard {
             let command: StaticString = operation == "uninstall" ? "uninstall" : "setup"
             throw InstallFailure("Disconnect the active VPN session before running \(command).")
         }
+        let marks = try ifPresent {
+            try root.withStateDirectory(create: false) { directory in
+                try ["controller.lock", "session.json"].filter { try AnchoredFileIO.containsEntry(in: directory, name: $0) }
+            }
+        } ?? []
+        if let first = marks.first {
+            func path(_ name: String) -> Message {
+                "\(path: directoryPath(root.stateDirectory) + "/" + name)"
+            }
+            let paths = marks.dropFirst().reduce(path(first)) { "\($0) and \(path($1))" }
+            throw InstallFailure("cwru-ovpn 1.x is still set up on this Mac. Run sudo \"\(path: root.executable.path(percentEncoded: false))\" uninstall with the installed 1.x version, then retry. The profile and config are kept. If 1.x is no longer installed, check the DNS and IPv6 settings of the network service in System Settings, then remove \(paths).")
+        }
         switch await Recovery.run(holding: lock, renewDHCP: false, in: root, system: system, policy: .fixed, clock: clock) {
         case .nothing, .restored: break
         case .recoveryRequired(_, let detail), .unreadable(let detail): throw InstallFailure(detail)

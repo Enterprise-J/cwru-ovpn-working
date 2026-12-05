@@ -329,6 +329,78 @@ struct SetupTests {
         }
     }
 
+    @Test(arguments: [["controller.lock"], ["session.json"], ["controller.lock", "session.json"]])
+    func installedMarks(_ names: [String]) async throws {
+        try await SetupFixture.run { f in
+            let dir = f.root.stateDirectory
+            try Fixtures.makeDirectory(dir)
+            try #require(chmod(directoryPath(dir), 0o700) == 0)
+            let journal = dir.appending(path: StateRoot.journalName)
+            let record = try JSONSerialization.data(withJSONObject: ["session": UUID().uuidString, "owner": f.owner.uid, "resolverDomains": [], "serviceChanges": [], "ipv6Rejects": [], "transportRoutes": []] as [String: Any])
+            try f.write(record, at: journal, mode: 0o600)
+            let contents = Data("kept".utf8)
+            let files = names.map { dir.appending(path: $0, directoryHint: .notDirectory) }
+            for file in files { try Fixtures.write(contents, to: file) }
+            let inodes = try (files + [journal]).map(f.inode)
+            for operation in ["setup", "uninstall"] {
+                try await Self.expectMark(names, operation: operation, in: f)
+                #expect(try (files + [journal]).map(f.inode) == inodes)
+                #expect(try Data(contentsOf: journal) == record)
+                for file in files { #expect(try Data(contentsOf: file) == contents) }
+                #expect(try Set(FileManager.default.contentsOfDirectory(atPath: directoryPath(dir))) == Set(names + [StateRoot.journalName]))
+            }
+        }
+    }
+
+    private static func expectMark(_ names: [String], operation: String, in f: SetupFixture) async throws {
+        let refusal = await #expect(throws: InstallFailure.self) {
+            try await f.holding(operation, jobs: Jobs { Issue.record("Removed jobs before the 1.x guard") })
+        }
+        let paths = names.map { directoryPath(f.root.stateDirectory) + "/" + $0 }.joined(separator: " and ")
+        let installed = f.root.executable.path(percentEncoded: false)
+        #expect(refusal?.message.text == "cwru-ovpn 1.x is still set up on this Mac. Run sudo \"\(installed)\" uninstall with the installed 1.x version, then retry. The profile and config are kept. If 1.x is no longer installed, check the DNS and IPv6 settings of the network service in System Settings, then remove \(paths).")
+        #expect(f.system.log.isEmpty)
+        _ = try LifecycleLock(in: f.root)
+    }
+
+    @Test func markTypesAndLockOrder() async throws {
+        try await SetupFixture.run { f in
+            let dir = f.root.stateDirectory
+            try Fixtures.makeDirectory(dir)
+            try #require(chmod(directoryPath(dir), 0o700) == 0)
+            let link = dir.appending(path: "controller.lock", directoryHint: .notDirectory)
+            try FileManager.default.createSymbolicLink(atPath: link.path(percentEncoded: false), withDestinationPath: "absent")
+            let directory = dir.appending(path: "session.json", directoryHint: .isDirectory)
+            try Fixtures.makeDirectory(directory)
+            let names = ["controller.lock", "session.json"]
+            try await Self.expectMark(names, operation: "setup", in: f)
+            #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path(percentEncoded: false)) == "absent")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directoryPath(directory)).isEmpty)
+            let lock = try LifecycleLock(in: f.root)
+            defer { withExtendedLifetime(lock) {} }
+            let refusal = await #expect(throws: InstallFailure.self) { try await f.holding("uninstall") }
+            #expect(refusal?.message == "Disconnect the active VPN session before running uninstall.")
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func noInstallMark(unrelated: Bool) async throws {
+        try await SetupFixture.run { f in
+            if unrelated {
+                try Fixtures.makeDirectory(f.root.stateDirectory)
+                try #require(chmod(directoryPath(f.root.stateDirectory), 0o700) == 0)
+                for name in ["session-state.lock", "controller.plist"] {
+                    try Fixtures.write(Data(), to: f.root.stateDirectory.appending(path: name))
+                }
+            }
+            for operation in ["setup", "uninstall"] {
+                try await confirmation("Guard proceeded to job removal") { removed in
+                    _ = try await f.holding(operation, jobs: Jobs { removed.confirm() })
+                }
+            }
+        }
+    }
+
     @Test func literalInstallAndRemovalParents() async throws {
         try await SetupFixture.run { f in
             try f.signedBundle()
