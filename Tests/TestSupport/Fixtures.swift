@@ -409,8 +409,8 @@ package enum ChildCheck {
             defer { dlclose(handle) }
             for symbol in symbols {
                 var image = Dl_info()
-                if let address = dlsym(handle, symbol), dladdr(address, &image) != 0, let path = image.dli_fname {
-                    return String(validatingCString: path)
+                if let address = dlsym(handle, symbol), dladdr(address, &image) != 0 {
+                    return String(validatingCString: image.dli_fname)
                 }
             }
         }
