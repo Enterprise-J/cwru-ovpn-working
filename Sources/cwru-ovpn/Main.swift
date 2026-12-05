@@ -122,10 +122,12 @@ import Tunnel
         case .logs(let count): return {
             var failure: (any Error)?
             func emit(_ line: String) {
+                guard failure == nil else { return }
                 do { try Self.write(line, to: STDOUT_FILENO) }
                 catch { failure = error }
             }
-            try diagnostics().logs(tail: count, output: { emit($0.text) }, stored: emit)
+            do { try diagnostics().logs(tail: count, output: { emit($0.text) }, stored: emit) }
+            catch { throw failure ?? error }
             if let failure { throw failure }
             return 0
         }

@@ -74,7 +74,7 @@ import SystemAccess
                 } else { self.receive(frame.message) }
             }
         } onClose: {
-            MainActor.assumeIsolated { self.end() }
+            MainActor.assumeIsolated { self.receive(.terminal(nil)) }
         }
     }
 
@@ -92,17 +92,13 @@ import SystemAccess
             }
             closeSignIn = open(url, ephemeral, generation, send)
         case .alert(let alert): present(alert)
-        case .terminal(let alert): end(alert)
+        case .terminal(let alert):
+            ended = true
+            closeAuthentication()
+            menu = nil
+            if let alert { present(alert) }
+            exitIfFinished()
         }
-    }
-
-    private func end(_ final: Alert? = nil) {
-        guard !ended else { return }
-        ended = true
-        closeAuthentication()
-        menu = nil
-        if let final { present(final) }
-        exitIfFinished()
     }
 
     private func present(_ alert: Alert) {

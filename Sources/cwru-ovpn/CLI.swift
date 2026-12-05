@@ -132,18 +132,23 @@ extension CLI {
     static func configuration(path: String?, for owner: Account, in root: StateRoot) throws -> (url: URL?, value: AppConfig) {
         let installed = root.userState(of: owner).appending(path: StateRoot.configName, directoryHint: .notDirectory)
         let url = path.map { URL(filePath: Invoker.expand($0, home: root.home(of: owner)), directoryHint: .notDirectory) } ?? installed
+        func readConfig(_ read: () throws -> Data) throws -> Data {
+            do { return try read() }
+            catch let error as SystemFailure where error.code == EFBIG { throw AppConfig.fileTooLarge }
+        }
         let data: Data
         do {
             if url.path(percentEncoded: false).utf8.elementsEqual(installed.path(percentEncoded: false).utf8) {
-                data = try root.withUserState(of: owner, create: false) {
-                    try SecureFile.readRegularFile(in: $0, name: StateRoot.configName, owner: FileOwner(uid: owner.uid, gid: owner.gid),
-                                                   mode: 0o600, maximumBytes: AppConfig.maximumFileBytes)
+                data = try root.withUserState(of: owner, create: false) { directory in
+                    try readConfig {
+                        try SecureFile.readRegularFile(in: directory, name: StateRoot.configName, owner: FileOwner(uid: owner.uid, gid: owner.gid),
+                                                       mode: 0o600, maximumBytes: AppConfig.maximumFileBytes)
+                    }
                 }
             } else {
-                data = try SecureFile.readRegularFile(at: url, maximumBytes: AppConfig.maximumFileBytes)
+                data = try readConfig { try SecureFile.readRegularFile(at: url, maximumBytes: AppConfig.maximumFileBytes) }
             }
         } catch let error as SystemFailure where error.code == ENOENT && path == nil { return (nil, .defaults) }
-        catch let error as SystemFailure where error.code == EFBIG { throw AppConfig.fileTooLarge }
         return (url, try AppConfig(data: data))
     }
 }

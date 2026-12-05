@@ -99,7 +99,7 @@ struct Diagnostics {
     func doctor(privileged: Bool) -> [Message] {
         let read = StatusStore.read(for: owner, in: root)
         let live = describe {
-            let interfaces = try system.interfaces().map(\.name).filter { $0.hasPrefix("utun") }.sorted()
+            let interfaces = try system.interfaces().map(\.name).filter { $0.utf8.starts(with: "utun".utf8) }.sorted()
             var list: Message?
             for name in interfaces { list = list.map { "\($0), \(interface: name)" } ?? "\(interface: name)" }
             return list ?? "none"

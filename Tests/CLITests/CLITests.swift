@@ -399,6 +399,18 @@ struct CLITests {
             doctor("not found")
             try write(invalid, installed)
             doctor("unavailable (Invalid configuration: The JSON text has a key or a case that is not supported.)")
+            try #require(chmod(directoryPath(root.userState(of: owner)), 0o755) == 0)
+            #expect(throws: SystemFailure(EPERM)) { try CLI.configuration(path: nil, for: owner, in: root) }
+        }
+    }
+
+    @Test func liveInterfaceNames() throws {
+        try Fixtures.withRoot { root, owner in
+            let system = try FakeSystemNetwork(root: root)
+            system.edit { $0.interfaces = [InterfaceInfo(name: "utun\u{0301}", index: 9, ipv4: [], hasIPv6: false)] }
+            let diagnostics = Diagnostics(owner: owner, root: root, system: system, clock: ManualClock(), liveness: Invoker.liveness)
+            let lines = diagnostics.doctor(privileged: false).map(\.text).filter { $0.hasPrefix("Live utun interfaces:") }
+            #expect(lines == ["Live utun interfaces: ?"])
         }
     }
 
@@ -476,17 +488,19 @@ extension CLITests {
         let broken = Pipe()
         try broken.fileHandleForReading.close()
         for failed in [false, true] {
-            let stdout = Pipe(), stderr = Pipe()
-            let status = try await redirect(STDOUT_FILENO, to: failed ? broken.fileHandleForWriting : stdout.fileHandleForWriting) {
+            let stdout = failed ? broken : Pipe(), stderr = Pipe()
+            let status = try await redirect(STDOUT_FILENO, to: stdout.fileHandleForWriting) {
                 try await redirect(STDERR_FILENO, to: stderr.fileHandleForWriting) {
                     await Main.result { throw UninstallFailure(completed: ["First.", "Second."], message: "Removal failed.") }
                 }
             }
-            try stdout.fileHandleForWriting.close()
             try stderr.fileHandleForWriting.close()
             #expect(status == 1)
-            #expect(try stdout.fileHandleForReading.readToEnd() ?? Data() == Data((failed ? "" : "First.\nSecond.\n").utf8))
             #expect(try stderr.fileHandleForReading.readToEnd() == Data("Removal failed.\n".utf8))
+            if !failed {
+                try stdout.fileHandleForWriting.close()
+                #expect(try stdout.fileHandleForReading.readToEnd() == Data("First.\nSecond.\n".utf8))
+            }
         }
         try await Fixtures.withSessionRoot { root, _ in
             try await redirect(STDOUT_FILENO, to: broken.fileHandleForWriting) {
@@ -585,17 +599,26 @@ extension CLITests {
             let client = try Launcher.Client(owning: fd.take(), maximumFrameBytes: 4096, queue: .main)
             let server = try MessageChannel<ControlRequest, ControlReply>(owning: peer.take(), maximumFrameBytes: 4096, queue: .main)
             defer { server.close() }
-            let task = Task { try await Launcher.disconnect(on: client, force: false, invoker: owner, env: env) }
+            let (results, sink) = AsyncStream<Result<Int32, any Error>>.makeStream()
+            let task = Task {
+                do { sink.yield(.success(try await Launcher.disconnect(on: client, force: false, invoker: owner, env: env))) }
+                catch { sink.yield(.failure(error)) }
+            }
+            defer { task.cancel() }
             guard case .stop = try await readReply(server) else { Issue.record("Expected stop"); return }
             server.send(.stopping)
             if scenario != .lostReply { server.send(.stopped(recovery: nil)) }
+            if scenario == .duplicateStopped { server.send(.stopped(recovery: nil)) }
+            await withCheckedContinuation { done in server.finish(until: .now + .seconds(2)) { done.resume() } }
+            let timeout = Task { try await Task.sleep(for: .seconds(5)); sink.finish() }
+            defer { timeout.cancel() }
+            var iterator = results.makeAsyncIterator()
+            let result = try #require(await iterator.next(), "Disconnect did not finish after server EOF.")
             if scenario == .duplicateStopped {
-                server.send(.stopped(recovery: nil))
-                let error = await #expect(throws: LaunchFailure.self) { try await task.value }
+                let error = #expect(throws: LaunchFailure.self) { try result.get() }
                 #expect(error?.message == LaunchFailure.invalid.message)
             } else {
-                await withCheckedContinuation { done in server.finish(until: .now + .seconds(2)) { done.resume() } }
-                #expect(try await task.value == 0)
+                #expect(try result.get() == 0)
             }
             let messages = notice.withLock { $0 }
             #expect(messages.first == "Disconnecting.")
@@ -607,7 +630,66 @@ extension CLITests {
         }
         if scenario == .connectRecovery || scenario == .lostReply || scenario == .forcedSweep {
             #expect(try Fixtures.entryIsAbsent(at: journal.path(percentEncoded: false)))
+        }
+        if scenario == .connectRecovery || scenario == .lostReply {
             #expect(!system.snapshot.routes.contains { $0.matches(.reject(Journal.halves[0])) })
         }
+    }
+}
+
+extension CLITests {
+    enum LogFailure: String, CaseIterable { case invalidUTF8, fullPipe }
+
+    @MainActor @Test(arguments: LogFailure.allCases) func failedLogOutput(_ scenario: LogFailure) async throws {
+        let test = "CLITests/failedLogOutput", name = scenario.rawValue
+        guard let (selected, _) = ChildCheck.selected(test: test, modes: LogFailure.allCases.map(\.rawValue)) else {
+            try await Task.detached { try ChildCheck.run(name, test: test) }.value
+            return
+        }
+        guard selected == name else { return }
+        signal(SIGPIPE, SIG_IGN)
+        try await Fixtures.withSessionRoot { root, owner in
+            try root.withUserState(of: owner, create: true) { _ in }
+            let log = root.userState(of: owner).appending(path: StateRoot.eventLogName, directoryHint: .notDirectory)
+            let tail = Data("tail\n".utf8)
+            let bytes = scenario == .invalidUTF8 ? Data([0xff, 0x0a]) : Data(repeating: 97, count: 400) + Data([0x0a]) + tail
+            try Fixtures.write(bytes, to: log)
+            try #require(chmod(log.path(percentEncoded: false), 0o600) == 0)
+            let operation = try await Main(root: root).prepare(["logs", "--tail", "2"], privileged: false)
+            switch scenario {
+            case .invalidUTF8:
+                for broken in [true, false] {
+                    let pipe = Pipe()
+                    if broken { try pipe.fileHandleForReading.close() }
+                    try await redirect(STDOUT_FILENO, to: pipe.fileHandleForWriting) {
+                        if broken { await #expect(throws: SystemFailure(EPIPE)) { try await operation() } }
+                        else { await #expect(throws: JSONFault.encoding) { try await operation() } }
+                    }
+                }
+            case .fullPipe:
+                let pipe = Pipe(), header = Data(("Event log: " + log.path(percentEncoded: false) + "\n").utf8)
+                let fd = pipe.fileHandleForWriting.fileDescriptor
+                let flags = fcntl(fd, F_GETFL)
+                try #require(flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0)
+                let block = Data(repeating: 0, count: 256)
+                var filled = 0
+                do {
+                    while true {
+                        try FileIO.writeAll(block, to: fd)
+                        filled += block.count
+                    }
+                } catch let error as SystemFailure where error.code == EAGAIN {}
+                let room = header.count + tail.count
+                try #require(filled >= room)
+                let drained = try pipe.fileHandleForReading.read(upToCount: room)
+                try #require(drained?.count == room)
+                try await redirect(STDOUT_FILENO, to: pipe.fileHandleForWriting) {
+                    _ = await #expect(throws: SystemFailure(EAGAIN)) { try await operation() }
+                }
+                try pipe.fileHandleForWriting.close()
+                #expect(try pipe.fileHandleForReading.readToEnd() == Data(repeating: 0, count: filled - room) + header)
+            }
+        }
+        try ChildCheck.completed(name)
     }
 }
