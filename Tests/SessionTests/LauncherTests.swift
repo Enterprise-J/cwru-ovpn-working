@@ -1285,15 +1285,19 @@ extension LauncherTests {
         }
     }
 
-    @Test func throwingFixtureSendClosesEndpoints() throws {
-        var descriptors = [Int32]()
-        #expect(throws: SystemFailure(EBADF)) {
-            let (fd, peer) = try OwnedSocket.pair(), (right, witness) = try OwnedSocket.pair()
-            descriptors = [fd.descriptor, peer.descriptor, right.descriptor, witness.descriptor]
-            defer { withExtendedLifetime((fd, peer, right, witness)) {} }
-            try Fixtures.sendPacket(packet(ControlReply.stopping), to: peer.descriptor, rights: [-1])
+    @Test func throwingFixtureSendClosesEndpoints() async throws {
+        let probes = try (0..<4).map { _ in try OwnedSocket.pair() }
+        defer { withExtendedLifetime(probes) {} }
+        try #require(throws: SystemFailure(EBADF)) {
+            let (fd, peer) = try OwnedSocket.pair(), (right, other) = try OwnedSocket.pair()
+            defer { withExtendedLifetime((fd, peer, right, other)) {} }
+            for (sender, (marker, _)) in zip([peer, fd, other, right], probes) {
+                try Fixtures.sendPacket(Data([0]), to: sender.descriptor, rights: [marker.descriptor])
+                close(marker.take())
+            }
+            try Fixtures.sendPacket(packet(ControlReply.stopping), to: peer.descriptor, rights: [right.descriptor, -1])
         }
-        for fd in descriptors { #expect(fcntl(fd, F_GETFD) == -1 && errno == EBADF) }
+        for (_, witness) in probes { try await Fixtures.awaitSocketClose(witness.descriptor) }
     }
 
     @Test func watcherOpenErrors() async throws {
