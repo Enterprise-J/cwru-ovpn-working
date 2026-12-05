@@ -365,9 +365,15 @@ extension MessageChannelTests {
         func closedPeer(_ frames: [Int], right: Int32? = nil) throws -> Channel {
             let (fd, peer) = try Fixtures.socketPair()
             do {
-                defer { close(peer) }
-                for value in frames { try Fixtures.sendPacket(packet(value), to: peer, rights: right.map { [$0] } ?? []) }
-            } catch { close(fd); throw error }
+                try FileIO.withCleanup {
+                    for value in frames {
+                        try Fixtures.sendPacket(packet(value), to: peer, rights: right.map { [$0] } ?? [])
+                    }
+                } cleanup: { try FileIO.checked(close(peer)) }
+            } catch {
+                close(fd)
+                throw error
+            }
             return try Channel(owning: fd, maximumFrameBytes: 64, queue: queue)
         }
         let (reader, writer) = try pipePair()
