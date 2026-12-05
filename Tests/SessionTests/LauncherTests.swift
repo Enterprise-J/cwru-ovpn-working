@@ -1161,12 +1161,29 @@ extension LauncherTests {
             return value
         }
         func handler(_ action: sigaction) -> UInt { unsafeBitCast(action.__sigaction_u.__sa_handler, to: UInt.self) }
-        func equal(_ lhs: sigaction, _ rhs: sigaction) -> Bool {
-            handler(lhs) == handler(rhs) && lhs.sa_mask == rhs.sa_mask && lhs.sa_flags == rhs.sa_flags
+        func fields(_ action: sigaction) -> (handler: UInt, mask: sigset_t, flags: Int32) {
+            (handler(action), action.sa_mask, action.sa_flags)
         }
         let numbers = [SIGUSR1, SIGUSR2], prior = try numbers.map(action), events = Inbox<Int32>()
         var transcript = [Int32](), atReadiness = [UInt](), ignored = sigaction()
         ignored.__sigaction_u.__sa_handler = SIG_IGN
+        defer {
+            for (number, var original) in zip(numbers, prior) { #expect(sigaction(number, &original, nil) == 0) }
+        }
+        let empty: @convention(c) (Int32) -> Void = { @Sendable _ in }
+        for (number, other) in zip(numbers, numbers.reversed()) {
+            var own = sigaction()
+            own.__sigaction_u.__sa_handler = empty
+            sigemptyset(&own.sa_mask)
+            sigaddset(&own.sa_mask, other)
+            own.sa_flags = SA_NODEFER
+            try #require(sigaction(number, &own, nil) == 0)
+        }
+        let references = try numbers.map(action)
+        for (var reference, other) in zip(references, numbers.reversed()) {
+            try #require(reference.__sigaction_u.__sa_handler != nil && handler(reference) != handler(ignored))
+            try #require(sigismember(&reference.sa_mask, other) == 1 && reference.sa_flags & SA_NODEFER != 0)
+        }
         do {
             let token = SystemSignals().observe(numbers, ready: {
                 do { atReadiness = try numbers.map { handler(try action($0)) } }
@@ -1175,8 +1192,11 @@ extension LauncherTests {
                 events.put(0)
             }, deliver: { number in transcript.append(number); events.put(number) })
             defer { withExtendedLifetime(token) {} }
-            for (number, original) in zip(numbers, prior) { try #require(equal(try action(number), original)) }
-            try #require(transcript.isEmpty)
+            for (number, reference) in zip(numbers, references) {
+                let observed = fields(try action(number))
+                #expect(observed == fields(reference))
+            }
+            #expect(transcript.isEmpty)
             try #require(try await events.next() == 0)
             try #require(atReadiness == numbers.map { _ in handler(ignored) })
             for number in numbers {
@@ -1184,7 +1204,10 @@ extension LauncherTests {
                 try #require(try await events.next() == number)
             }
         }
-        for (number, original) in zip(numbers, prior) { #expect(equal(try action(number), original)) }
+        for (number, reference) in zip(numbers, references) {
+            let restored = fields(try action(number))
+            #expect(restored == fields(reference))
+        }
         #expect(transcript == [0, SIGUSR1, SIGUSR2])
     }
 
