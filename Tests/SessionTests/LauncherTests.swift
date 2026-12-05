@@ -559,7 +559,9 @@ extension LauncherTests {
             let overflow = try client()
             #expect(try await readFrame(overflow) == nil)
             if crossing {
-                try socketOption(fd, SO_RCVBUF, 1)
+                var sendLowWater: Int32 = 0, length = socklen_t(MemoryLayout<Int32>.size)
+                try #require(getsockopt(fd, SOL_SOCKET, SO_SNDLOWAT, &sendLowWater, &length) == 0)
+                try socketOption(fd, SO_RCVBUF, sendLowWater)
                 try requireEmptySendBufferForWritability(fd)
                 let deadline = try await MainActor.run {
                     let deadline = ContinuousClock.now + .seconds(2)
@@ -571,7 +573,6 @@ extension LauncherTests {
                 }
                 let events = try await pollEvents(fd, Int16(POLLOUT), until: deadline)
                 try #require(events & Int16(POLLOUT | POLLHUP) != 0 && events & Int16(POLLNVAL) == 0)
-                try socketOption(fd, SO_RCVBUF, 8192)
                 try #require(try await readReply(watchdog) == .armed)
                 _ = try await pollEvents(fd, Int16(POLLIN), until: deadline)
             } else {
