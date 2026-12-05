@@ -69,16 +69,22 @@ package struct ScriptedNetwork: NetworkControlling {
     }
 
     package static var suspended: Self {
-        actor PendingCalls {
-            private var calls: [any Sendable] = []
-            func wait<T: Sendable>() async -> T {
-                await withCheckedContinuation { calls.append($0) }
-            }
+        @Sendable func wait() async {
+            let (events, producer) = AsyncStream<Void>.makeStream()
+            defer { withExtendedLifetime(producer) {} }
+            var iterator = events.makeAsyncIterator()
+            _ = await iterator.next()
         }
-        let pending = PendingCalls()
-        return Self(open: { _, _, _ in await pending.wait() }, changes: { await pending.wait() }, install: { _ in await pending.wait() },
-                    protect: { _ in await pending.wait() }, apply: { _, _, _ in await pending.wait() }, withdraw: { await pending.wait() },
-                    restore: { _ in await pending.wait() }, retire: { _ in await pending.wait() }, probe: { _ in await pending.wait() })
+        @Sendable func cancelled<T>() async throws -> T {
+            await wait()
+            throw CancellationError()
+        }
+        return Self(open: { _, _, _ in try await cancelled() },
+                    changes: { await wait(); return AsyncStream { $0.finish() } },
+                    install: { _ in try await cancelled() }, protect: { _ in await wait(); return .cancelled },
+                    apply: { _, _, _ in await wait(); return .cancelled }, withdraw: { await wait(); return nil },
+                    restore: { _ in await wait(); return nil }, retire: { _ in try await cancelled() },
+                    probe: { _ in await wait(); return nil })
     }
 
     package func open(session: UUID, owner: uid_t, mode: AppTunnelMode) async throws -> PhysicalNetwork { try await onOpen(session, owner, mode) }

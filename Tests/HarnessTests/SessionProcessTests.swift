@@ -16,34 +16,36 @@ private struct RunResult {
 private final class Child: @unchecked Sendable {
     let process = Process()
     private let pipe = Pipe()
-    private let ended: AsyncStream<Void>
+    private let ended = AsyncThrowingStream<Termination, any Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
 
     init(_ executable: URL, _ args: [String], stdout: Pipe? = nil) throws {
-        let (events, sink) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        ended = events
         process.executableURL = executable
         process.arguments = args
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = stdout ?? pipe
         process.standardError = pipe
-        process.terminationHandler = { _ in sink.yield(()); sink.finish() }
+        process.terminationHandler = { [sink = ended.continuation] child in
+            sink.yield(Termination(child))
+            sink.finish()
+        }
         try process.run()
     }
 
     func result() async throws -> RunResult {
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { [ended] in var iterator = ended.makeAsyncIterator(); _ = await iterator.next() }
-            group.addTask {
-                try await Task.sleep(for: .seconds(50))
-                throw SystemFailure(ETIMEDOUT)
-            }
-            defer { group.cancelAll() }
-            do { try await group.next() } catch {
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                throw error
-            }
+        let timeout = Task { [sink = ended.continuation] in
+            do { try await Task.sleep(for: .seconds(50)) } catch { return }
+            sink.finish(throwing: SystemFailure(ETIMEDOUT))
         }
-        return RunResult(termination: Termination(process), bytes: try pipe.fileHandleForReading.readToEnd() ?? Data())
+        defer { timeout.cancel() }
+        var iterator = ended.stream.makeAsyncIterator()
+        do {
+            guard let termination = try await iterator.next() else { throw CancellationError() }
+            return RunResult(termination: termination, bytes: try pipe.fileHandleForReading.readToEnd() ?? Data())
+        } catch {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            process.waitUntilExit()
+            throw error
+        }
     }
 }
 
@@ -158,6 +160,17 @@ private struct Harness: Sendable {
 }
 
 @Suite(.serialized) struct SessionProcessTests {
+    @Test func cancelledChildResult() async throws {
+        let child = try Child(URL(filePath: "/bin/sh"), ["-c", "exec 1>&- 2>&-; kill -STOP $$"])
+        defer {
+            if child.process.isRunning { kill(child.process.processIdentifier, SIGKILL); child.process.waitUntilExit() }
+        }
+        let result = Task { try await child.result() }
+        result.cancel()
+        await #expect(throws: CancellationError.self) { try await result.value }
+        #expect(!child.process.isRunning)
+    }
+
     @Test func operationBoundaries() async throws {
         for first in [AppTunnelMode.split, .full] {
             let second = first.opposite
@@ -302,28 +315,34 @@ private struct Harness: Sendable {
     @Test func hostileControlClients() async throws {
         try await Harness.fixture { h in
             try await h.connected(["--scenario", "two-requests"])
-            let oversized = try LocalSocket.connect(name: StateRoot.controlSocketName, in: h.root)
-            defer { close(oversized) }
-            try FileIO.writeAll(Data([0,0,16,1]), to: oversized)
-            try await Fixtures.awaitSocketClose(oversized)
+            func connect() throws -> OwnedSocket {
+                try OwnedSocket(LocalSocket.connect(name: StateRoot.controlSocketName, in: h.root))
+            }
+            func replies(_ endpoint: OwnedSocket) throws -> MessageChannel<ControlReply, ControlRequest> {
+                try MessageChannel(owning: endpoint.take(), maximumFrameBytes: 4096, queue: .main)
+            }
+            let oversized = try connect()
+            try FileIO.writeAll(Data([0,0,16,1]), to: oversized.descriptor)
+            try #require(try await readReply(replies(oversized)) == nil)
             let request = try packet(ControlRequest.connect(mode: .full, configPath: nil))
-            let two = try LocalSocket.connect(name: StateRoot.controlSocketName, in: h.root)
-            defer { close(two) }
-            try FileIO.writeAll(request, to: two)
+            let two = try connect()
+            try FileIO.writeAll(request, to: two.descriptor)
             try await Fixtures.waitForFile(h.base.appending(path: "mode-request"))
-            try FileIO.writeAll(packet(ControlRequest.stop), to: two)
-            try await Fixtures.awaitSocketClose(two)
+            try FileIO.writeAll(packet(ControlRequest.stop), to: two.descriptor)
+            try #require(try await readReply(replies(two)) == nil)
             try Fixtures.write(Data(), to: h.base.appending(path: "complete-mode"))
             try await Fixtures.waitForChange(in: h.root.userState(of: h.owner)) {
                 if case .loaded(let p) = StatusStore.read(for: h.owner, in: h.root) { return p.mode == .full && p.phase == .connected }
                 return false
             }
-            let silent = try LocalSocket.connect(name: StateRoot.controlSocketName, in: h.root)
-            defer { close(silent) }
-            try FileIO.writeAll(request, to: silent)
+            let silent = try connect()
+            try FileIO.writeAll(request, to: silent.descriptor)
             let other = try await h.run("connect", ["--mode", "full"])
-            #expect(other.termination == .exit(0) && other.output.contains("Already connected"))
-            try await Fixtures.awaitSocketClose(silent)
+            try #require(other.termination == .exit(0) && other.output.contains("Already connected"))
+            try await Fixtures.awaitSocketClose(silent.descriptor)
+            let buffered = try replies(silent)
+            try #require(try await readReply(buffered) == .alreadyConnected(.full))
+            try #require(try await readReply(buffered) == nil)
             try await h.stop()
         }
     }

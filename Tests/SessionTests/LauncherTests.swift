@@ -33,6 +33,19 @@ private final class Inbox<Value: Sendable>: Sendable {
     }
 }
 
+private func signalAction(_ number: Int32) throws -> sigaction {
+    var value = sigaction()
+    guard sigaction(number, nil, &value) == 0 else { throw SystemFailure() }
+    return value
+}
+private func signalHandler(_ action: sigaction) -> UInt { unsafeBitCast(action.__sigaction_u.__sa_handler, to: UInt.self) }
+
+@MainActor private func finish(_ server: ControlServer) async throws {
+    let done = Inbox<Void>()
+    server.finish(until: .now + .seconds(2)) { done.put(()) }
+    try await done.next()
+}
+
 private func flush<I, O>(_ channel: MessageChannel<I, O>) async {
     await withCheckedContinuation { done in channel.finish(until: .now + .seconds(2)) { done.resume() } }
 }
@@ -531,11 +544,16 @@ extension LauncherTests {
             let second = try client()
             second.send(.watchdogHello(session: session))
             #expect(try await readReply(second) == nil)
-            var silent = [MessageChannel<ControlReply, ControlRequest>]()
-            defer { for ch in silent { ch.close() } }
-            for _ in 0..<63 { silent.append(try client()) }
+            let silent = try (0..<63).map { _ in
+                try OwnedSocket(LocalSocket.connect(name: StateRoot.controlSocketName, in: root))
+            }
+            defer { withExtendedLifetime(silent) {} }
             let overflow = try client()
-            #expect(try await readReply(overflow) == nil)
+            try #require(try await readReply(overflow) == nil)
+            var slots = silent.map { pollfd(fd: $0.descriptor, events: Int16(POLLOUT), revents: 0) }
+            let count = nfds_t(slots.count)
+            let ready = poll(&slots, count, 0)
+            try #require(ready == count && slots.allSatisfy { $0.revents == Int16(POLLOUT) })
             await server.retireWatchdog()
             try #require(try await readReply(watchdog) == .retired)
             try await MainActor.run {
@@ -545,9 +563,7 @@ extension LauncherTests {
                 if crossing { try Fixtures.sendPacket(packet(ControlRequest.stop), to: fd) }
             }
             if crossing { try #require(try await readReply(watchdog) == nil) }
-            await withCheckedContinuation { done in
-                Task { @MainActor in server.finish(until: .now + .seconds(2)) { done.resume() } }
-            }
+            try await finish(server)
             if !crossing { try #require(try await readReply(watchdog) == nil) }
             try requireOnlyArmed()
             try LocalSocket.unlink(name: StateRoot.controlSocketName, in: root)
@@ -878,19 +894,16 @@ extension LauncherTests {
                 let peer = try await peers.next(), hello = try #require(try await readReply(peer))
                 guard case .watchdogHello(let id) = hello, id == session else { Issue.record("Missing watchdog hello"); return }
                 try await clock.armed(for: 10)
-                var action = sigaction()
-                try #require(sigaction(SIGTERM, nil, &action) == 0)
-                try #require(action.__sigaction_u.__sa_handler == nil)
+                try #require(try signalAction(SIGTERM).__sigaction_u.__sa_handler == nil)
                 #expect(system.log.isEmpty)
                 clock.manual.advance(by: .seconds(10))
                 #expect(try await readReply(peer) == nil)
             }
             if variant == "changed" || variant == "matching" {
                 try await clock.armed(for: 1)
-                var action = sigaction(), ignored = sigaction()
+                var ignored = sigaction()
                 ignored.__sigaction_u.__sa_handler = SIG_IGN
-                try #require(sigaction(SIGTERM, nil, &action) == 0)
-                try #require(unsafeBitCast(action.__sigaction_u.__sa_handler, to: UInt.self) == unsafeBitCast(ignored.__sigaction_u.__sa_handler, to: UInt.self))
+                try #require(try signalHandler(signalAction(SIGTERM)) == signalHandler(ignored))
                 #expect(system.log.isEmpty)
                 if variant == "changed" {
                     try journal("journal", session: UUID(), owner: owner.uid, in: root, holding: lock!)
@@ -956,9 +969,7 @@ extension LauncherTests {
             #expect(try await readReply(stop) == .stopped(recovery: nil))
             await server.reply(.stopping, to: stopping, close: false)
             #expect(try await readReply(stop) == .stopping)
-            await withCheckedContinuation { done in
-                Task { @MainActor in server.finish(until: .now + .seconds(2)) { done.resume() } }
-            }
+            try await finish(server)
             #expect(try await readReply(stop) == nil)
         }
     }
@@ -1135,16 +1146,10 @@ extension LauncherTests {
 
 extension LauncherTests {
     @Test func systemSignals() async throws {
-        func action(_ number: Int32) throws -> sigaction {
-            var value = sigaction()
-            guard sigaction(number, nil, &value) == 0 else { throw SystemFailure() }
-            return value
-        }
-        func handler(_ action: sigaction) -> UInt { unsafeBitCast(action.__sigaction_u.__sa_handler, to: UInt.self) }
         func fields(_ action: sigaction) -> (handler: UInt, mask: sigset_t, flags: Int32) {
-            (handler(action), action.sa_mask, action.sa_flags)
+            (signalHandler(action), action.sa_mask, action.sa_flags)
         }
-        let numbers = [SIGUSR1, SIGUSR2], prior = try numbers.map(action), events = Inbox<Int32>()
+        let numbers = [SIGUSR1, SIGUSR2], prior = try numbers.map(signalAction), events = Inbox<Int32>()
         var transcript = [Int32](), atReadiness = [UInt](), ignored = sigaction()
         ignored.__sigaction_u.__sa_handler = SIG_IGN
         defer {
@@ -1159,33 +1164,33 @@ extension LauncherTests {
             own.sa_flags = SA_NODEFER
             try #require(sigaction(number, &own, nil) == 0)
         }
-        let references = try numbers.map(action)
+        let references = try numbers.map(signalAction)
         for (var reference, other) in zip(references, numbers.reversed()) {
-            try #require(reference.__sigaction_u.__sa_handler != nil && handler(reference) != handler(ignored))
+            try #require(reference.__sigaction_u.__sa_handler != nil && signalHandler(reference) != signalHandler(ignored))
             try #require(sigismember(&reference.sa_mask, other) == 1 && reference.sa_flags & SA_NODEFER != 0)
         }
         do {
             let token = SystemSignals().observe(numbers, ready: {
-                do { atReadiness = try numbers.map { handler(try action($0)) } }
+                do { atReadiness = try numbers.map { signalHandler(try signalAction($0)) } }
                 catch { Issue.record(error) }
                 transcript.append(0)
                 events.put(0)
             }, deliver: { number in transcript.append(number); events.put(number) })
             defer { withExtendedLifetime(token) {} }
             for (number, reference) in zip(numbers, references) {
-                let observed = fields(try action(number))
+                let observed = fields(try signalAction(number))
                 #expect(observed == fields(reference))
             }
             #expect(transcript.isEmpty)
             try #require(try await events.next() == 0)
-            try #require(atReadiness == numbers.map { _ in handler(ignored) })
+            try #require(atReadiness == numbers.map { _ in signalHandler(ignored) })
             for number in numbers {
                 try #require(kill(getpid(), number) == 0)
                 try #require(try await events.next() == number)
             }
         }
         for (number, reference) in zip(numbers, references) {
-            let restored = fields(try action(number))
+            let restored = fields(try signalAction(number))
             #expect(restored == fields(reference))
         }
         #expect(transcript == [0, SIGUSR1, SIGUSR2])
@@ -1193,26 +1198,30 @@ extension LauncherTests {
 
     @Test func submissionUsesHandoffDeadline() async throws {
         try await Fixtures.withSessionRoot { root, owner in
-            let f = try LaunchFixture(root, owner), submissions = Locked([([String], ContinuousClock.Instant)]())
+            let f = try LaunchFixture(root, owner), ended = Inbox<Int32>()
+            let submissions = Locked([(arguments: [String], deadline: ContinuousClock.Instant, submittedAt: ContinuousClock.Instant)]())
             let jobs = ScriptedJobs { call, _, deadline in
                 switch call {
                 case .submit(.controller, let args):
-                    submissions.withLock { $0.append((args, deadline)) }
+                    submissions.withLock { $0.append((args, deadline, f.clock.now)) }
                     throw SystemFailure(EIO)
                 case .removeAll: break
                 default: throw SystemFailure(EINVAL)
                 }
             }
-            let connect = Task {
-                await Launcher.connect(intent(owner.uid), explicitConfigPath: nil, invoker: owner, foreground: false, environment: f.environment(jobs: jobs))
+            Task {
+                ended.put(await Launcher.connect(intent(owner.uid), explicitConfigPath: nil, invoker: owner, foreground: false, environment: f.environment(jobs: jobs)))
             }
             let source = try await f.observations.next(), deadline = try await f.clock.sleeps.next()
             f.clock.manual.advance(by: .seconds(10))
             await source.ready()
-            #expect(await connect.value == 1)
+            #expect(try await ended.next() == 1)
             let calls = submissions.withLock { $0 }
             try #require(calls.count == 1)
-            #expect(calls[0].0 == [f.exe, "controller"] && calls[0].1 == deadline && deadline == f.clock.now + .seconds(20))
+            let call = calls[0]
+            #expect(call.arguments == [f.exe, "controller"])
+            #expect(call.deadline == deadline)
+            #expect(call.submittedAt.duration(to: call.deadline) == .seconds(20))
         }
     }
 
@@ -1255,6 +1264,26 @@ extension LauncherTests {
             try checkFailure()
             if !readyAtExpiry { await source.ready(); try checkFailure() }
         }
+    }
+
+    @Test(arguments: [false, true]) func suspendedNetworkCancellation(enforce: Bool) async throws {
+        let network = ScriptedNetwork.suspended, started = Inbox<Void>(), completed = Inbox<Bool>()
+        let operation = Task {
+            started.put(())
+            let cancelled: Bool
+            if enforce {
+                cancelled = await network.enforce(.split, tunnel: Fixtures.tunnel, signInPending: false) == .cancelled
+            } else {
+                do {
+                    _ = try await network.open(session: UUID(), owner: getuid(), mode: .split)
+                    cancelled = false
+                } catch { cancelled = error is CancellationError }
+            }
+            completed.put(cancelled && Task.isCancelled)
+        }
+        try await started.next()
+        operation.cancel()
+        #expect(try await completed.next())
     }
 
     @Test(arguments: [SIGINT, SIGTERM], [false, true]) func controllerStart(stop: Int32, hangup: Bool) async throws {

@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MachO
+import MachO.dyld.utils
 import Model
 import Networking
 import SystemAccess
@@ -248,20 +249,28 @@ extension Fixtures {
     package static func awaitSocketClose(_ fd: Int32) async throws {
         try await Task.detached {
             let deadline = ContinuousClock.now + .seconds(10)
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            while ContinuousClock.now < deadline {
-                let left = ContinuousClock.now.duration(to: deadline).components
-                let ms = Int32(max(0, left.seconds * 1000 + left.attoseconds / 1_000_000_000_000_000))
-                let ready = poll(&item, 1, ms)
-                if ready == 0 { break }
-                if ready < 0 {
-                    if errno == EINTR { continue }
-                    throw SystemFailure()
-                }
-                let length = read(fd, &buffer, buffer.count)
-                if length == 0 || (length < 0 && errno == ECONNRESET) { return }
-                if length < 0 && errno != EINTR && errno != EAGAIN { throw SystemFailure() }
+            let queue = kqueue()
+            guard queue >= 0 else { throw SystemFailure() }
+            defer { close(queue) }
+            var change = kevent64_s()
+            change.ident = UInt64(fd)
+            change.filter = Int16(EVFILT_READ)
+            change.flags = UInt16(EV_ADD | EV_CLEAR)
+            while kevent64(queue, &change, 1, nil, 0, 0, nil) < 0 {
+                if errno != EINTR { throw SystemFailure() }
+                guard ContinuousClock.now < deadline else { throw SystemFailure(ETIMEDOUT) }
+            }
+            var event = kevent64_s()
+            while true {
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                guard remaining > .zero else { throw SystemFailure(ETIMEDOUT) }
+                let parts = remaining.components
+                var timeout = timespec(tv_sec: Int(parts.seconds), tv_nsec: Int(parts.attoseconds / 1_000_000_000))
+                let count = kevent64(queue, nil, 0, &event, 1, 0, &timeout)
+                if count == 0 { break }
+                if count < 0 {
+                    if errno != EINTR { throw SystemFailure() }
+                } else if event.flags & UInt16(EV_EOF) != 0 { return }
             }
             throw SystemFailure(ETIMEDOUT)
         }.value
@@ -378,6 +387,64 @@ package enum ChildCheck {
         let description: String
     }
 
+    private static func sanitizerRuntimes(bundle: String, executable: String) throws -> [String] {
+        var linkage: (dependencies: [String], runPaths: [String])?
+        let status = macho_best_slice(bundle) { header, _, size in
+            var offset = MemoryLayout<mach_header_64>.size
+            let end = offset + Int(header.pointee.sizeofcmds)
+            guard header.pointee.magic == MH_MAGIC_64, end <= size else { return }
+            var dependencies = [String](), runPaths = [String]()
+            for _ in 0..<header.pointee.ncmds {
+                guard end - offset >= MemoryLayout<load_command>.size else { return }
+                let base = UnsafeRawPointer(header) + offset
+                let command = base.loadUnaligned(as: load_command.self)
+                let length = Int(command.cmdsize)
+                guard length >= MemoryLayout<load_command>.size, length <= end - offset else { return }
+                offset += length
+                let field: Int
+                switch command.cmd {
+                case UInt32(LC_RPATH):
+                    guard length >= MemoryLayout<rpath_command>.size else { return }
+                    field = Int(base.loadUnaligned(as: rpath_command.self).path.offset)
+                case UInt32(LC_LOAD_DYLIB), UInt32(LC_LOAD_WEAK_DYLIB), UInt32(LC_REEXPORT_DYLIB),
+                     UInt32(LC_LOAD_UPWARD_DYLIB), UInt32(LC_LAZY_LOAD_DYLIB):
+                    guard length >= MemoryLayout<dylib_command>.size else { return }
+                    field = Int(base.loadUnaligned(as: dylib_command.self).dylib.name.offset)
+                default: continue
+                }
+                guard field < length else { return }
+                let bytes = UnsafeRawBufferPointer(start: base + field, count: length - field)
+                guard let nul = bytes.firstIndex(of: 0), let path = String(bytes: bytes[..<nul], encoding: .utf8) else { return }
+                if command.cmd == UInt32(LC_RPATH) { runPaths.append(path) }
+                else { dependencies.append(path) }
+            }
+            linkage = (dependencies, runPaths)
+        }
+        guard status == 0, let linkage else { throw Failure(description: "Could not read the test bundle's Mach-O load commands.") }
+        func expanded(_ path: String) -> String {
+            for (token, image) in [("@loader_path", bundle), ("@executable_path", executable)] {
+                if path == token || path.hasPrefix(token + "/") {
+                    return (image as NSString).deletingLastPathComponent + path.dropFirst(token.count)
+                }
+            }
+            return path
+        }
+        let names = ["libclang_rt.asan_osx_dynamic.dylib", "libclang_rt.tsan_osx_dynamic.dylib", "libclang_rt.ubsan_osx_dynamic.dylib"]
+        var runtimes = [String]()
+        for dependency in linkage.dependencies where names.contains((dependency as NSString).lastPathComponent) {
+            let candidates = dependency.hasPrefix("@rpath/") ? linkage.runPaths.map {
+                expanded($0) + "/" + dependency.dropFirst("@rpath/".count)
+            } : [expanded(dependency)]
+            guard let path = candidates.first(where: { candidate in
+                guard let handle = dlopen(candidate, RTLD_NOLOAD | RTLD_LAZY) else { return false }
+                dlclose(handle)
+                return true
+            }) else { throw Failure(description: "The test bundle's sanitizer runtime is not loaded: " + dependency) }
+            if !runtimes.contains(path) { runtimes.append(path) }
+        }
+        return runtimes
+    }
+
     private static func launch(_ name: String, test: String, configuration: Data?) throws -> (Termination, String) {
         let args = ProcessInfo.processInfo.arguments
         guard let bundleFlag = args.firstIndex(of: "--test-bundle-path") else { throw Failure(description: "The test runner did not supply a bundle path.") }
@@ -387,9 +454,7 @@ package enum ChildCheck {
         child.arguments = arguments(test: test, bundle: bundle)
         var environment = ProcessInfo.processInfo.environment
         environment["CWRU_S5_CHILD"] = name
-        let runtimes = (0..<_dyld_image_count()).compactMap { _dyld_get_image_name($0).map(String.init(cString:)) }.filter { image in
-            ["asan", "tsan", "ubsan"].contains { sanitizer in image.hasSuffix("/libclang_rt." + sanitizer + "_osx_dynamic.dylib") }
-        }
+        let runtimes = try sanitizerRuntimes(bundle: bundle, executable: args[0])
         if !runtimes.isEmpty {
             let inherited = (environment["DYLD_INSERT_LIBRARIES"] ?? "").split(separator: ":").map(String.init)
             environment["DYLD_INSERT_LIBRARIES"] = (runtimes + inherited.filter { !runtimes.contains($0) }).joined(separator: ":")
@@ -404,7 +469,6 @@ package enum ChildCheck {
         child.environment = environment
         let output = Pipe()
         child.standardOutput = output
-        child.standardError = output
         try child.run()
         let bytes = try output.fileHandleForReading.readToEnd() ?? Data()
         child.waitUntilExit()
