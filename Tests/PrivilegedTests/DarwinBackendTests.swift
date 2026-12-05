@@ -834,14 +834,12 @@ extension DarwinBackendTests {
         try await withJobRoot { root, exe in
             let lock = try LifecycleLock(in: root), runner = CommandRunner(), launcher = SystemJobLauncher(root: root, runner: runner)
             let base = root.lockFile.deletingLastPathComponent(), path = exe.path(percentEncoded: false)
-            for _ in 0..<2 {
+            for attempt in 0..<2 {
                 let listener = try LocalSocket.listen(name: StateRoot.launchSocketName, in: root, holding: lock)
                 defer { close(listener) }
-                var submitted = false
                 try await checked {
                     try launcher.submit(.controller, arguments: [path, "controller", "--root", directoryPath(base), "--scenario", "adopt-only"],
                                         holding: lock, until: .now + .seconds(30))
-                    submitted = true
                     try ready(listener)
                     let fd = try #require(try LocalSocket.accept(listener, in: root))
                     let ch = try MessageChannel<LaunchReply, LaunchRequest>(owning: fd, maximumFrameBytes: 65536, queue: DispatchQueue(label: "test.launchd.handoff"))
@@ -852,13 +850,34 @@ extension DarwinBackendTests {
                     let token = UUID()
                     ch.send(.handoff(ConnectIntent(owner: 0, profilePath: "/profile", configFilePath: nil, configuration: .defaults,
                                                   verbosity: .daily, tunnelMode: .split), token: token), descriptor: lock.descriptor)
-                    #expect(try await readFrame(ch, timeout: .seconds(10))?.message == .adopted(token: token))
+                    #expect(try await readReply(ch, timeout: .seconds(10)) == .adopted(token: token))
                 } cleanup: {
-                    try FileIO.withCleanup({ if submitted { try launcher.removeAll(holding: lock, until: .now + .seconds(10)) } },
-                                           cleanup: { try LocalSocket.unlink(name: StateRoot.launchSocketName, in: root) })
+                    try LocalSocket.unlink(name: StateRoot.launchSocketName, in: root)
                 }
+                if attempt == 0 { try launcher.removeAll(holding: lock, until: .now + .seconds(10)) }
             }
         }
+    }
+
+    private func withInterfaceJob(submit: @escaping (UUID) throws -> Void, remove: () throws -> Void,
+                                  _ operation: (_ submit: (UUID) throws -> Void) async throws -> Void) async throws {
+        var attempted = false
+        try await checked {
+            try await operation { session in
+                attempted = true
+                try submit(session)
+            }
+        } cleanup: { if attempted { try remove() } }
+    }
+
+    @Test func cleanupAfterPartialInterfaceSubmission() async throws {
+        var loaded = false
+        await #expect(throws: SystemFailure(EIO)) {
+            try await withInterfaceJob(submit: { _ in loaded = true; throw SystemFailure(EIO) }, remove: { loaded = false }) {
+                try $0(UUID())
+            }
+        }
+        #expect(!loaded)
     }
 
     private static func hasGUIDomain() throws -> Bool {
@@ -873,34 +892,35 @@ extension DarwinBackendTests {
             let args = [exe.path(percentEncoded: false), "ui", "--root", directoryPath(root.lockFile.deletingLastPathComponent()), "--session"]
             let target = domain + "/" + LaunchdJob.interfaceLabel
             typealias Channel = MessageChannel<UIRequest, UIUpdate>
-            var previous: Channel?, submitted = false
+            var previous: Channel?
             try await checked {
-                for _ in 0..<2 {
-                    let listener = try LocalSocket.listenForInterface(of: owner, in: root, holding: lock)
-                    defer { close(listener) }
-                    var info = stat()
-                    try #require(lstat(root.interfaceSocket.path(percentEncoded: false), &info) == 0)
-                    #expect(info.st_uid == owner.uid && info.st_gid == owner.gid && info.st_mode & 0o7777 == 0o600)
-                    let session = UUID()
+                try await withInterfaceJob(submit: { session in
                     try jobs.submitInterface(for: owner.uid, arguments: args + [session.uuidString], holding: lock, until: .now + .seconds(10))
-                    submitted = true
-                    if let previous { try #require(try await readFrame(previous, timeout: .seconds(10)) == nil) }
-                    try ready(listener)
-                    let fd = try #require(try LocalSocket.acceptInterface(listener, of: owner))
-                    let channel = try Channel(owning: fd, maximumFrameBytes: 16384, queue: DispatchQueue(label: "test.launchd.interface"))
-                    try #require(try channel.peer().uid == owner.uid)
-                    let greeting = try #require(try await readFrame(channel, timeout: .seconds(10)))
-                    if let right = greeting.descriptor { close(right) }
-                    try #require(greeting.message == .hello(session: session) && greeting.descriptor == nil)
-                    if previous != nil { print("T3 GUI replacement: second authenticated hello and first-channel EOF") }
-                    previous = channel
-                    try LocalSocket.unlinkInterface(in: root)
+                }, remove: { try jobs.remove(target, until: .now + .seconds(10)) }) { submit in
+                    for _ in 0..<2 {
+                        let listener = try LocalSocket.listenForInterface(of: owner, in: root, holding: lock)
+                        defer { close(listener) }
+                        var info = stat()
+                        try #require(lstat(root.interfaceSocket.path(percentEncoded: false), &info) == 0)
+                        #expect(info.st_uid == owner.uid && info.st_gid == owner.gid && info.st_mode & 0o7777 == 0o600)
+                        let session = UUID()
+                        try submit(session)
+                        if let previous { try #require(try await readFrame(previous, timeout: .seconds(10)) == nil) }
+                        try ready(listener)
+                        let fd = try #require(try LocalSocket.acceptInterface(listener, of: owner))
+                        let channel = try Channel(owning: fd, maximumFrameBytes: 16384, queue: DispatchQueue(label: "test.launchd.interface"))
+                        try #require(try channel.peer().uid == owner.uid)
+                        let greeting = try #require(try await readFrame(channel, timeout: .seconds(10)))
+                        if let right = greeting.descriptor { close(right) }
+                        try #require(greeting.message == .hello(session: session) && greeting.descriptor == nil)
+                        if previous != nil { print("T3 GUI replacement: second authenticated hello and first-channel EOF") }
+                        previous = channel
+                        try LocalSocket.unlinkInterface(in: root)
+                    }
                 }
             } cleanup: {
                 previous?.close()
-                try FileIO.withCleanup({
-                    if submitted { try jobs.remove(target, until: .now + .seconds(10)) }
-                }, cleanup: { try LocalSocket.unlinkInterface(in: root) })
+                try LocalSocket.unlinkInterface(in: root)
             }
             let unloaded = try runner.run("/bin/launchctl", ["print", target], allowNonZero: true, until: .now + .seconds(10))
             #expect(unloaded.termination != .exited(0))

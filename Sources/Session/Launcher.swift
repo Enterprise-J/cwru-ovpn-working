@@ -51,7 +51,12 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
     init(env: LauncherEnvironment, verbosity: AppVerbosity) {
         self.env = env
         self.verbosity = verbosity
-        signals = SessionSignals([SIGINT, SIGHUP, SIGTERM]) { [weak self] in self?.signalReceived($0) }
+    }
+
+    func listen(deliver: @escaping @MainActor (Int32) -> Void) async {
+        await withCheckedContinuation { ready in
+            signals = SessionSignals([SIGINT, SIGHUP, SIGTERM], ready: { ready.resume() }, deliver: deliver)
+        }
     }
 
     func begin(on channel: Channel) {
@@ -110,7 +115,7 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
         else { endError("The VPN controller did not confirm that the attempt was cancelled. Check ovpnstatus.") }
     }
 
-    private func signalReceived(_ signal: Int32) {
+    func signalReceived(_ signal: Int32) {
         guard result == nil, !detaching else { return }
         if channel == nil {
             if !pendingSignals.contains(signal) { pendingSignals.append(signal) }
@@ -164,8 +169,7 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
         deadline = env.clock.now + .seconds(30)
     }
 
-    func handOff() async throws -> StartupObservation {
-        let observation = StartupObservation(env: env, verbosity: intent.verbosity)
+    func handOff(_ observation: StartupObservation) async throws {
         let fd = try LocalSocket.listen(name: StateRoot.launchSocketName, in: env.root, holding: lock)
         listener = SocketListener(fd) { [weak self] in self?.accept($0, observation: observation) }
         listener?.pause()
@@ -187,7 +191,6 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
             _ = await submit.result
             throw error
         }
-        return observation
     }
 
     private func accept(_ fd: Int32, observation: StartupObservation) {
@@ -231,7 +234,16 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
 
 @MainActor package enum Launcher {
     typealias Client = MessageChannel<ControlReply, ControlRequest>
-    private enum Admission { case done(Int32), observe(StartupObservation) }
+    enum Admission {
+        case done(Int32), observe(StartupObservation)
+
+        func result() async -> Int32 {
+            switch self {
+            case .done(let status): return status
+            case .observe(let observer): return await observer.observe()
+            }
+        }
+    }
 
     package static func adopt(in root: StateRoot) async throws -> (ConnectIntent, LifecycleLock, MessageChannel<LaunchRequest, LaunchReply>) {
         let fd = try LocalSocket.connect(name: StateRoot.launchSocketName, in: root)
@@ -255,10 +267,7 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
     package static func connect(_ intent: ConnectIntent, explicitConfigPath: String?, invoker: Account, foreground: Bool,
                                 environment env: LauncherEnvironment) async -> Int32 {
         do {
-            switch try await admit(intent, path: explicitConfigPath, owner: invoker, foreground: foreground, env: env) {
-            case .done(let status): return status
-            case .observe(let launch): return await launch.observe()
-            }
+            return try await admit(intent, path: explicitConfigPath, owner: invoker, foreground: foreground, env: env).result()
         } catch { env.errorOutput(Message(error)); return 1 }
     }
 
@@ -282,28 +291,34 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
 
     private static func admit(_ intent: ConnectIntent, path: String?, owner: Account, foreground: Bool,
                               env: LauncherEnvironment) async throws -> Admission {
-        let lock: LifecycleLock
         switch try await access(env) {
-        case .client(let channel):
-            defer { channel.close() }
-            let deadline = env.clock.now + .seconds(8)
-            let timer = deadlineTask(clock: env.clock, until: deadline) { channel.close() }
-            defer { timer.cancel() }
-            channel.send(.connect(mode: intent.tunnelMode, configPath: path))
-            var iterator = channel.frames().makeAsyncIterator()
-            let frame = await iterator.next()
-            guard env.clock.now < deadline else {
-                if let fd = frame?.descriptor { Darwin.close(fd) }
-                throw LaunchFailure("Timed out waiting for the mode switch. Check ovpnstatus for the pending mode.")
-            }
-            if let frame {
-                if let fd = frame.descriptor { Darwin.close(fd); throw LaunchFailure.invalid }
-                return .done(try modeReply(frame.message, target: intent.tunnelMode, env: env))
-            }
-            timer.cancel()
-            lock = try await waitForLock(env)
-        case .lock(let acquired): lock = acquired
+        case .client(let channel): return try await connect(on: channel, intent: intent, path: path, owner: owner, foreground: foreground, env: env)
+        case .lock(let lock): return try await admit(intent, holding: lock, owner: owner, foreground: foreground, env: env)
         }
+    }
+
+    static func connect(on channel: Client, intent: ConnectIntent, path: String?, owner: Account, foreground: Bool,
+                        env: LauncherEnvironment) async throws -> Admission {
+        defer { channel.close() }
+        let deadline = env.clock.now + .seconds(8)
+        let timer = deadlineTask(clock: env.clock, until: deadline) { channel.close() }
+        channel.send(.connect(mode: intent.tunnelMode, configPath: path))
+        var iterator = channel.frames().makeAsyncIterator()
+        let frame = await iterator.next()
+        timer.cancel()
+        guard env.clock.now < deadline else {
+            if let fd = frame?.descriptor { Darwin.close(fd) }
+            throw LaunchFailure("Timed out waiting for the mode switch. Check ovpnstatus for the pending mode.")
+        }
+        if let frame {
+            if let fd = frame.descriptor { Darwin.close(fd); throw LaunchFailure.invalid }
+            return .done(try modeReply(frame.message, target: intent.tunnelMode, env: env))
+        }
+        return try await admit(intent, holding: waitForLock(env), owner: owner, foreground: foreground, env: env)
+    }
+
+    private static func admit(_ intent: ConnectIntent, holding lock: LifecycleLock, owner: Account, foreground: Bool,
+                              env: LauncherEnvironment) async throws -> Admission {
         if case .absent = JournalStore.read(in: env.root) {} else {
             env.output("Restoring routes and DNS from the previous session before reconnecting.")
             _ = try await recover(lock, force: false, env: env)
@@ -315,8 +330,15 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
             return .done(await env.runForeground(intent, owner, lock))
         }
         if intent.verbosity.includes(.info) { env.output("Starting VPN in \(intent.tunnelMode.modeDescription) mode.") }
+        let observation = StartupObservation(env: env, verbosity: intent.verbosity)
+        await observation.listen { [weak observation] in observation?.signalReceived($0) }
+        return await handOff(intent, holding: lock, owner: owner, env: env, observation: observation)
+    }
+
+    static func handOff(_ intent: ConnectIntent, holding lock: LifecycleLock, owner: Account, env: LauncherEnvironment,
+                        observation: StartupObservation) async -> Admission {
         let launch = DetachedLaunch(intent, lock: lock, env: env)
-        do { return .observe(try await launch.handOff()) }
+        do { try await launch.handOff(observation); return .observe(observation) }
         catch {
             var errors = [Message(error)]
             do {
@@ -360,42 +382,47 @@ func deadlineTask(clock: any SessionClock, until deadline: ContinuousClock.Insta
 
     package static func disconnect(force: Bool, invoker: Account, environment env: LauncherEnvironment) async -> Int32 {
         do {
-            let lock: LifecycleLock, lostReply: Bool
             switch try await access(env) {
-            case .lock(let acquired): lock = acquired; lostReply = false
-            case .client(let channel):
-                defer { channel.close() }
-                channel.send(.stop)
-                var iterator = channel.frames().makeAsyncIterator()
-                var stopping = false, stopped = false, recovery: Message?
-                while let frame = await iterator.next() {
-                    if let fd = frame.descriptor { Darwin.close(fd); throw LaunchFailure.invalid }
-                    switch frame.message {
-                    case .stopping where !stopping: stopping = true; env.output("Disconnecting.")
-                    case .stopped(let detail) where stopping && !stopped: stopped = true; recovery = detail
-                    default: throw LaunchFailure.invalid
-                    }
-                }
-                if stopped {
-                    if let recovery { throw LaunchFailure(SessionPresentation.recoveryMessage(recovery)) }
-                    env.output("Disconnected.")
-                    return 0
-                }
-                lock = try await waitForLock(env)
-                lostReply = true
+            case .client(let channel): return try await disconnect(on: channel, force: force, invoker: invoker, env: env)
+            case .lock(let lock): return try await disconnect(holding: lock, lostReply: false, force: force, invoker: invoker, env: env)
             }
-            let outcome = try await recover(lock, force: force, env: env)
-            StatusStore.remove(for: invoker, in: env.root)
-            try await removeJobs(lock, env)
-            try LocalSocket.unlink(name: StateRoot.launchSocketName, in: env.root)
-            switch outcome {
-            case .nothing where lostReply: env.output("Disconnected.")
-            case .nothing: throw LaunchFailure("No active cwru-ovpn session was found.")
-            case .restored: env.output("Removed stale recovery state.")
-            default: break
-            }
-            return 0
         } catch { env.errorOutput(Message(error)); return 1 }
+    }
+
+    static func disconnect(on channel: Client, force: Bool, invoker: Account, env: LauncherEnvironment) async throws -> Int32 {
+        defer { channel.close() }
+        channel.send(.stop)
+        var iterator = channel.frames().makeAsyncIterator()
+        var stopping = false, stopped = false, recovery: Message?
+        while let frame = await iterator.next() {
+            if let fd = frame.descriptor { Darwin.close(fd); throw LaunchFailure.invalid }
+            switch frame.message {
+            case .stopping where !stopping: stopping = true; env.output("Disconnecting.")
+            case .stopped(let detail) where stopping && !stopped: stopped = true; recovery = detail
+            default: throw LaunchFailure.invalid
+            }
+        }
+        if stopped {
+            if let recovery { throw LaunchFailure(SessionPresentation.recoveryMessage(recovery)) }
+            env.output("Disconnected.")
+            return 0
+        }
+        return try await disconnect(holding: waitForLock(env), lostReply: true, force: force, invoker: invoker, env: env)
+    }
+
+    private static func disconnect(holding lock: LifecycleLock, lostReply: Bool, force: Bool, invoker: Account,
+                                   env: LauncherEnvironment) async throws -> Int32 {
+        let outcome = try await recover(lock, force: force, env: env)
+        StatusStore.remove(for: invoker, in: env.root)
+        try await removeJobs(lock, env)
+        try LocalSocket.unlink(name: StateRoot.launchSocketName, in: env.root)
+        switch outcome {
+        case .nothing where lostReply: env.output("Disconnected.")
+        case .nothing: throw LaunchFailure("No active cwru-ovpn session was found.")
+        case .restored: env.output("Removed stale recovery state.")
+        default: break
+        }
+        return 0
     }
 
     private static func waitForLock(_ env: LauncherEnvironment) async throws -> LifecycleLock {

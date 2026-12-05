@@ -146,11 +146,17 @@ struct ConfigAndMessagesTests {
         #expect(throws: fault) { try StrictJSON.decode(type, from: Data(json.utf8)) }
     }
 
-    @Test func unknownFrameMembers() {
+    @Test func unknownFrameMembers() throws {
         reject(ControlRequest.self, #"{"unknown":{}}"#)
         reject(ControlRequest.self, #"{"stop":{},"other":{}}"#)
         reject(ControlRequest.self, #"{"stop":{"extra":true}}"#)
-        reject(LaunchRequest.self, #"{"cancel":{},"handoff":{"_0":{"owner":1,"profilePath":"p","configuration":{},"verbosity":"daily","tunnelMode":"full"}}}"#, .invalid)
+        let token = UUID()
+        let handoff = #""handoff":{"_0":{"owner":1,"profilePath":"p","configuration":{},"verbosity":"daily","tunnelMode":"full"},"token":"\#(token.uuidString)"}"#
+        guard case .cancel = try StrictJSON.decode(LaunchRequest.self, from: Data(#"{"cancel":{}}"#.utf8)),
+              case .handoff(_, token) = try StrictJSON.decode(LaunchRequest.self, from: Data(("{"+handoff+"}").utf8)) else {
+            Issue.record("Invalid single-case handoff fixture"); return
+        }
+        reject(LaunchRequest.self, #"{"cancel":{},\#(handoff)}"#, .invalid)
         reject(LaunchReply.self, #"{"outcome":{"_0":{"connected":{"extra":1}}}}"#)
         reject(ControlReply.self, #"{"applied":{"_0":"full","extra":null}}"#)
         reject(UIRequest.self, #"{"unknown":{}}"#)

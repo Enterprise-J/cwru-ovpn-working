@@ -26,20 +26,68 @@ package struct SessionDependencies: Sendable {
 }
 
 @MainActor final class SessionSignals {
-    private var sources: [(DispatchSourceSignal, Int32, sig_t?)] = []
-    init(_ numbers: [Int32], deliver: @escaping @MainActor (Int32) -> Void) {
+    private var sources: [(DispatchSourceSignal, Int32)] = []
+    private var dispositions: [sig_t?] = []
+    init(_ numbers: [Int32], ready: (@MainActor () -> Void)? = nil, deliver: @escaping @MainActor (Int32) -> Void) {
+        let registered = DispatchGroup()
         for number in numbers {
-            let previous = signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            if ready != nil {
+                registered.enter()
+                source.setRegistrationHandler { registered.leave() }
+            } else { dispositions.append(signal(number, SIG_IGN)) }
             source.setEventHandler { MainActor.assumeIsolated { deliver(number) } }
-            sources.append((source, number, previous))
+            sources.append((source, number))
             source.activate()
+        }
+        if let ready {
+            registered.notify(queue: .main) { [self] in
+                dispositions = numbers.map { signal($0, SIG_IGN) }
+                ready()
+            }
         }
     }
     isolated deinit {
-        for (source, number, previous) in sources {
+        for ((source, number), previous) in zip(sources, dispositions) {
             source.cancel()
             signal(number, previous)
+        }
+    }
+}
+
+@MainActor private final class ForegroundConsole {
+    private struct Writer {
+        let descriptor: Int32, queue: DispatchQueue
+        let slots = DispatchSemaphore(value: 64)
+
+        func write(_ line: Data, group: DispatchGroup) {
+            guard slots.wait(timeout: .now()) == .success else { return }
+            queue.async(group: group) { [slots, descriptor] in
+                slots.signal()
+                try? FileIO.writeAll(line, to: descriptor)
+            }
+        }
+    }
+
+    private let output = Writer(descriptor: STDOUT_FILENO, queue: DispatchQueue(label: "cwru-ovpn.stdout"))
+    private let error = Writer(descriptor: STDERR_FILENO, queue: DispatchQueue(label: "cwru-ovpn.stderr"))
+    private let writes = DispatchGroup()
+    private var finished = false
+
+    func write(_ message: Message, level: ConsoleMessageLevel) {
+        guard !finished else { return }
+        (level == .error ? error : output).write(Data((message.text + "\n").utf8), group: writes)
+    }
+
+    func finish(until deadline: ContinuousClock.Instant, completion: @escaping @MainActor () -> Void) {
+        finished = true
+        let (events, end) = AsyncStream<Void>.makeStream()
+        writes.notify(queue: .main) { end.finish() }
+        Task {
+            let timer = Task { try await ContinuousClock().sleep(until: deadline); end.finish() }
+            for await _ in events {}
+            timer.cancel()
+            completion()
         }
     }
 }
@@ -65,7 +113,7 @@ final class SessionOutput: Sendable {
 }
 
 @MainActor package final class SessionRuntime {
-    private static let console = DispatchQueue(label: "cwru-ovpn.console")
+    private let console: ForegroundConsole?
     private let dependencies: SessionDependencies, owner: Account, lock: LifecycleLock
     private let output: SessionOutput, finishing = DispatchGroup()
     private let launch: MessageChannel<LaunchRequest, LaunchReply>?
@@ -77,6 +125,7 @@ final class SessionOutput: Sendable {
 
     package init(intent: ConnectIntent, owner: Account, lock: LifecycleLock, launch: MessageChannel<LaunchRequest, LaunchReply>?,
                  foreground: Bool, dependencies: SessionDependencies) throws {
+        console = foreground ? ForegroundConsole() : nil
         self.dependencies = dependencies
         self.owner = owner
         self.lock = lock
@@ -209,9 +258,14 @@ final class SessionOutput: Sendable {
             }
         case .cancel(let id): timers.removeValue(forKey: id)?.cancel()
         case .exit(let status):
+            let deadline = ContinuousClock.now + .seconds(2)
+            if let console {
+                finishing.enter()
+                console.finish(until: deadline) { [finishing] in finishing.leave() }
+            }
             if let launch {
                 finishing.enter()
-                launch.finish(until: .now + .seconds(2)) { [finishing] in finishing.leave() }
+                launch.finish(until: deadline) { [finishing] in finishing.leave() }
             }
             finishing.notify(queue: SessionOutput.queue) { @Sendable [log = output.log, lock, control] in
                 let leave: @Sendable () -> Void = {
@@ -232,9 +286,7 @@ final class SessionOutput: Sendable {
     }
 
     private func emit(_ level: ConsoleMessageLevel, _ message: Message) {
-        guard machine.foreground && machine.intent.verbosity.includes(level) else { return }
-        let fd = level == .error ? STDERR_FILENO : STDOUT_FILENO
-        Self.console.async { try? FileIO.writeAll(Data((message.text + "\n").utf8), to: fd) }
+        if machine.intent.verbosity.includes(level) { console?.write(message, level: level) }
     }
 
     private nonisolated static func sinkholed(_ host: String, dualStack: Bool) -> Bool {

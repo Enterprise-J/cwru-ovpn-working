@@ -134,13 +134,23 @@ private var activeRuntime: SessionRuntime?
         fflush(nil)
         _exit(0)
     }
-    let owner = try Invoker.account(uid: intent.owner)
+    try startSession(options, intent: intent, owner: Invoker.account(uid: intent.owner), lock: lock, launch: launch, root: root, exe: exe, jobs: jobs)
+}
+
+@MainActor private func startSession(_ options: Options, intent: ConnectIntent, owner: Account, lock: LifecycleLock,
+                                     launch: MessageChannel<LaunchRequest, LaunchReply>?, root: StateRoot, exe: String, jobs: HarnessJobs) throws {
     try Fixtures.write(StrictJSON.encode(Invoker.currentStamp()), to: options.base.appending(path: "controller.stamp"))
     let system = try FileNetwork(root: root, base: options.base, counting: true, killAt: options.killAt, endpointKill: options.scenario)
     try system.resetCount()
     let clock = SystemClock()
     let engine = NetworkEngine(system: system, root: root, policy: .fixed, clock: clock, holding: lock)
-    let network = ScriptedNetwork(open: { try await engine.open(session: $0, owner: $1, mode: $2) },
+    let network = ScriptedNetwork(open: { session, uid, mode in
+        if options.scenario == "foreground-stop" {
+            try mark(options.base, "preparing")
+            try await Fixtures.waitForFile(options.base.appending(path: "release-prepare"))
+        }
+        return try await engine.open(session: session, owner: uid, mode: mode)
+    },
         changes: system.changes(), install: { try await engine.installBootstrapResolvers($0) },
         protect: { await engine.protectTransport($0) }, apply: { mode, snapshot, pending in
             if options.scenario == "stop-enforce" || (options.scenario == "mode-eof" && mode != intent.tunnelMode) {
@@ -193,6 +203,14 @@ private var activeRuntime: SessionRuntime?
             let record = options.base.appending(path: "worker-" + String(instance), directoryHint: .notDirectory)
             let previous = try Fixtures.entryIsAbsent(at: record.path(percentEncoded: false)) ? Data() : Data(contentsOf: record)
             try Fixtures.write(previous + Data([10]), to: record)
+            if options.scenario == "stop-enforce" {
+                Task { @MainActor in
+                    do {
+                        try await Fixtures.waitForFile(options.base.appending(path: "withdrawing"))
+                        deliver(instance, .state(.other, name: "WITHDRAWAL_BARRIER", info: "", isError: false, isFatal: false))
+                    } catch { _exit(1) }
+                }
+            }
             if options.scenario == "throw-start" { throw HarnessFailure(message: "The OpenVPN client could not start.") }
             DispatchQueue.main.async { deliver(instance, .endpoint(request: instance, address: Fixtures.tunnel.serverIP)) }
         }, perform: { call in
@@ -217,7 +235,7 @@ private var activeRuntime: SessionRuntime?
             }
         })
     }, interface: host, jobs: jobs, executable: exe)
-    let runtime = try SessionRuntime(intent: intent, owner: owner, lock: lock, launch: launch, foreground: false, dependencies: deps)
+    let runtime = try SessionRuntime(intent: intent, owner: owner, lock: lock, launch: launch, foreground: launch == nil, dependencies: deps)
     runtime.start()
     activeRuntime = runtime
 }
@@ -249,13 +267,19 @@ private var activeRuntime: SessionRuntime?
     let owner = try Invoker.account(uid: getuid())
     let env = LauncherEnvironment(root: root, clock: SystemClock(), system: system, jobs: jobs, policy: .fixed, executable: exe,
                                   output: { printLine($0.text) }, errorOutput: { printLine($0.text, to: STDERR_FILENO) },
-                                  runForeground: { _, _, _ in preconditionFailure("SessionHarness connects through its detached controller.") })
+                                  runForeground: { intent, owner, lock in
+                                      do {
+                                          try await startSession(options, intent: intent, owner: owner, lock: lock, launch: nil, root: root, exe: exe, jobs: jobs)
+                                          return 0
+                                      } catch { printLine(Message(error).text, to: STDERR_FILENO); return 1 }
+                                  })
     switch options.role {
-    case "connect":
+    case "connect", "foreground":
         let file = root.userState(of: owner).appending(path: StateRoot.profileName, directoryHint: .notDirectory)
         let intent = ConnectIntent(owner: owner.uid, profilePath: file.path(percentEncoded: false), configFilePath: nil,
                                    configuration: .defaults, verbosity: .daily, tunnelMode: options.mode)
-        return await Launcher.connect(intent, explicitConfigPath: nil, invoker: owner, foreground: false, environment: env)
+        let status = await Launcher.connect(intent, explicitConfigPath: nil, invoker: owner, foreground: options.role == "foreground", environment: env)
+        return activeRuntime == nil ? status : nil
     case "disconnect": return await Launcher.disconnect(force: false, invoker: owner, environment: env)
     default: throw SystemFailure(EINVAL)
     }

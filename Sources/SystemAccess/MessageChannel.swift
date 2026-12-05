@@ -188,8 +188,6 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
         }
         let flags = try FileIO.checked(fcntl(descriptor, F_GETFL))
         if flags & O_NONBLOCK == 0 { try FileIO.checked(fcntl(descriptor, F_SETFL, flags | O_NONBLOCK)) }
-        var enabled: Int32 = 1
-        try FileIO.checked(setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout.size(ofValue: enabled))))
         queue.setSpecific(key: key, value: true)
     }
 
@@ -348,7 +346,7 @@ package final class MessageChannel<Incoming: Decodable & Sendable, Outgoing: Enc
                     control.storeBytes(of: cmsghdr(cmsg_len: 16, cmsg_level: SOL_SOCKET, cmsg_type: SCM_RIGHTS), as: cmsghdr.self)
                     control.storeBytes(of: right.fd, toByteOffset: MemoryLayout<cmsghdr>.size, as: Int32.self)
                 }
-                return withMessage(base: base, count: bytes.count - frame.offset, control: control) { sendmsg(socket.fd, &$0, 0) }
+                return withMessage(base: base, count: bytes.count - frame.offset, control: control) { sendmsg(socket.fd, &$0, MSG_NOSIGNAL) }
             }
         }
         guard count > 0 else {

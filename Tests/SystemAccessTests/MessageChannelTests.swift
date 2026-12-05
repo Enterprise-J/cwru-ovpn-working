@@ -355,3 +355,57 @@ extension MessageChannelTests {
         }
     }
 }
+
+extension MessageChannelTests {
+    @Test func peerClosedBeforeConstruction() async throws {
+        let previous = signal(SIGPIPE, SIG_DFL)
+        defer { signal(SIGPIPE, previous) }
+        let queue = DispatchQueue(label: "test.closed-peer")
+        typealias Channel = MessageChannel<Int, Int>
+        func closedPeer(_ frames: [Int], right: Int32? = nil) throws -> Channel {
+            let (fd, peer) = try Fixtures.socketPair()
+            do {
+                defer { close(peer) }
+                for value in frames { try Fixtures.sendPacket(packet(value), to: peer, rights: right.map { [$0] } ?? []) }
+            } catch { close(fd); throw error }
+            return try Channel(owning: fd, maximumFrameBytes: 64, queue: queue)
+        }
+        let (reader, writer) = try pipePair()
+        defer { close(reader) }
+        let transfer = try { defer { close(writer) }; return try closedPeer([7], right: writer) }()
+        let frame = try #require(try await readFrame(transfer))
+        let right = try #require(frame.descriptor)
+        defer { close(right) }
+        #expect(frame.message == 7)
+        let flags = try FileIO.checked(fcntl(right, F_GETFD))
+        #expect(flags & FD_CLOEXEC != 0)
+        try FileIO.writeAll(Data([73]), to: right)
+        var byte: UInt8 = 0
+        #expect(read(reader, &byte, 1) == 1 && byte == 73)
+        #expect(try await readFrame(transfer) == nil)
+
+        func observeClose(_ channel: Channel, _ frame: @escaping @Sendable (Int) -> Void,
+                          _ closed: @escaping @Sendable () -> Void) async throws {
+            let (events, end) = AsyncStream<Void>.makeStream()
+            channel.activate(onFrame: { frame($0.message) }, onClose: { closed(); end.yield(()); end.finish() })
+            let expiry = Task { try await Task.sleep(for: .seconds(4)); end.finish() }
+            defer { expiry.cancel() }
+            var iterator = events.makeAsyncIterator()
+            guard await iterator.next() != nil else { throw SystemFailure(ETIMEDOUT) }
+        }
+        let single = try closedPeer([1])
+        #expect(try await readFrame(single)?.message == 1)
+        single.send(2)
+        final class Transcript: Sendable { let values = Mutex([Int]()) }
+        let first = Transcript()
+        try await observeClose(single, { _ in Issue.record("Unexpected frame after write failure") }, { first.values.withLock { $0.append(0) } })
+        #expect(first.values.withLock { $0 } == [0])
+
+        let empty = try closedPeer([])
+        empty.send(3)
+        #expect(try await readFrame(empty) == nil)
+        let two = try closedPeer([1, 2]), both = Transcript()
+        try await observeClose(two, { value in both.values.withLock { $0.append(value) } }, { both.values.withLock { $0.append(0) } })
+        #expect(both.values.withLock { $0 } == [1, 2, 0])
+    }
+}

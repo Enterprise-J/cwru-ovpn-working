@@ -172,9 +172,23 @@ extension Fixtures {
     package static func waitForChange(in directory: URL, until deadline: ContinuousClock.Instant = .now + .seconds(30),
                                       _ condition: @escaping @Sendable () throws -> Bool) async throws {
         let fd = open(directoryPath(directory), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        try await waitForChange(on: fd, until: deadline, condition)
+    }
+
+    package static func waitForAppend(to file: URL, _ condition: @escaping @Sendable () throws -> Bool) async throws {
+        try await waitForChange(on: open(file.path(percentEncoded: false), O_RDONLY | O_CLOEXEC), until: .now + .seconds(30), condition)
+    }
+
+    private static func waitForChange(on fd: Int32, until deadline: ContinuousClock.Instant,
+                                      _ condition: @escaping @Sendable () throws -> Bool) async throws {
         guard fd >= 0 else { throw SystemFailure() }
-        let events = SystemEvents.directoryChanges(fd, queue: .global())
-        close(fd)
+        let (events, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .delete, .rename], queue: .global())
+        source.setRegistrationHandler { continuation.yield(()) }
+        source.setEventHandler { continuation.yield(()) }
+        source.setCancelHandler { close(fd); continuation.finish() }
+        source.activate()
+        defer { source.cancel() }
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 var iterator = events.makeAsyncIterator()
@@ -196,7 +210,7 @@ extension Fixtures {
 }
 
 extension Fixtures {
-    package static func waitForExit(_ pid: pid_t, afterRegistration: () throws -> Void = {}) throws {
+    package static func waitForExit(_ pid: pid_t, afterRegistration: () throws -> Void = {}, now: () -> ContinuousClock.Instant = { .now }) throws {
         let queue = kqueue()
         guard queue >= 0 else { throw SystemFailure() }
         defer { close(queue) }
@@ -205,19 +219,21 @@ extension Fixtures {
         event.filter = Int16(EVFILT_PROC)
         event.flags = UInt16(EV_ADD | EV_ONESHOT)
         event.fflags = UInt32(NOTE_EXIT)
-        let deadline = ContinuousClock.now + .seconds(30)
+        let deadline = now() + .seconds(30)
         while kevent64(queue, &event, 1, nil, 0, 0, nil) < 0 {
             if errno == EINTR {
-                guard ContinuousClock.now < deadline else { throw SystemFailure(ETIMEDOUT) }
+                guard now() < deadline else { throw SystemFailure(ETIMEDOUT) }
                 continue
             }
             if errno == ESRCH { return }
             throw SystemFailure()
         }
         try afterRegistration()
-        while ContinuousClock.now < deadline {
-            let left = ContinuousClock.now.duration(to: deadline).components
-            var bound = timespec(tv_sec: Int(left.seconds), tv_nsec: max(0, Int(left.attoseconds / 1_000_000_000)))
+        while true {
+            let sample = now()
+            guard sample < deadline else { throw SystemFailure(ETIMEDOUT) }
+            let left = sample.duration(to: deadline).components
+            var bound = timespec(tv_sec: Int(left.seconds), tv_nsec: Int(left.attoseconds / 1_000_000_000))
             let count = kevent64(queue, nil, 0, &event, 1, 0, &bound)
             if count == 1 { return }
             if count == 0 { break }
@@ -264,8 +280,25 @@ package func readFrame<I, O>(_ channel: MessageChannel<I, O>, timeout: Duration 
     defer { timer.cancel() }
     var iterator = channel.frames().makeAsyncIterator()
     let result = await iterator.next()
-    guard ContinuousClock.now < deadline else { throw SystemFailure(ETIMEDOUT) }
-    return result
+    return try receivedFrame(result, until: deadline)
+}
+
+package func receivedFrame<I, O>(_ frame: MessageChannel<I, O>.Frame?, until deadline: ContinuousClock.Instant) throws -> MessageChannel<I, O>.Frame? {
+    guard ContinuousClock.now < deadline else {
+        if let right = frame?.descriptor { close(right) }
+        throw SystemFailure(ETIMEDOUT)
+    }
+    return frame
+}
+
+package func readReply<I, O>(_ channel: MessageChannel<I, O>, timeout: Duration = .seconds(5)) async throws -> I? {
+    let frame = try await readFrame(channel, timeout: timeout)
+    if let right = frame?.descriptor {
+        close(right)
+        channel.close()
+        throw SystemFailure(EPROTO)
+    }
+    return frame?.message
 }
 
 extension Fixtures {

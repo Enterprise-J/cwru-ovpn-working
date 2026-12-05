@@ -9,7 +9,8 @@ import TestSupport
 import Testing
 
 private struct RunResult {
-    let status: Int32, output: String
+    let status: Int32, bytes: Data
+    var output: String { String(decoding: bytes, as: UTF8.self) }
 }
 
 private final class Child: @unchecked Sendable {
@@ -17,16 +18,17 @@ private final class Child: @unchecked Sendable {
     private let pipe = Pipe()
     private let ended: AsyncStream<Void>
 
-    init(_ executable: URL, _ args: [String]) throws {
+    init(_ executable: URL, _ args: [String], stdout: Pipe? = nil) throws {
         let (events, sink) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         ended = events
         process.executableURL = executable
         process.arguments = args
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = pipe
+        process.standardOutput = stdout ?? pipe
         process.standardError = pipe
         process.terminationHandler = { _ in sink.yield(()); sink.finish() }
         try process.run()
+        try stdout?.fileHandleForWriting.close()
         try pipe.fileHandleForWriting.close()
     }
 
@@ -43,7 +45,7 @@ private final class Child: @unchecked Sendable {
                 throw error
             }
         }
-        return RunResult(status: process.terminationStatus, output: String(decoding: try pipe.fileHandleForReading.readToEnd() ?? Data(), as: UTF8.self))
+        return RunResult(status: process.terminationStatus, bytes: try pipe.fileHandleForReading.readToEnd() ?? Data())
     }
 }
 
@@ -73,8 +75,8 @@ private struct Harness: Sendable {
         let channel = try MessageChannel<ControlReply, ControlRequest>(owning: fd, maximumFrameBytes: 4096, queue: .main)
         defer { channel.close() }
         channel.send(request)
-        let first = try await readFrame(channel)?.message
-        if case .stop = request, first == .stopping { return try await readFrame(channel)?.message }
+        let first = try await readReply(channel)
+        if case .stop = request, first == .stopping { return try await readReply(channel) }
         return first
     }
 
@@ -110,6 +112,10 @@ private struct Harness: Sendable {
 
     func baseline() async throws {
         try await Fixtures.waitForChange(in: root.stateDirectory) { if case .absent = JournalStore.read(in: root) { true } else { false } }
+        try checkBaseline()
+    }
+
+    func checkBaseline() throws {
         guard case .absent = StatusStore.read(for: owner, in: root) else { Issue.record("Status file survived retirement"); return }
         let state = try snapshot()
         #expect(state.routes == [.init(name: "en0", destination: "0.0.0.0/0", gateway: "192.168.1.1", index: nil,
@@ -239,16 +245,21 @@ private struct Harness: Sendable {
             if case .loaded(let p) = StatusStore.read(for: h.owner, in: h.root) { #expect(p.phase == .connecting) }
             let stop = try h.child("disconnect")
             try await Fixtures.waitForFile(h.base.appending(path: "withdrawing"))
-            try await Fixtures.waitForChange(in: h.root.userState(of: h.owner)) {
-                guard case .loaded(let p) = StatusStore.read(for: h.owner, in: h.root) else { return false }
-                #expect(p.phase != .connected)
-                return p.phase == .disconnecting
+            let log = h.root.userState(of: h.owner).appending(path: StateRoot.eventLogName, directoryHint: .notDirectory)
+            try await Fixtures.waitForFile(log)
+            try await Fixtures.waitForAppend(to: log) {
+                try EventLog.tail(for: h.owner, count: 10, in: h.root).contains {
+                    $0.contains(#""kind":"vpn_event""#) && $0.contains(#""name":"WITHDRAWAL_BARRIER""#)
+                }
             }
+            guard case .loaded(let p) = StatusStore.read(for: h.owner, in: h.root) else {
+                Issue.record("Missing projection during withdrawal"); return
+            }
+            #expect(p.phase == .disconnecting)
             try Fixtures.write(Data(), to: h.base.appending(path: "release-withdrawal"))
             try await h.stopped(stop)
             let result = try await start.result()
             #expect(result.status == 1 && result.output.contains("ended before connecting") && !result.output.contains("Connected."))
-            try h.cleanNames()
         }
     }
 
@@ -286,7 +297,6 @@ private struct Harness: Sendable {
                 let result = try await h.run(next)
                 try #require(result.status == 0, "\(result.output)")
                 if next == "connect" { try await h.stop() } else { try await h.baseline(); try await h.connected(); try await h.stop() }
-                try h.cleanNames()
             }
         }
     }
@@ -383,6 +393,49 @@ private struct Harness: Sendable {
             try Fixtures.waitForExit(h.stamp("controller").pid)
             try await h.baseline()
             try h.cleanNames()
+        }
+    }
+}
+
+extension SessionProcessTests {
+    @Test(arguments: [false, true]) func foregroundWithStalledOutput(cleanStop: Bool) async throws {
+        try await Harness.fixture { h in
+            let output = Pipe(), fd = output.fileHandleForWriting.fileDescriptor
+            let flags = fcntl(fd, F_GETFL)
+            try #require(flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0)
+            for size in [4096, 1] {
+                try Data(repeating: 97, count: size).withUnsafeBytes { bytes in
+                    while true {
+                        if write(fd, bytes.baseAddress, bytes.count) >= 0 { continue }
+                        if errno == EINTR { continue }
+                        guard errno == EAGAIN else { throw SystemFailure() }
+                        break
+                    }
+                }
+            }
+            try #require(fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0)
+            if !cleanStop { try Fixtures.write(Data("unapproved\n".utf8), to: h.root.approvedProfileDigest) }
+            var start = ContinuousClock.now
+            let child = try Child(h.exe, ["foreground", "--root", directoryPath(h.base), "--scenario", cleanStop ? "foreground-stop" : "foreground-failure"], stdout: output)
+            if cleanStop {
+                try await Fixtures.waitForFile(h.base.appending(path: "preparing"))
+                try h.signal("controller", SIGTERM)
+                try await Fixtures.waitForChange(in: h.root.userState(of: h.owner)) {
+                    if case .loaded(let p) = StatusStore.read(for: h.owner, in: h.root) { return p.phase == .disconnecting }
+                    return false
+                }
+                start = .now
+                try Fixtures.write(Data(), to: h.base.appending(path: "release-prepare"))
+            }
+            let result = try await child.result()
+            withExtendedLifetime(output) {}
+            #expect(start.duration(to: .now) >= .seconds(2))
+            let failure = #"The VPN profile was not approved by setup, or it changed since setup. Run sudo "$CWRU_OVPN_BIN" setup --profile /path/to/profile.ovpn to approve the current profile."# + "\n"
+            #expect(result.status == (cleanStop ? 0 : 1))
+            #expect(result.bytes == (cleanStop ? Data() : Data(failure.utf8)))
+            _ = try LifecycleLock(in: h.root)
+            try h.cleanNames()
+            try h.checkBaseline()
         }
     }
 }

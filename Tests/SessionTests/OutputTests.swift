@@ -111,12 +111,13 @@ struct OutputTests {
             try Fixtures.write(original, to: url)
             log.append(.note("After.", phase: nil))
             let result = try Data(contentsOf: url)
-            #expect(result.starts(with: expected))
-            let appended = try result.dropFirst(expected.count).split(separator: 10).map {
-                try #require(try JSONSerialization.jsonObject(with: Data($0)) as? [String: Any])
+            try #require(result.starts(with: expected))
+            let lines = result.dropFirst(expected.count).split(separator: 10, omittingEmptySubsequences: false)
+            try #require(lines.count == 3 && lines[2].isEmpty)
+            for (line, message) in zip(lines.prefix(2), ["Event log reached its size limit and was compacted while retaining failure evidence.", "After."]) {
+                let record = try #require(try JSONSerialization.jsonObject(with: Data(line)) as? [String: Any])
+                #expect(record["kind"] as? String == "note" && record["message"] as? String == message)
             }
-            #expect(appended.compactMap { $0["kind"] as? String } == ["note", "note"])
-            #expect(appended.compactMap { $0["message"] as? String } == ["Event log reached its size limit and was compacted while retaining failure evidence.", "After."])
             #expect(try EventLog.tail(for: owner, count: 1, in: root).first?.contains("After.") == true)
 
             for size in [65536, 65537] {
